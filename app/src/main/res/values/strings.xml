@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">Arcana</string>
+    <string name="home_subtitle">CLOSE-UP ILLUSION SUITE</string>
+    <string name="action_performance">Performance</string>
+    <string name="action_performance_desc">Camera capture, frame &amp; stealth reveal</string>
+    <string name="action_options">Options</string>
+    <string name="action_options_desc">Wallpaper, gallery &amp; reset</string>
+    <string name="camera_permission_title">Camera Access Required</string>
+    <string name="camera_permission_body">Arcana needs camera access to capture photos during your performance.</string>
+    <string name="grant_permission">Grant Camera Access</string>
+    <string name="confirm_frame">Confirm</string>
+    <string name="retake_photo">Retake</string>
+    <string name="enter_pin">Enter PIN</string>
+    <string name="wrong_pin">Wrong PIN</string>
+    <string name="gallery_title">Photos</string>
+    <string name="options_title">Options</string>
+    <string name="option_lock_bg_title">Lock Screen Background</string>
+    <string name="option_lock_bg_desc">Pick a photo from your device to match your real lock screen</string>
+    <string name="option_add_gallery_title">Add Gallery Pictures</string>
+    <string name="option_add_gallery_desc">Seed older photos so the gallery looks completely natural</string>
+    <string name="option_reset_title">Reset &amp; Delete Last Photo</string>
+    <string name="option_reset_desc">Remove the most recent performance photo from the app gallery</string>
+</resources>

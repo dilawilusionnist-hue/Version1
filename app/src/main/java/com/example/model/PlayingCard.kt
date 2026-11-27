@@ -1,0 +1,66 @@
+package com.example.model
+
+enum class Suit(
+  val digit: Int,
+  val symbol: String,
+  val displayName: String,
+  val isRed: Boolean,
+) {
+  SPADES(1, "♠", "Spades", false),
+  HEARTS(2, "♥", "Hearts", true),
+  CLUBS(3, "♣", "Clubs", false),
+  DIAMONDS(4, "♦", "Diamonds", true);
+
+  companion object {
+    fun fromDigit(digit: Int): Suit? = entries.firstOrNull { it.digit == digit }
+  }
+}
+
+enum class Rank(
+  val code: Int,
+  val cornerLabel: String,
+  val fullName: String,
+) {
+  ACE(1, "A", "Ace"),
+  TWO(2, "2", "2"),
+  THREE(3, "3", "3"),
+  FOUR(4, "4", "4"),
+  FIVE(5, "5", "5"),
+  SIX(6, "6", "6"),
+  SEVEN(7, "7", "7"),
+  EIGHT(8, "8", "8"),
+  NINE(9, "9", "9"),
+  TEN(10, "10", "10"),
+  JACK(11, "J", "Jack"),
+  QUEEN(12, "Q", "Queen"),
+  KING(13, "K", "King");
+
+  companion object {
+    fun fromCode(code: Int): Rank? = entries.firstOrNull { it.code == code }
+  }
+}
+
+data class PlayingCard(
+  val suit: Suit,
+  val rank: Rank,
+) {
+  val label: String
+    get() = "${rank.fullName} of ${suit.displayName}"
+}
+
+object PasscodeParser {
+  /**
+   * 4-digit encoding:
+   * - Digit 1: Suit (1 = Spades, 2 = Hearts, 3 = Clubs, 4 = Diamonds)
+   * - Digit 2: Any digit 0-9, completely ignored
+   * - Digits 3-4: Rank in two digits (01 = Ace, 02-10 = number, 11 = Jack, 12 = Queen, 13 = King)
+   */
+  fun parse(pin: String): PlayingCard? {
+    if (pin.length != 4 || !pin.all { it.isDigit() }) return null
+    val suitDigit = pin[0].digitToIntOrNull() ?: return null
+    val suit = Suit.fromDigit(suitDigit) ?: return null
+    val rankCode = pin.substring(2, 4).toIntOrNull() ?: return null
+    val rank = Rank.fromCode(rankCode) ?: return null
+    return PlayingCard(suit = suit, rank = rank)
+  }
+}

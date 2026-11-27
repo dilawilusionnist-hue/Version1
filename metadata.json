@@ -1,0 +1,6 @@
+{
+  "name": "Arcana",
+  "description": "Offline stage and close-up magic card photo illusion app with stealth lock screen reveal and private gallery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
