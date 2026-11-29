@@ -5,10 +5,13 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
 import com.example.data.MagicRepository
-import com.example.model.CardTransform
+import com.example.magic.CardCornerDetector
+import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PasscodeParser
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -16,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface AppDestination {
   data object Home : AppDestination
@@ -33,21 +37,24 @@ sealed interface AppDestination {
 sealed interface PerformanceStage {
   data object Camera : PerformanceStage
 
-  data class FrameAdjust(
-    val captureBitmap: Bitmap,
-    val initialTransform: CardTransform = CardTransform(),
-  ) : PerformanceStage
+  data object Detecting : PerformanceStage
+
+  data class DetectionFailed(val message: String) : PerformanceStage
 
   data class Armed(
     val captureBitmap: Bitmap,
-    val transform: CardTransform,
+    val quad: DetectedCardQuad,
   ) : PerformanceStage
 
-  data class Blackout(val transform: CardTransform) : PerformanceStage
+  data class Blackout(val quad: DetectedCardQuad) : PerformanceStage
 
-  data class FakeLockScreen(val transform: CardTransform) : PerformanceStage
+  data class FakeLockScreen(val quad: DetectedCardQuad) : PerformanceStage
 
-  data object Unlocking : PerformanceStage
+  data object ProcessingReveal : PerformanceStage
+
+  data class Unlocking(val photo: GalleryPhoto?) : PerformanceStage
+
+  data class Result(val photo: GalleryPhoto) : PerformanceStage
 }
 
 class MagicViewModel(application: Application) : AndroidViewModel(application) {
@@ -94,11 +101,6 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   private var isProcessingReveal = false
 
-  val isInPerformanceMode: Boolean
-    get() =
-      _destination.value is AppDestination.Performance ||
-        (_destination.value as? AppDestination.Gallery)?.fromPerformance == true
-
   val shouldInterceptVolumeDown: Boolean
     get() {
       val perf = _destination.value as? AppDestination.Performance ?: return false
@@ -114,11 +116,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   fun openPerformance() {
     _pinDigits.value = ""
     _showWrongPinText.value = false
+    _statusBanner.value = null
     isProcessingReveal = false
     _destination.value = AppDestination.Performance(PerformanceStage.Camera)
   }
 
   fun openOptions() {
+    _statusBanner.value = null
     _destination.value = AppDestination.Options
   }
 
@@ -127,35 +131,44 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       AppDestination.Gallery(fromPerformance = false, selectedPhotoId = selectedPhotoId)
   }
 
+  fun openGalleryFromResult() {
+    _destination.value =
+      AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
+  }
+
   fun selectGalleryPhoto(photoId: String?) {
     val current = _destination.value as? AppDestination.Gallery ?: return
     _destination.value = current.copy(selectedPhotoId = photoId)
   }
 
   fun navigateHome() {
-    recycleActiveBitmapsIfAny()
     _pinDigits.value = ""
     _showWrongPinText.value = false
+    _statusBanner.value = null
     isProcessingReveal = false
     _destination.value = AppDestination.Home
   }
 
-  fun onPhotoCaptured(bitmap: Bitmap, initialTransform: CardTransform = CardTransform()) {
-    _destination.value =
-      AppDestination.Performance(PerformanceStage.FrameAdjust(bitmap, initialTransform))
+  fun onPhotoCaptured(bitmap: Bitmap) {
+    _destination.value = AppDestination.Performance(PerformanceStage.Detecting)
+    viewModelScope.launch {
+      val detectedQuad = withContext(Dispatchers.Default) { CardCornerDetector.detectCardQuad(bitmap) }
+      if (detectedQuad == null) {
+        bitmap.recycle()
+        val msg = getApplication<Application>().getString(R.string.detection_failed_body)
+        _destination.value = AppDestination.Performance(PerformanceStage.DetectionFailed(msg))
+      } else {
+        repository.savePendingCapture(bitmap)
+        _destination.value = AppDestination.Performance(PerformanceStage.Armed(bitmap, detectedQuad))
+      }
+    }
   }
 
   fun retakePhoto() {
-    recycleActiveBitmapsIfAny()
+    _pinDigits.value = ""
+    _showWrongPinText.value = false
+    isProcessingReveal = false
     _destination.value = AppDestination.Performance(PerformanceStage.Camera)
-  }
-
-  fun confirmCardFrame(captureBitmap: Bitmap, transform: CardTransform) {
-    viewModelScope.launch {
-      repository.savePendingCapture(captureBitmap)
-      _destination.value =
-        AppDestination.Performance(PerformanceStage.Armed(captureBitmap, transform))
-    }
   }
 
   fun onVolumeDownPressed(): Boolean {
@@ -164,7 +177,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       is PerformanceStage.Armed -> {
         _pinDigits.value = ""
         _showWrongPinText.value = false
-        _destination.value = AppDestination.Performance(PerformanceStage.Blackout(stage.transform))
+        _destination.value = AppDestination.Performance(PerformanceStage.Blackout(stage.quad))
         true
       }
       is PerformanceStage.Blackout,
@@ -179,7 +192,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _pinDigits.value = ""
     _showWrongPinText.value = false
     _destination.value =
-      AppDestination.Performance(PerformanceStage.FakeLockScreen(blackout.transform))
+      AppDestination.Performance(PerformanceStage.FakeLockScreen(blackout.quad))
   }
 
   fun onPinDigitPressed(digit: Char) {
@@ -208,20 +221,21 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           isProcessingReveal = false
         }
       } else {
-        // Valid card code: composite card & unlock to gallery
+        // Valid card code: composite card & unlock to Result screen
         viewModelScope.launch {
           isProcessingReveal = true
-          delay(90) // Brief beat so 4th PIN dot fills visibly
-          val createdPhoto = repository.commitPerformanceReveal(lockStage.transform, parsedCard)
-          _destination.value = AppDestination.Performance(PerformanceStage.Unlocking)
+          delay(90)
+          _destination.value = AppDestination.Performance(PerformanceStage.ProcessingReveal)
+          val createdPhoto = repository.commitPerformanceReveal(lockStage.quad, parsedCard)
+          _destination.value = AppDestination.Performance(PerformanceStage.Unlocking(createdPhoto))
           delay(290)
-          lockStage.transform.let { /* capture cleanup */ }
           _pinDigits.value = ""
           _destination.value =
-            AppDestination.Gallery(
-              fromPerformance = true,
-              selectedPhotoId = null,
-            )
+            if (createdPhoto != null) {
+              AppDestination.Performance(PerformanceStage.Result(createdPhoto))
+            } else {
+              AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
+            }
           isProcessingReveal = false
         }
       }
@@ -234,6 +248,21 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     if (current.isNotEmpty()) {
       _pinDigits.value = current.dropLast(1)
       _showWrongPinText.value = false
+    }
+  }
+
+  fun saveAndSharePhoto(photo: GalleryPhoto, onShareReady: (Uri) -> Unit) {
+    viewModelScope.launch {
+      val saved = repository.savePhotoToDevicePictures(photo.filePath)
+      if (saved) {
+        _statusBanner.value = "Saved to Pictures/Arcana"
+      }
+      val uri = runCatching { repository.getShareableUri(photo.filePath) }.getOrNull()
+      if (uri != null) {
+        onShareReady(uri)
+      } else if (!saved) {
+        _statusBanner.value = "Could not share photo"
+      }
     }
   }
 
@@ -270,18 +299,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun deleteGalleryPhoto(photoId: String) {
-    viewModelScope.launch {
-      repository.deleteGalleryPhoto(photoId)
-      _statusBanner.value = "Photo removed from app gallery"
-    }
-  }
-
   fun clearStatusBanner() {
     _statusBanner.value = null
-  }
-
-  private fun recycleActiveBitmapsIfAny() {
-    // Bitmaps held in Compose state are reclaimed by GC after state transitions settle.
   }
 }

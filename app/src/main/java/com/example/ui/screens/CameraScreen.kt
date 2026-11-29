@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -89,7 +90,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
-import com.example.model.CardTransform
+import com.example.model.DetectedCardQuad
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.ObsidianBg
@@ -103,10 +104,18 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private val FrameDetectedGreen = Color(0xFF22C55E)
+private val FrameSearchingRed = Color(0xFFEF4444)
+
+private enum class CardFrameStatus {
+  NONE,
+  PARTIAL,
+  STABILIZING,
+  LOCKED_GREEN,
+}
 
 @Composable
 fun CameraScreen(
-  onPhotoCaptured: (Bitmap, CardTransform) -> Unit,
+  onPhotoCaptured: (Bitmap) -> Unit,
   onBack: () -> Unit,
 ) {
   BackHandler { onBack() }
@@ -158,10 +167,11 @@ fun CameraScreen(
   var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
   var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
   var isCapturing by remember { mutableStateOf(false) }
+  var autoCaptureTriggered by remember { mutableStateOf(false) }
   var captureError by remember { mutableStateOf<String?>(null) }
-  var isCardDetected by remember { mutableStateOf(false) }
+  var frameStatus by remember { mutableStateOf(CardFrameStatus.NONE) }
 
-  // Normalized screen dimensions of the centered 5:7 framing box
+  // Screen & centered 40%-width 5:7 framing box dimensions
   var viewWidthPxState by remember { mutableFloatStateOf(1f) }
   var viewHeightPxState by remember { mutableFloatStateOf(1f) }
   var frameWidthPxState by remember { mutableFloatStateOf(1f) }
@@ -184,21 +194,64 @@ fun CameraScreen(
       .build()
   }
 
+  fun performCapture() {
+    if (isCapturing) return
+    isCapturing = true
+    captureError = null
+    imageCapture.takePicture(
+      cameraExecutor,
+      object : ImageCapture.OnImageCapturedCallback() {
+        override fun onCaptureSuccess(image: ImageProxy) {
+          val bitmap =
+            imageProxyToBitmap(
+              image,
+              mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
+            )
+          image.close()
+
+          ContextCompat.getMainExecutor(context).execute {
+            isCapturing = false
+            if (bitmap != null) {
+              onPhotoCaptured(bitmap)
+            } else {
+              autoCaptureTriggered = false
+              captureError = "Failed to decode captured photo"
+            }
+          }
+        }
+
+        override fun onError(exception: ImageCaptureException) {
+          ContextCompat.getMainExecutor(context).execute {
+            isCapturing = false
+            autoCaptureTriggered = false
+            captureError = "Capture failed, please try again"
+          }
+        }
+      },
+    )
+  }
+
   val cardDetector = remember {
     CardFrameDetector(
       getFrameRatios = {
         val vw = viewWidthPxState.coerceAtLeast(1f)
         val vh = viewHeightPxState.coerceAtLeast(1f)
         Pair(
-          (frameWidthPxState / vw).coerceIn(0.15f, 0.95f),
-          (frameHeightPxState / vh).coerceIn(0.15f, 0.95f),
+          (frameWidthPxState / vw).coerceIn(0.15f, 0.90f),
+          (frameHeightPxState / vh).coerceIn(0.15f, 0.90f),
         )
       },
       getPreviewAspect = {
         viewWidthPxState.coerceAtLeast(1f) / viewHeightPxState.coerceAtLeast(1f)
       },
-      onDetectedChanged = { detected ->
-        ContextCompat.getMainExecutor(context).execute { isCardDetected = detected }
+      onStatusChanged = { newStatus ->
+        ContextCompat.getMainExecutor(context).execute {
+          frameStatus = newStatus
+          if (newStatus == CardFrameStatus.LOCKED_GREEN && !autoCaptureTriggered && !isCapturing) {
+            autoCaptureTriggered = true
+            performCapture()
+          }
+        }
       },
     )
   }
@@ -206,7 +259,9 @@ fun CameraScreen(
   LaunchedEffect(flashMode) { imageCapture.flashMode = flashMode }
 
   LaunchedEffect(lensFacing) {
-    isCardDetected = false
+    frameStatus = CardFrameStatus.NONE
+    autoCaptureTriggered = false
+    cardDetector.reset()
     val providerFuture = ProcessCameraProvider.getInstance(context)
     providerFuture.addListener(
       {
@@ -232,10 +287,19 @@ fun CameraScreen(
     )
   }
 
+  val isGreenState = frameStatus == CardFrameStatus.LOCKED_GREEN
+  val targetBorderColor =
+    when (frameStatus) {
+      CardFrameStatus.LOCKED_GREEN -> FrameDetectedGreen
+      CardFrameStatus.PARTIAL -> FrameSearchingRed.copy(alpha = 0.92f)
+      CardFrameStatus.STABILIZING -> Color.White.copy(alpha = 0.96f)
+      CardFrameStatus.NONE -> Color.White.copy(alpha = 0.88f)
+    }
+
   val frameBorderColor by
     animateColorAsState(
-      targetValue = if (isCardDetected) FrameDetectedGreen else Color.White.copy(alpha = 0.88f),
-      animationSpec = tween(durationMillis = 180),
+      targetValue = targetBorderColor,
+      animationSpec = tween(durationMillis = 160),
       label = "frame_border_color",
     )
 
@@ -244,11 +308,11 @@ fun CameraScreen(
     val viewW = with(density) { maxWidth.toPx() }
     val viewH = with(density) { maxHeight.toPx() }
 
-    // Exact 5:7 (2.5 x 3.5 inch) poker card proportions, centered on screen
-    val maxFrameW = viewW * 0.66f
-    val maxFrameH = viewH * 0.56f
-    val frameW = min(maxFrameW, maxFrameH * CardTransform.CARD_ASPECT_RATIO)
-    val frameH = frameW / CardTransform.CARD_ASPECT_RATIO
+    // Centered 40% screen width poker-card frame with exact 5:7 (2.5 x 3.5 inch) ratio
+    val maxFrameW = viewW * 0.40f
+    val maxFrameH = viewH * 0.48f
+    val frameW = min(maxFrameW, maxFrameH * DetectedCardQuad.CARD_ASPECT_RATIO)
+    val frameH = frameW / DetectedCardQuad.CARD_ASPECT_RATIO
 
     viewWidthPxState = viewW
     viewHeightPxState = viewH
@@ -260,14 +324,13 @@ fun CameraScreen(
       modifier = Modifier.fillMaxSize(),
     )
 
-    // Slightly darkened outer overlay + crisp 5:7 rounded rectangle framing guide
+    // Darkened outside area + crisp 40%-width 5:7 rounded card framing overlay
     Canvas(modifier = Modifier.fillMaxSize().testTag("camera_framing_overlay")) {
       val left = (size.width - frameW) / 2f
       val top = (size.height - frameH) / 2f
-      val cornerRadiusPx = frameW * 0.068f
+      val cornerRadiusPx = frameW * 0.072f
       val cr = CornerRadius(cornerRadiusPx, cornerRadiusPx)
 
-      // Darken area outside the 5:7 card frame so the frame stands out clearly
       val scrimPath =
         Path().apply {
           fillType = PathFillType.EvenOdd
@@ -279,25 +342,23 @@ fun CameraScreen(
             ),
           )
         }
-      drawPath(path = scrimPath, color = Color.Black.copy(alpha = 0.48f))
+      drawPath(path = scrimPath, color = Color.Black.copy(alpha = 0.52f))
 
-      // Subtle inner green wash when card is detected inside the frame
-      if (isCardDetected) {
+      if (isGreenState) {
         drawRoundRect(
-          color = FrameDetectedGreen.copy(alpha = 0.10f),
+          color = FrameDetectedGreen.copy(alpha = 0.14f),
           topLeft = Offset(left, top),
           size = Size(frameW, frameH),
           cornerRadius = cr,
         )
       }
 
-      // Main 5:7 rounded rectangle border
       drawRoundRect(
         color = frameBorderColor,
         topLeft = Offset(left, top),
         size = Size(frameW, frameH),
         cornerRadius = cr,
-        style = Stroke(width = (if (isCardDetected) 3.5.dp else 2.2.dp).toPx()),
+        style = Stroke(width = (if (isGreenState) 3.2.dp else 2.2.dp).toPx()),
       )
     }
 
@@ -307,27 +368,36 @@ fun CameraScreen(
       modifier =
         Modifier
           .fillMaxWidth()
-          .padding(top = hintOffsetTopDp.coerceAtLeast(76.dp)),
+          .padding(top = hintOffsetTopDp.coerceAtLeast(80.dp)),
       contentAlignment = Alignment.Center,
     ) {
       Surface(
         shape = RoundedCornerShape(50),
         color =
-          if (isCardDetected) FrameDetectedGreen.copy(alpha = 0.22f)
-          else Color.Black.copy(alpha = 0.56f),
+          when (frameStatus) {
+            CardFrameStatus.LOCKED_GREEN -> FrameDetectedGreen.copy(alpha = 0.24f)
+            CardFrameStatus.PARTIAL -> FrameSearchingRed.copy(alpha = 0.22f)
+            else -> Color.Black.copy(alpha = 0.58f)
+          },
         border =
           BorderStroke(
             width = 1.dp,
             color =
-              if (isCardDetected) FrameDetectedGreen.copy(alpha = 0.85f)
-              else Color.White.copy(alpha = 0.22f),
+              when (frameStatus) {
+                CardFrameStatus.LOCKED_GREEN -> FrameDetectedGreen.copy(alpha = 0.85f)
+                CardFrameStatus.PARTIAL -> FrameSearchingRed.copy(alpha = 0.78f)
+                else -> Color.White.copy(alpha = 0.24f)
+              },
           ),
       ) {
         Text(
           text =
-            if (isCardDetected) stringResource(R.string.camera_card_detected)
-            else stringResource(R.string.camera_frame_hint),
-          color = if (isCardDetected) Color(0xFFD1FAE5) else Color.White,
+            when (frameStatus) {
+              CardFrameStatus.LOCKED_GREEN -> stringResource(R.string.camera_card_detected)
+              CardFrameStatus.STABILIZING -> stringResource(R.string.camera_card_stabilizing)
+              else -> stringResource(R.string.camera_frame_hint)
+            },
+          color = if (isGreenState) Color(0xFFD1FAE5) else Color.White,
           fontSize = 13.sp,
           fontWeight = FontWeight.Medium,
           modifier =
@@ -433,7 +503,7 @@ fun CameraScreen(
       }
     }
 
-    // Bottom shutter button
+    // Bottom manual shutter button (always available as manual fallback)
     Box(
       modifier =
         Modifier
@@ -447,55 +517,13 @@ fun CameraScreen(
           Modifier
             .size(82.dp)
             .clip(CircleShape)
-            .border(3.dp, if (isCardDetected) FrameDetectedGreen else Color.White, CircleShape)
+            .border(3.dp, if (isGreenState) FrameDetectedGreen else Color.White, CircleShape)
             .padding(6.dp)
             .clip(CircleShape)
             .background(if (isCapturing) ChampagneGold.copy(alpha = 0.7f) else Color.White)
             .clickable(enabled = !isCapturing) {
-              isCapturing = true
-              captureError = null
-              imageCapture.takePicture(
-                cameraExecutor,
-                object : ImageCapture.OnImageCapturedCallback() {
-                  override fun onCaptureSuccess(image: ImageProxy) {
-                    val bitmap =
-                      imageProxyToBitmap(
-                        image,
-                        mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
-                      )
-                    image.close()
-                    val initialTransform =
-                      bitmap?.let { bmp ->
-                        val frameTransform =
-                          computeFrameTransformOnBitmap(
-                            bitmapWidth = bmp.width,
-                            bitmapHeight = bmp.height,
-                            viewWidth = viewWidthPxState,
-                            viewHeight = viewHeightPxState,
-                            frameWidth = frameWidthPxState,
-                          )
-                        // Extract tightly cropped card frame area for clean card-bound analysis
-                        refineTransformOnCroppedFrame(bmp, frameTransform)
-                      } ?: CardTransform()
-
-                    ContextCompat.getMainExecutor(context).execute {
-                      isCapturing = false
-                      if (bitmap != null) {
-                        onPhotoCaptured(bitmap, initialTransform)
-                      } else {
-                        captureError = "Failed to decode captured photo"
-                      }
-                    }
-                  }
-
-                  override fun onError(exception: ImageCaptureException) {
-                    ContextCompat.getMainExecutor(context).execute {
-                      isCapturing = false
-                      captureError = "Capture failed, please try again"
-                    }
-                  }
-                },
-              )
+              autoCaptureTriggered = true
+              performCapture()
             }
             .testTag("camera_shutter_button"),
         contentAlignment = Alignment.Center,
@@ -513,25 +541,34 @@ fun CameraScreen(
 }
 
 /**
- * Lightweight real-time playing-card detector analyzing ONLY the centered 5:7 framing ROI.
- * Detects clear rectangular card boundaries & interior contrast separation inside the frame.
+ * Real-time playing-card verifier inside the centered 40%-width 5:7 ROI.
+ * Checks bright neutral cardstock, 4 rectangular edges/corners matching 5:7 proportions,
+ * and continuous stability (~500ms) before reporting LOCKED_GREEN for auto-capture.
  */
 private class CardFrameDetector(
   private val getFrameRatios: () -> Pair<Float, Float>,
   private val getPreviewAspect: () -> Float,
-  private val onDetectedChanged: (Boolean) -> Unit,
+  private val onStatusChanged: (CardFrameStatus) -> Unit,
 ) : ImageAnalysis.Analyzer {
 
-  private var hitStreak = 0
+  private var validSinceMs = 0L
+  private var lastInnerMean = -1f
   private var missStreak = 0
-  private var lastState = false
+  private var lastEmitted = CardFrameStatus.NONE
+
+  fun reset() {
+    validSinceMs = 0L
+    lastInnerMean = -1f
+    missStreak = 0
+    lastEmitted = CardFrameStatus.NONE
+  }
 
   override fun analyze(image: ImageProxy) {
     try {
-      val plane = image.planes.firstOrNull() ?: return
-      val buffer = plane.buffer
-      val rowStride = plane.rowStride
-      val pixelStride = plane.pixelStride
+      val yPlane = image.planes.firstOrNull() ?: return
+      val yBuf = yPlane.buffer
+      val yRowStride = yPlane.rowStride
+      val yPixStride = yPlane.pixelStride
       val rawW = image.width
       val rawH = image.height
       val rotation = image.imageInfo.rotationDegrees
@@ -543,7 +580,6 @@ private class CardFrameDetector(
       val viewAspect = getPreviewAspect()
       val imgAspect = rotW.toFloat() / rotH.toFloat().coerceAtLeast(1f)
 
-      // Account for PreviewView FILL_CENTER cropping
       val visibleNormW: Float
       val visibleNormH: Float
       if (imgAspect > viewAspect) {
@@ -554,8 +590,9 @@ private class CardFrameDetector(
         visibleNormH = imgAspect / viewAspect
       }
 
-      val roiNormW = (frameRatioW * visibleNormW * 1.24f).coerceIn(0.15f, 0.96f)
-      val roiNormH = (frameRatioH * visibleNormH * 1.24f).coerceIn(0.15f, 0.96f)
+      // Expanded ROI margin (1.28x) around the 40% frame to verify outer background vs card
+      val roiNormW = (frameRatioW * visibleNormW * 1.28f).coerceIn(0.14f, 0.94f)
+      val roiNormH = (frameRatioH * visibleNormH * 1.28f).coerceIn(0.14f, 0.94f)
       val roiLeft = (0.5f - roiNormW / 2f) * rotW
       val roiTop = (0.5f - roiNormH / 2f) * rotH
       val roiW = roiNormW * rotW
@@ -578,120 +615,107 @@ private class CardFrameDetector(
             }
           val px = sx.roundToInt().coerceIn(0, rawW - 1)
           val py = sy.roundToInt().coerceIn(0, rawH - 1)
-          val idx = py * rowStride + px * pixelStride
-          val luma = (buffer.get(idx).toInt() and 0xFF).toFloat()
-          grid[gy * gridW + gx] = luma
+          val idx = py * yRowStride + px * yPixStride
+          grid[gy * gridW + gx] = (yBuf.get(idx).toInt() and 0xFF).toFloat()
         }
       }
 
-      // Inner 5:7 card area spans approx gx in [4..30], gy in [5..43]
+      // Inner 5:7 rectangle occupies roughly gx in [4..30], gy in [5..43]
       var innerSum = 0f
-      var innerCount = 0
+      var innerBrightCount = 0
+      var innerTotal = 0
       var outerSum = 0f
       var outerCount = 0
+
       for (gy in 0 until gridH) {
         for (gx in 0 until gridW) {
           val v = grid[gy * gridW + gx]
-          if (gx in 5..29 && gy in 6..42) {
+          if (gx in 6..28 && gy in 7..41) {
             innerSum += v
-            innerCount++
+            innerTotal++
+            if (v >= 115f) innerBrightCount++
           } else if (gx <= 2 || gx >= 32 || gy <= 3 || gy >= 45) {
             outerSum += v
             outerCount++
           }
         }
       }
-      val innerMean = innerSum / max(1, innerCount)
-      val outerMean = outerSum / max(1, outerCount)
-      val contrastDiff = abs(innerMean - outerMean)
 
-      // Edge gradients along the 4 inner border strips of the 5:7 frame
+      val innerMean = innerSum / max(1, innerTotal)
+      val outerMean = outerSum / max(1, outerCount)
+      val brightFraction = innerBrightCount.toFloat() / max(1, innerTotal)
+      val whiteContrast = innerMean - outerMean
+
+      // Verify 4 sides (contour & 5:7 proportion bounds)
       var leftEdge = 0f
       var rightEdge = 0f
-      for (gy in 8..40) {
+      for (gy in 9..39) {
         leftEdge += abs(grid[gy * gridW + 5] - grid[gy * gridW + 2])
         rightEdge += abs(grid[gy * gridW + 29] - grid[gy * gridW + 32])
       }
-      leftEdge /= 33f
-      rightEdge /= 33f
+      leftEdge /= 31f
+      rightEdge /= 31f
 
       var topEdge = 0f
       var bottomEdge = 0f
-      for (gx in 7..27) {
+      for (gx in 8..26) {
         topEdge += abs(grid[6 * gridW + gx] - grid[3 * gridW + gx])
         bottomEdge += abs(grid[42 * gridW + gx] - grid[45 * gridW + gx])
       }
-      topEdge /= 21f
-      bottomEdge /= 21f
+      topEdge /= 19f
+      bottomEdge /= 19f
 
-      val sideEdgesPresent =
-        listOf(leftEdge, rightEdge, topEdge, bottomEdge).count { it >= 16f }
-      val detectedNow =
-        (sideEdgesPresent >= 3 && contrastDiff >= 14f) ||
-          (sideEdgesPresent >= 4 && (leftEdge + rightEdge + topEdge + bottomEdge) / 4f >= 18f)
+      // Check 4 corners have sharp outward transitions (distinguishes whole card from cropped wall)
+      val tlCorner = abs(grid[8 * gridW + 7] - grid[3 * gridW + 2])
+      val trCorner = abs(grid[8 * gridW + 27] - grid[3 * gridW + 32])
+      val blCorner = abs(grid[40 * gridW + 7] - grid[45 * gridW + 2])
+      val brCorner = abs(grid[40 * gridW + 27] - grid[45 * gridW + 32])
+      val cornersPresent = listOf(tlCorner, trCorner, blCorner, brCorner).count { it >= 16f }
 
-      if (detectedNow) {
-        hitStreak++
+      val sideEdgesPresent = listOf(leftEdge, rightEdge, topEdge, bottomEdge).count { it >= 15f }
+      val isWhiteCard = innerMean >= 108f && brightFraction >= 0.45f && whiteContrast >= 14f
+
+      val validCardNow = isWhiteCard && sideEdgesPresent >= 3 && cornersPresent >= 3
+      val partialSignal = !validCardNow && (sideEdgesPresent >= 2 || whiteContrast >= 12f)
+
+      val now = SystemClock.elapsedRealtime()
+      val nextStatus: CardFrameStatus
+      if (validCardNow) {
         missStreak = 0
-        if (!lastState && hitStreak >= 3) {
-          lastState = true
-          onDetectedChanged(true)
+        val movedTooMuch = lastInnerMean >= 0f && abs(innerMean - lastInnerMean) > 16f
+        lastInnerMean = innerMean
+
+        if (validSinceMs == 0L || movedTooMuch) {
+          validSinceMs = now
         }
+        val elapsed = now - validSinceMs
+        nextStatus =
+          if (elapsed >= STABILITY_DURATION_MS) CardFrameStatus.LOCKED_GREEN
+          else CardFrameStatus.STABILIZING
       } else {
         missStreak++
-        hitStreak = 0
-        if (lastState && missStreak >= 5) {
-          lastState = false
-          onDetectedChanged(false)
+        if (missStreak >= 3) {
+          validSinceMs = 0L
+          lastInnerMean = -1f
         }
+        nextStatus =
+          if (validSinceMs > 0L && missStreak < 3) CardFrameStatus.STABILIZING
+          else if (partialSignal) CardFrameStatus.PARTIAL
+          else CardFrameStatus.NONE
+      }
+
+      if (nextStatus != lastEmitted) {
+        lastEmitted = nextStatus
+        onStatusChanged(nextStatus)
       }
     } finally {
       image.close()
     }
   }
-}
 
-/**
- * Computes the exact normalized CardTransform corresponding to the centered 5:7 camera overlay
- * frame under PreviewView.ScaleType.FILL_CENTER.
- */
-private fun computeFrameTransformOnBitmap(
-  bitmapWidth: Int,
-  bitmapHeight: Int,
-  viewWidth: Float,
-  viewHeight: Float,
-  frameWidth: Float,
-): CardTransform {
-  val bmpW = bitmapWidth.toFloat().coerceAtLeast(1f)
-  val bmpH = bitmapHeight.toFloat().coerceAtLeast(1f)
-  val vw = viewWidth.coerceAtLeast(1f)
-  val vh = viewHeight.coerceAtLeast(1f)
-  val fillScale = max(vw / bmpW, vh / bmpH)
-  val cardWidthOnBitmap = frameWidth / fillScale
-  val widthNorm = (cardWidthOnBitmap / bmpW).coerceIn(0.12f, 0.85f)
-  return CardTransform(
-    centerX = 0.5f,
-    centerY = 0.5f,
-    widthNorm = widthNorm,
-    rotationDegrees = 0f,
-  )
-}
-
-/**
- * Crops the captured bitmap strictly to the centered 5:7 frame area for clean card-edge
- * analysis and returns the verified CardTransform.
- */
-private fun refineTransformOnCroppedFrame(
-  fullBitmap: Bitmap,
-  frameTransform: CardTransform,
-): CardTransform {
-  val cropW = (frameTransform.widthNorm * fullBitmap.width).roundToInt().coerceIn(24, fullBitmap.width)
-  val cropH = (cropW / CardTransform.CARD_ASPECT_RATIO).roundToInt().coerceIn(24, fullBitmap.height)
-  val left = ((fullBitmap.width - cropW) / 2f).roundToInt().coerceIn(0, fullBitmap.width - cropW)
-  val top = ((fullBitmap.height - cropH) / 2f).roundToInt().coerceIn(0, fullBitmap.height - cropH)
-  val tightCrop = Bitmap.createBitmap(fullBitmap, left, top, cropW, cropH)
-  tightCrop.recycle()
-  return frameTransform
+  companion object {
+    private const val STABILITY_DURATION_MS = 500L
+  }
 }
 
 @Composable

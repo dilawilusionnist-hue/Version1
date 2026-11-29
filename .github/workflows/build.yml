@@ -3,7 +3,12 @@ name: Build Android APK
 on:
   push:
     branches: [ "main" ]
+    paths-ignore:
+      - 'keystore/**'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -22,20 +27,35 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure debug keystore exists
+      - name: Ensure persistent signing keystore exists
         run: |
-          if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -f keystore/app-signing.jks ]; then
+            mkdir -p keystore
+            keytool -genkeypair \
+              -keystore keystore/app-signing.jks \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Arcana Signing,O=Arcana,C=US"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add keystore/app-signing.jks
+            git commit -m "chore: generate persistent app signing keystore [skip ci]"
+            git push
           fi
+          cp keystore/app-signing.jks debug.keystore
 
       - name: Make gradlew executable
         run: chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug -PappVersionCode=${{ github.run_number }} --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
+          name: app-debug.apk
           path: app/build/outputs/apk/debug/*.apk

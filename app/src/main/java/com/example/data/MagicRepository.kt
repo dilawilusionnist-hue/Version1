@@ -1,11 +1,16 @@
 package com.example.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -13,7 +18,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.CardCompositor
-import com.example.model.CardTransform
+import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PlayingCard
 import java.io.File
@@ -146,7 +151,7 @@ class MagicRepository(private val context: Context) {
     }
 
   suspend fun commitPerformanceReveal(
-    transform: CardTransform,
+    quad: DetectedCardQuad,
     card: PlayingCard,
   ): GalleryPhoto? =
     withContext(Dispatchers.Default) {
@@ -159,7 +164,7 @@ class MagicRepository(private val context: Context) {
 
       val composited =
         try {
-          CardCompositor.compositeCard(context, source, transform, card)
+          CardCompositor.compositeCard(context, source, quad, card)
         } finally {
           source.recycle()
         }
@@ -183,6 +188,45 @@ class MagicRepository(private val context: Context) {
         _galleryPhotos.value.firstOrNull { it.id == outFile.name }
       }
     }
+
+  suspend fun savePhotoToDevicePictures(filePath: String): Boolean =
+    withContext(Dispatchers.IO) {
+      val sourceFile = File(filePath)
+      if (!sourceFile.exists()) return@withContext false
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values =
+          ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Arcana")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+          }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+          ?: return@withContext false
+        return@withContext try {
+          resolver.openOutputStream(uri)?.use { out ->
+            sourceFile.inputStream().use { input -> input.copyTo(out) }
+          }
+          values.clear()
+          values.put(MediaStore.Images.Media.IS_PENDING, 0)
+          resolver.update(uri, values, null, null)
+          true
+        } catch (_: Exception) {
+          runCatching { resolver.delete(uri, null, null) }
+          false
+        }
+      } else {
+        false
+      }
+    }
+
+  fun getShareableUri(filePath: String): Uri =
+    FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.fileprovider",
+      File(filePath),
+    )
 
   suspend fun resetAndDeleteLastPerformancePhoto(): Boolean =
     withContext(Dispatchers.IO) {

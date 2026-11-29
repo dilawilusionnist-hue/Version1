@@ -1,7 +1,9 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.view.KeyEvent
@@ -23,18 +25,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.GalleryPhoto
+import com.example.ui.screens.ArmedPhotoScreen
 import com.example.ui.screens.BlackoutScreen
 import com.example.ui.screens.CameraScreen
-import com.example.ui.screens.CardAdjustScreen
+import com.example.ui.screens.DetectingCardScreen
+import com.example.ui.screens.DetectionFailedScreen
 import com.example.ui.screens.FakeLockScreen
 import com.example.ui.screens.GalleryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.OptionsScreen
+import com.example.ui.screens.ResultScreen
 import com.example.ui.theme.ArcanaTheme
 import com.example.ui.theme.ObsidianBg
 import com.example.viewmodel.AppDestination
@@ -126,12 +133,15 @@ private fun ArcanaAppRoot(
     }
   }
 
-  val isInPerformance =
-    destination is AppDestination.Performance ||
-      (destination as? AppDestination.Gallery)?.fromPerformance == true
+  val isImmersivePerformance =
+    when (val dest = destination) {
+      is AppDestination.Performance -> dest.stage !is PerformanceStage.Result
+      is AppDestination.Gallery -> dest.fromPerformance
+      else -> false
+    }
 
-  DisposableEffect(isInPerformance) {
-    onPerformanceModeChanged(isInPerformance)
+  DisposableEffect(isImmersivePerformance) {
+    onPerformanceModeChanged(isImmersivePerformance)
     onDispose { }
   }
 
@@ -178,12 +188,25 @@ private fun ArcanaAppRoot(
           pinDigits = pinDigits,
           wrongPinShakeTrigger = wrongPinShakeTrigger,
           showWrongPinText = showWrongPinText,
-          onPhotoCaptured = { bmp, transform -> viewModel.onPhotoCaptured(bmp, transform) },
+          statusBanner = statusBanner,
+          onClearStatusBanner = { viewModel.clearStatusBanner() },
+          onPhotoCaptured = { bmp -> viewModel.onPhotoCaptured(bmp) },
           onRetake = { viewModel.retakePhoto() },
-          onConfirmFrame = { bmp, transform -> viewModel.confirmCardFrame(bmp, transform) },
           onBlackScreenTap = { viewModel.onBlackScreenTapped() },
           onPinDigitPress = { digit -> viewModel.onPinDigitPressed(digit) },
           onPinBackspace = { viewModel.onPinBackspace() },
+          onSaveAndShare = { photo ->
+            viewModel.saveAndSharePhoto(photo) { shareUri ->
+              val shareIntent =
+                Intent(Intent.ACTION_SEND).apply {
+                  type = "image/jpeg"
+                  putExtra(Intent.EXTRA_STREAM, shareUri)
+                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+              context.startActivity(Intent.createChooser(shareIntent, "Share Photo"))
+            }
+          },
+          onOpenGallery = { viewModel.openGalleryFromResult() },
           onBackToHome = { viewModel.navigateHome() },
         )
       }
@@ -195,16 +218,19 @@ private fun ArcanaAppRoot(
 private fun PerformanceFlowHost(
   stage: PerformanceStage,
   lockBackgroundPath: String?,
-  galleryPhotos: List<com.example.model.GalleryPhoto>,
+  galleryPhotos: List<GalleryPhoto>,
   pinDigits: String,
   wrongPinShakeTrigger: Int,
   showWrongPinText: Boolean,
-  onPhotoCaptured: (android.graphics.Bitmap, com.example.model.CardTransform) -> Unit,
+  statusBanner: String?,
+  onClearStatusBanner: () -> Unit,
+  onPhotoCaptured: (Bitmap) -> Unit,
   onRetake: () -> Unit,
-  onConfirmFrame: (android.graphics.Bitmap, com.example.model.CardTransform) -> Unit,
   onBlackScreenTap: () -> Unit,
   onPinDigitPress: (Char) -> Unit,
   onPinBackspace: () -> Unit,
+  onSaveAndShare: (GalleryPhoto) -> Unit,
+  onOpenGallery: () -> Unit,
   onBackToHome: () -> Unit,
 ) {
   Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -216,25 +242,22 @@ private fun PerformanceFlowHost(
         )
       }
 
-      is PerformanceStage.FrameAdjust -> {
-        CardAdjustScreen(
-          captureBitmap = stage.captureBitmap,
-          isArmed = false,
-          initialTransform = stage.initialTransform,
+      is PerformanceStage.Detecting -> {
+        DetectingCardScreen(onCancel = onRetake)
+      }
+
+      is PerformanceStage.DetectionFailed -> {
+        DetectionFailedScreen(
+          message = stage.message,
           onRetake = onRetake,
-          onConfirm = { transform -> onConfirmFrame(stage.captureBitmap, transform) },
-          onBackFromArmed = onBackToHome,
+          onBackToHome = onBackToHome,
         )
       }
 
       is PerformanceStage.Armed -> {
-        CardAdjustScreen(
+        ArmedPhotoScreen(
           captureBitmap = stage.captureBitmap,
-          isArmed = true,
-          initialTransform = stage.transform,
-          onRetake = onRetake,
-          onConfirm = {},
-          onBackFromArmed = onBackToHome,
+          onBackToHome = onBackToHome,
         )
       }
 
@@ -243,17 +266,31 @@ private fun PerformanceFlowHost(
       }
 
       is PerformanceStage.FakeLockScreen,
+      is PerformanceStage.ProcessingReveal,
       is PerformanceStage.Unlocking -> {
         val unlocking = stage is PerformanceStage.Unlocking
+        val processing = stage is PerformanceStage.ProcessingReveal
         if (unlocking) {
-          // Render the unlocked Gallery underneath while the FakeLockScreen slides up
-          GalleryScreen(
-            photos = galleryPhotos,
-            selectedPhotoId = null,
-            isImmersivePerformance = true,
-            onSelectPhoto = {},
-            onBackToHome = onBackToHome,
-          )
+          val unlockPhoto = stage.photo
+          if (unlockPhoto != null) {
+            ResultScreen(
+              photo = unlockPhoto,
+              statusMessage = statusBanner,
+              onClearStatus = onClearStatusBanner,
+              onSaveAndShare = onSaveAndShare,
+              onRetake = onRetake,
+              onOpenGallery = onOpenGallery,
+              onBackToHome = onBackToHome,
+            )
+          } else {
+            GalleryScreen(
+              photos = galleryPhotos,
+              selectedPhotoId = null,
+              isImmersivePerformance = true,
+              onSelectPhoto = {},
+              onBackToHome = onBackToHome,
+            )
+          }
         }
         FakeLockScreen(
           lockBackgroundPath = lockBackgroundPath,
@@ -263,6 +300,25 @@ private fun PerformanceFlowHost(
           isUnlocking = unlocking,
           onDigitPress = onPinDigitPress,
           onBackspace = onPinBackspace,
+        )
+        if (processing) {
+          DetectingCardScreen(
+            title = stringResource(R.string.processing_reveal_title),
+            subtitle = "",
+            onCancel = {},
+          )
+        }
+      }
+
+      is PerformanceStage.Result -> {
+        ResultScreen(
+          photo = stage.photo,
+          statusMessage = statusBanner,
+          onClearStatus = onClearStatusBanner,
+          onSaveAndShare = onSaveAndShare,
+          onRetake = onRetake,
+          onOpenGallery = onOpenGallery,
+          onBackToHome = onBackToHome,
         )
       }
     }

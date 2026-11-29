@@ -1,0 +1,421 @@
+package com.example.ui.screens
+
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.model.GalleryPhoto
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.MutedText
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.ObsidianBorder
+import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.SilverText
+import java.io.File
+import kotlinx.coroutines.delay
+
+@Composable
+fun DetectingCardScreen(
+  title: String = stringResource(R.string.detecting_card_title),
+  subtitle: String = stringResource(R.string.detecting_card_subtitle),
+  onCancel: () -> Unit,
+) {
+  BackHandler { onCancel() }
+
+  Box(
+    modifier = Modifier.fillMaxSize().background(ObsidianBg).testTag("detecting_card_screen"),
+    contentAlignment = Alignment.Center,
+  ) {
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      modifier = Modifier.padding(32.dp),
+    ) {
+      CircularProgressIndicator(
+        color = ChampagneGold,
+        strokeWidth = 3.dp,
+        modifier = Modifier.size(44.dp),
+      )
+      Spacer(modifier = Modifier.height(20.dp))
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        color = SilverText,
+        fontWeight = FontWeight.SemiBold,
+      )
+      if (subtitle.isNotBlank()) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MutedText,
+          textAlign = TextAlign.Center,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+fun DetectionFailedScreen(
+  message: String,
+  onRetake: () -> Unit,
+  onBackToHome: () -> Unit,
+) {
+  BackHandler { onRetake() }
+
+  Box(
+    modifier =
+      Modifier
+        .fillMaxSize()
+        .background(ObsidianBg)
+        .padding(24.dp)
+        .testTag("detection_failed_screen"),
+    contentAlignment = Alignment.Center,
+  ) {
+    Surface(
+      shape = RoundedCornerShape(24.dp),
+      color = ObsidianCard,
+      border = BorderStroke(1.dp, ObsidianBorder),
+      modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.padding(26.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.ErrorOutline,
+          contentDescription = null,
+          tint = Color(0xFFEF4444),
+          modifier = Modifier.size(46.dp),
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+          text = stringResource(R.string.detection_failed_title),
+          style = MaterialTheme.typography.titleLarge,
+          color = SilverText,
+          textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+          text = message,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MutedText,
+          textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+        Button(
+          onClick = onRetake,
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = ChampagneGold,
+              contentColor = ObsidianBg,
+            ),
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.fillMaxWidth().height(52.dp).testTag("detection_failed_retake_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.CameraAlt,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = stringResource(R.string.action_retake),
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+          onClick = onBackToHome,
+          border = BorderStroke(1.dp, Color.Transparent),
+          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("detection_failed_home_button"),
+        ) {
+          Text(text = "Home", color = MutedText)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Displays the clean silent captured photo with zero UI clutter while waiting for hardware
+ * Volume Down to enter blackout mode.
+ */
+@Composable
+fun ArmedPhotoScreen(
+  captureBitmap: Bitmap,
+  onBackToHome: () -> Unit,
+) {
+  BackHandler { onBackToHome() }
+
+  val imageBitmap = remember(captureBitmap) { captureBitmap.asImageBitmap() }
+
+  Box(
+    modifier = Modifier.fillMaxSize().background(Color.Black).testTag("armed_photo_screen"),
+    contentAlignment = Alignment.Center,
+  ) {
+    Image(
+      bitmap = imageBitmap,
+      contentDescription = "Captured photo",
+      contentScale = ContentScale.Crop,
+      modifier = Modifier.fillMaxSize(),
+    )
+  }
+}
+
+@Composable
+fun ResultScreen(
+  photo: GalleryPhoto,
+  statusMessage: String?,
+  onClearStatus: () -> Unit,
+  onSaveAndShare: (GalleryPhoto) -> Unit,
+  onRetake: () -> Unit,
+  onOpenGallery: () -> Unit,
+  onBackToHome: () -> Unit,
+) {
+  BackHandler { onBackToHome() }
+
+  LaunchedEffect(statusMessage) {
+    if (statusMessage != null) {
+      delay(2400)
+      onClearStatus()
+    }
+  }
+
+  var scale by remember(photo.id) { mutableFloatStateOf(1f) }
+  var offset by remember(photo.id) { mutableStateOf(Offset.Zero) }
+
+  Box(
+    modifier =
+      Modifier
+        .fillMaxSize()
+        .background(Color(0xFF0B0C10))
+        .testTag("result_screen"),
+  ) {
+    // Full-screen zoomable generated photo
+    Box(
+      modifier =
+        Modifier
+          .fillMaxSize()
+          .padding(bottom = 84.dp)
+          .pointerInput(photo.id) {
+            detectTapGestures(
+              onDoubleTap = {
+                if (scale > 1.2f) {
+                  scale = 1f
+                  offset = Offset.Zero
+                } else {
+                  scale = 2.4f
+                }
+              },
+            )
+          }
+          .pointerInput(photo.id) {
+            detectTransformGestures { _, pan, zoom, _ ->
+              val next = (scale * zoom).coerceIn(1f, 4f)
+              scale = next
+              offset = if (next > 1.02f) offset + pan else Offset.Zero
+            }
+          },
+      contentAlignment = Alignment.Center,
+    ) {
+      AsyncImage(
+        model = File(photo.filePath),
+        contentDescription = "Generated trick photo",
+        contentScale = ContentScale.Fit,
+        modifier =
+          Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+              scaleX = scale
+              scaleY = scale
+              translationX = offset.x
+              translationY = offset.y
+            },
+      )
+    }
+
+    // Minimal top bar for clean navigation back or into full Photos grid
+    Row(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .statusBarsPadding()
+          .padding(horizontal = 12.dp, vertical = 10.dp)
+          .align(Alignment.TopCenter),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.52f)) {
+        IconButton(
+          onClick = onBackToHome,
+          modifier = Modifier.size(48.dp).testTag("result_back_button"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+            contentDescription = "Back to home",
+            tint = Color.White,
+          )
+        }
+      }
+
+      Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.52f)) {
+        IconButton(
+          onClick = onOpenGallery,
+          modifier = Modifier.size(48.dp).testTag("result_gallery_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.PhotoLibrary,
+            contentDescription = "Open photos gallery",
+            tint = Color.White,
+          )
+        }
+      }
+    }
+
+    // Optional feedback toast banner when saved to Pictures
+    if (statusMessage != null) {
+      Surface(
+        shape = RoundedCornerShape(50),
+        color = ObsidianCard.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+        modifier =
+          Modifier
+            .align(Alignment.BottomCenter)
+            .navigationBarsPadding()
+            .padding(bottom = 96.dp),
+      ) {
+        Text(
+          text = statusMessage,
+          color = SilverText,
+          fontSize = 13.sp,
+          modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        )
+      }
+    }
+
+    // Bottom Result Bar: strictly two clear buttons (Retake and Save / Share)
+    Surface(
+      color = Color(0xFF0E0F14).copy(alpha = 0.94f),
+      border = BorderStroke(1.dp, ObsidianBorder),
+      modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
+    ) {
+      Row(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        OutlinedButton(
+          onClick = onRetake,
+          border = BorderStroke(1.dp, ObsidianBorder),
+          shape = RoundedCornerShape(14.dp),
+          modifier =
+            Modifier
+              .weight(1f)
+              .height(52.dp)
+              .testTag("result_retake_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.CameraAlt,
+            contentDescription = null,
+            tint = SilverText,
+            modifier = Modifier.size(19.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = stringResource(R.string.action_retake),
+            color = SilverText,
+            fontWeight = FontWeight.Medium,
+          )
+        }
+
+        Button(
+          onClick = { onSaveAndShare(photo) },
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = ChampagneGold,
+              contentColor = ObsidianBg,
+            ),
+          shape = RoundedCornerShape(14.dp),
+          modifier =
+            Modifier
+              .weight(1.25f)
+              .height(52.dp)
+              .testTag("result_save_share_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Share,
+            contentDescription = null,
+            modifier = Modifier.size(19.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = stringResource(R.string.action_save_share),
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+      }
+    }
+  }
+}

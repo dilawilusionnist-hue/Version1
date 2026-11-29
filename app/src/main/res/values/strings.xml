@@ -21,5 +21,13 @@
     <string name="option_reset_title">Reset &amp; Delete Last Photo</string>
     <string name="option_reset_desc">Remove the most recent performance photo from the app gallery</string>
     <string name="camera_frame_hint">Place the card inside the frame</string>
+    <string name="camera_card_stabilizing">Hold steady…</string>
     <string name="camera_card_detected">Card detected</string>
+    <string name="detecting_card_title">Detecting card…</string>
+    <string name="detecting_card_subtitle">Aligning corners &amp; lighting automatically</string>
+    <string name="detection_failed_title">Card Not Detected</string>
+    <string name="detection_failed_body">Could not find all 4 corners of a playing card inside the frame. Hold the card steady in good light and retake.</string>
+    <string name="processing_reveal_title">Preparing photo…</string>
+    <string name="action_save_share">Save / Share</string>
+    <string name="action_retake">Retake</string>
 </resources>

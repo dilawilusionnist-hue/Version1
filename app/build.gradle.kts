@@ -13,11 +13,13 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
+    val ciVersionCode =
+      providers.gradleProperty("appVersionCode").map { it.toIntOrNull() ?: 1 }.getOrElse(1)
     applicationId = "com.aistudio.arcanatrick.xkmqvr"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = ciVersionCode
+    versionName = "1.0.$ciVersionCode"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
