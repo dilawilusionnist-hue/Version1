@@ -36,6 +36,7 @@ import com.example.model.GalleryPhoto
 import com.example.ui.screens.ArmedPhotoScreen
 import com.example.ui.screens.BlackoutScreen
 import com.example.ui.screens.CameraScreen
+import com.example.ui.screens.CardAssetGalleryScreen
 import com.example.ui.screens.DetectingCardScreen
 import com.example.ui.screens.DetectionFailedScreen
 import com.example.ui.screens.FakeLockScreen
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
       navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
     )
     WindowCompat.setDecorFitsSystemWindows(window, false)
+    viewModel.validateCardAssetsOnStartup()
 
     setContent {
       ArcanaTheme {
@@ -114,6 +116,7 @@ private fun ArcanaAppRoot(
   val wrongPinShakeTrigger by viewModel.wrongPinShakeTrigger.collectAsStateWithLifecycle()
   val showWrongPinText by viewModel.showWrongPinText.collectAsStateWithLifecycle()
   val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+  val assetValidationSummary by viewModel.assetValidationSummary.collectAsStateWithLifecycle()
 
   // Request camera permission cleanly on first launch
   val cameraPermissionLauncher =
@@ -152,6 +155,14 @@ private fun ArcanaAppRoot(
         HomeScreen(
           onPerformanceClick = { viewModel.openPerformance() },
           onOptionsClick = { viewModel.openOptions() },
+          onOpenAssetGallery = { viewModel.openAssetGallery() },
+        )
+      }
+
+      is AppDestination.AssetGallery -> {
+        CardAssetGalleryScreen(
+          summary = assetValidationSummary,
+          onBack = { viewModel.navigateHome() },
         )
       }
 
@@ -207,6 +218,7 @@ private fun ArcanaAppRoot(
               context.startActivity(Intent.createChooser(shareIntent, "Share Photo"))
             }
           },
+          onExportDebugImages = { viewModel.exportDebugPipelineImages() },
           onOpenGallery = { viewModel.openGalleryFromResult() },
           onBackToHome = { viewModel.navigateHome() },
         )
@@ -231,6 +243,7 @@ private fun PerformanceFlowHost(
   onPinDigitPress: (Char) -> Unit,
   onPinBackspace: () -> Unit,
   onSaveAndShare: (GalleryPhoto) -> Unit,
+  onExportDebugImages: () -> Unit,
   onOpenGallery: () -> Unit,
   onBackToHome: () -> Unit,
 ) {
@@ -279,6 +292,7 @@ private fun PerformanceFlowHost(
               statusMessage = statusBanner,
               onClearStatus = onClearStatusBanner,
               onSaveAndShare = onSaveAndShare,
+              onExportDebugImages = onExportDebugImages,
               onRetake = onRetake,
               onOpenGallery = onOpenGallery,
               onBackToHome = onBackToHome,
@@ -317,6 +331,7 @@ private fun PerformanceFlowHost(
           statusMessage = statusBanner,
           onClearStatus = onClearStatusBanner,
           onSaveAndShare = onSaveAndShare,
+          onExportDebugImages = onExportDebugImages,
           onRetake = onRetake,
           onOpenGallery = onOpenGallery,
           onBackToHome = onBackToHome,

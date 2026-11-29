@@ -39,6 +39,7 @@ class MagicRepository(private val context: Context) {
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
   private val pendingCaptureFile: File = File(context.filesDir, "pending_capture.jpg")
+  private val debugPipelineDir: File = File(context.cacheDir, "debug_pipeline").apply { mkdirs() }
 
   private val _galleryPhotos = MutableStateFlow<List<GalleryPhoto>>(emptyList())
   val galleryPhotos: StateFlow<List<GalleryPhoto>> = _galleryPhotos.asStateFlow()
@@ -163,7 +164,13 @@ class MagicRepository(private val context: Context) {
 
       val composited =
         try {
-          AceOfDiamondsProcessor.renderReplacement(context, source, target, card)
+          AceOfDiamondsProcessor.renderReplacement(
+            context = context,
+            source = source,
+            target = target,
+            chosenCard = card,
+            debugOutputDir = debugPipelineDir,
+          )
         } finally {
           source.recycle()
         }
@@ -186,6 +193,45 @@ class MagicRepository(private val context: Context) {
         refreshGallerySync()
         _galleryPhotos.value.firstOrNull { it.id == outFile.name }
       }
+    }
+
+  suspend fun saveDebugImagesToDevicePictures(): Int =
+    withContext(Dispatchers.IO) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext 0
+      val names =
+        listOf(
+          "flat_real_card.png",
+          "ink_mask.png",
+          "new_face_warped.png",
+          "final_result.png",
+        )
+      val stamp = System.currentTimeMillis()
+      val resolver = context.contentResolver
+      var savedCount = 0
+      for (name in names) {
+        val src = File(debugPipelineDir, name)
+        if (!src.exists()) continue
+        val values =
+          ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "debug_${stamp}_$name")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ArcanaDebug")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+          }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: continue
+        try {
+          resolver.openOutputStream(uri)?.use { out ->
+            src.inputStream().use { input -> input.copyTo(out) }
+          }
+          values.clear()
+          values.put(MediaStore.Images.Media.IS_PENDING, 0)
+          resolver.update(uri, values, null, null)
+          savedCount++
+        } catch (_: Exception) {
+          runCatching { resolver.delete(uri, null, null) }
+        }
+      }
+      savedCount
     }
 
   suspend fun savePhotoToDevicePictures(filePath: String): Boolean =

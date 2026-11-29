@@ -5,9 +5,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.MagicRepository
 import com.example.magic.AceOfDiamondsProcessor
+import com.example.magic.CardAssetValidator
 import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PasscodeParser
@@ -32,6 +34,8 @@ sealed interface AppDestination {
     val fromPerformance: Boolean = false,
     val selectedPhotoId: String? = null,
   ) : AppDestination
+
+  data object AssetGallery : AppDestination
 }
 
 sealed interface PerformanceStage {
@@ -99,7 +103,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   private val _statusBanner = MutableStateFlow<String?>(null)
   val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+  private val _assetValidationSummary =
+    MutableStateFlow<CardAssetValidator.DeckValidationSummary?>(null)
+  val assetValidationSummary: StateFlow<CardAssetValidator.DeckValidationSummary?> =
+    _assetValidationSummary.asStateFlow()
+
   private var isProcessingReveal = false
+  private var didStartupAssetValidation = false
 
   val shouldInterceptVolumeDown: Boolean
     get() {
@@ -119,6 +129,25 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _statusBanner.value = null
     isProcessingReveal = false
     _destination.value = AppDestination.Performance(PerformanceStage.Camera)
+  }
+
+  fun validateCardAssetsOnStartup() {
+    if (!BuildConfig.DEBUG || didStartupAssetValidation) return
+    didStartupAssetValidation = true
+    viewModelScope.launch(Dispatchers.IO) {
+      val summary = CardAssetValidator.validateAllInDebug(getApplication())
+      _assetValidationSummary.value = summary
+    }
+  }
+
+  fun openAssetGallery() {
+    _statusBanner.value = null
+    _destination.value = AppDestination.AssetGallery
+    if (_assetValidationSummary.value == null) {
+      viewModelScope.launch(Dispatchers.IO) {
+        _assetValidationSummary.value = CardAssetValidator.validateAll(getApplication())
+      }
+    }
   }
 
   fun openOptions() {
@@ -266,6 +295,15 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       } else if (!saved) {
         _statusBanner.value = "Could not share photo"
       }
+    }
+  }
+
+  fun exportDebugPipelineImages() {
+    viewModelScope.launch {
+      val count = repository.saveDebugImagesToDevicePictures()
+      _statusBanner.value =
+        if (count > 0) "Saved $count debug images to Pictures/ArcanaDebug"
+        else "No debug pipeline images available"
     }
   }
 

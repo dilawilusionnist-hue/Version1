@@ -477,7 +477,7 @@ fun OptionsScreen(
                   Spacer(modifier = Modifier.height(4.dp))
                   Text(
                     text =
-                      "Capture photo → align frame & Confirm → press Volume Down to black out screen → tap black screen for lock screen → enter 4-digit card PIN.",
+                      "Align Ace of Diamonds inside the green zone & capture → press Volume Down to black out screen → tap black screen for lock screen → enter 4-digit card PIN.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MutedText,
                   )

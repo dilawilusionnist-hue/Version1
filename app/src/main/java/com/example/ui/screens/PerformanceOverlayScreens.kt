@@ -226,6 +226,7 @@ fun ResultScreen(
   statusMessage: String?,
   onClearStatus: () -> Unit,
   onSaveAndShare: (GalleryPhoto) -> Unit,
+  onExportDebugImages: () -> Unit = {},
   onRetake: () -> Unit,
   onOpenGallery: () -> Unit,
   onBackToHome: () -> Unit,
@@ -265,6 +266,7 @@ fun ResultScreen(
                   scale = 2.4f
                 }
               },
+              onLongPress = { onExportDebugImages() },
             )
           }
           .pointerInput(photo.id) {

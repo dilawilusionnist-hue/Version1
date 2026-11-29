@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,10 +58,12 @@ import com.example.ui.theme.ObsidianCardElevated
 import com.example.ui.theme.SilverText
 import com.example.ui.theme.SubtleText
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
   onPerformanceClick: () -> Unit,
   onOptionsClick: () -> Unit,
+  onOpenAssetGallery: () -> Unit,
 ) {
   Box(
     modifier =
@@ -128,6 +132,13 @@ fun HomeScreen(
               fontWeight = FontWeight.Bold,
             ),
           color = SilverText,
+          modifier =
+            Modifier
+              .combinedClickable(
+                onClick = {},
+                onLongClick = onOpenAssetGallery,
+              )
+              .testTag("home_title_text"),
         )
 
         Spacer(modifier = Modifier.height(6.dp))
