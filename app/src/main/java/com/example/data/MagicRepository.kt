@@ -17,8 +17,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.magic.CardCompositor
-import com.example.model.DetectedCardQuad
+import com.example.magic.AceOfDiamondsProcessor
 import com.example.model.GalleryPhoto
 import com.example.model.PlayingCard
 import java.io.File
@@ -151,7 +150,7 @@ class MagicRepository(private val context: Context) {
     }
 
   suspend fun commitPerformanceReveal(
-    quad: DetectedCardQuad,
+    target: AceOfDiamondsProcessor.VerifiedAceTarget,
     card: PlayingCard,
   ): GalleryPhoto? =
     withContext(Dispatchers.Default) {
@@ -164,7 +163,7 @@ class MagicRepository(private val context: Context) {
 
       val composited =
         try {
-          CardCompositor.compositeCard(context, source, quad, card)
+          AceOfDiamondsProcessor.renderReplacement(context, source, target, card)
         } finally {
           source.recycle()
         }

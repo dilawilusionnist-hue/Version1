@@ -7,7 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
 import com.example.data.MagicRepository
-import com.example.magic.CardCornerDetector
+import com.example.magic.AceOfDiamondsProcessor
 import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PasscodeParser
@@ -43,12 +43,12 @@ sealed interface PerformanceStage {
 
   data class Armed(
     val captureBitmap: Bitmap,
-    val quad: DetectedCardQuad,
+    val target: AceOfDiamondsProcessor.VerifiedAceTarget,
   ) : PerformanceStage
 
-  data class Blackout(val quad: DetectedCardQuad) : PerformanceStage
+  data class Blackout(val target: AceOfDiamondsProcessor.VerifiedAceTarget) : PerformanceStage
 
-  data class FakeLockScreen(val quad: DetectedCardQuad) : PerformanceStage
+  data class FakeLockScreen(val target: AceOfDiamondsProcessor.VerifiedAceTarget) : PerformanceStage
 
   data object ProcessingReveal : PerformanceStage
 
@@ -149,17 +149,20 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _destination.value = AppDestination.Home
   }
 
-  fun onPhotoCaptured(bitmap: Bitmap) {
+  fun onPhotoCaptured(bitmap: Bitmap, guideQuad: DetectedCardQuad) {
     _destination.value = AppDestination.Performance(PerformanceStage.Detecting)
     viewModelScope.launch {
-      val detectedQuad = withContext(Dispatchers.Default) { CardCornerDetector.detectCardQuad(bitmap) }
-      if (detectedQuad == null) {
+      val verified =
+        withContext(Dispatchers.Default) {
+          AceOfDiamondsProcessor.locateAndVerify(bitmap, guideQuad)
+        }
+      if (verified == null) {
         bitmap.recycle()
         val msg = getApplication<Application>().getString(R.string.detection_failed_body)
         _destination.value = AppDestination.Performance(PerformanceStage.DetectionFailed(msg))
       } else {
         repository.savePendingCapture(bitmap)
-        _destination.value = AppDestination.Performance(PerformanceStage.Armed(bitmap, detectedQuad))
+        _destination.value = AppDestination.Performance(PerformanceStage.Armed(bitmap, verified))
       }
     }
   }
@@ -177,7 +180,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       is PerformanceStage.Armed -> {
         _pinDigits.value = ""
         _showWrongPinText.value = false
-        _destination.value = AppDestination.Performance(PerformanceStage.Blackout(stage.quad))
+        _destination.value = AppDestination.Performance(PerformanceStage.Blackout(stage.target))
         true
       }
       is PerformanceStage.Blackout,
@@ -192,7 +195,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _pinDigits.value = ""
     _showWrongPinText.value = false
     _destination.value =
-      AppDestination.Performance(PerformanceStage.FakeLockScreen(blackout.quad))
+      AppDestination.Performance(PerformanceStage.FakeLockScreen(blackout.target))
   }
 
   fun onPinDigitPressed(digit: Char) {
@@ -226,7 +229,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           isProcessingReveal = true
           delay(90)
           _destination.value = AppDestination.Performance(PerformanceStage.ProcessingReveal)
-          val createdPhoto = repository.commitPerformanceReveal(lockStage.quad, parsedCard)
+          val createdPhoto = repository.commitPerformanceReveal(lockStage.target, parsedCard)
           _destination.value = AppDestination.Performance(PerformanceStage.Unlocking(createdPhoto))
           delay(290)
           _pinDigits.value = ""

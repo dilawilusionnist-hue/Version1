@@ -31,6 +31,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.ui.screens.ArmedPhotoScreen
 import com.example.ui.screens.BlackoutScreen
@@ -190,7 +191,7 @@ private fun ArcanaAppRoot(
           showWrongPinText = showWrongPinText,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
-          onPhotoCaptured = { bmp -> viewModel.onPhotoCaptured(bmp) },
+          onPhotoCaptured = { bmp, guideQuad -> viewModel.onPhotoCaptured(bmp, guideQuad) },
           onRetake = { viewModel.retakePhoto() },
           onBlackScreenTap = { viewModel.onBlackScreenTapped() },
           onPinDigitPress = { digit -> viewModel.onPinDigitPressed(digit) },
@@ -224,7 +225,7 @@ private fun PerformanceFlowHost(
   showWrongPinText: Boolean,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
-  onPhotoCaptured: (Bitmap) -> Unit,
+  onPhotoCaptured: (Bitmap, DetectedCardQuad) -> Unit,
   onRetake: () -> Unit,
   onBlackScreenTap: () -> Unit,
   onPinDigitPress: (Char) -> Unit,
