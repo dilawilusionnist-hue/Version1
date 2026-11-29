@@ -186,7 +186,7 @@ object AceOfDiamondsProcessor {
     val newInkLayer = buildMatchedNewInkLayer(rawCard, sceneStats)
     rawCard.recycle()
 
-    val compositedFlat = multiplyInkOntoPaper(paperIlluminationMap, newInkLayer)
+    val compositedFlat = multiplyInkOntoPaper(paperIlluminationMap, newInkLayer, sceneStats.noiseSigma)
     paperIlluminationMap.release()
     newInkLayer.release()
 
@@ -522,21 +522,11 @@ object AceOfDiamondsProcessor {
       return VerificationOutcome(isValid = false, needsRotate180 = false)
     }
 
-    // Check upright vs 180-deg inverted orientation using vertical layout inside TL index box:
-    // Upright Ace of Diamonds has the larger "A" letter in upper half of TL and smaller diamond below.
-    val tlUpper = redMask.submat(Rect(10, 24, 155, 125))
-    val tlLower = redMask.submat(Rect(10, 149, 155, 120))
-    val brUpper = redMask.submat(Rect(FLAT_W - 165, FLAT_H - 269, 155, 120))
-    val brLower = redMask.submat(Rect(FLAT_W - 165, FLAT_H - 149, 155, 125))
+    // Check upright vs 180-deg inverted orientation using the "A" glyph shape in top-left index:
+    // Find largest upper-corner red contour ("A") inside TL (y in 24..165) and compare top vs bottom mass.
+    // Upright "A" is narrow at the top apex and wider at the crossbar/legs in the lower half.
+    val needsRotate180 = isAceIndexInverted180(tlSub)
 
-    val uprightScore = Core.countNonZero(tlUpper) + Core.countNonZero(brLower)
-    val invertedScore = Core.countNonZero(tlLower) + Core.countNonZero(brUpper)
-    val needsRotate180 = invertedScore > uprightScore * 1.35
-
-    tlUpper.release()
-    tlLower.release()
-    brUpper.release()
-    brLower.release()
     tlSub.release()
     brSub.release()
     centerSub.release()
@@ -546,6 +536,45 @@ object AceOfDiamondsProcessor {
     lab.release()
 
     return VerificationOutcome(isValid = true, needsRotate180 = needsRotate180)
+  }
+
+  private fun isAceIndexInverted180(tlRedMask: Mat): Boolean {
+    // Upper ~58% of TL index box contains the "A" glyph (165x260 -> rows 0..150)
+    val letterH = (tlRedMask.rows() * 0.58).roundToInt().coerceIn(20, tlRedMask.rows())
+    val letterRoi = tlRedMask.submat(Rect(0, 0, tlRedMask.cols(), letterH))
+    val letterClone = letterRoi.clone()
+    val contours = ArrayList<MatOfPoint>()
+    val hierarchy = Mat()
+    Imgproc.findContours(letterClone, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+    letterClone.release()
+    hierarchy.release()
+
+    val bestBox =
+      contours
+        .map { c ->
+          val r = Imgproc.boundingRect(c)
+          c.release()
+          r
+        }
+        .filter { it.width >= 8 && it.height >= 14 }
+        .maxByOrNull { it.width * it.height }
+
+    if (bestBox == null) {
+      letterRoi.release()
+      return false
+    }
+
+    val thirdH = (bestBox.height / 3).coerceAtLeast(3)
+    val topSlice = letterRoi.submat(Rect(bestBox.x, bestBox.y, bestBox.width, thirdH))
+    val botSlice = letterRoi.submat(Rect(bestBox.x, bestBox.y + bestBox.height - thirdH, bestBox.width, thirdH))
+    val topPixels = Core.countNonZero(topSlice)
+    val botPixels = Core.countNonZero(botSlice)
+    topSlice.release()
+    botSlice.release()
+    letterRoi.release()
+
+    // Inverted "A" has its wide crossbar/two legs in top third and narrow apex in bottom third
+    return topPixels > botPixels * 1.45
   }
 
   /**
@@ -696,6 +725,7 @@ object AceOfDiamondsProcessor {
     val paperR: Double,
     val shadowFloor: Double,
     val blurSigma: Double,
+    val noiseSigma: Double,
   )
 
   private fun measureFlatCardSceneStats(paperFlatBgr: Mat): FlatCardSceneStats {
@@ -710,6 +740,19 @@ object AceOfDiamondsProcessor {
     val lapStd = org.opencv.core.MatOfDouble()
     Core.meanStdDev(lap, lapMean, lapStd)
     val lapVar = lapStd.get(0, 0)[0]
+
+    val lowPass = Mat()
+    val diff = Mat()
+    Imgproc.GaussianBlur(gray, lowPass, Size(9.0, 9.0), 0.0)
+    Core.subtract(gray, lowPass, diff, Mat(), CvType.CV_16SC1)
+    val nMean = org.opencv.core.MatOfDouble()
+    val nStd = org.opencv.core.MatOfDouble()
+    Core.meanStdDev(diff, nMean, nStd)
+    val noiseSigma = nStd.get(0, 0)[0].coerceIn(1.5, 8.0)
+    lowPass.release()
+    diff.release()
+    nMean.release()
+    nStd.release()
 
     val minMax = Core.minMaxLoc(gray)
     val shadowFloor = minMax.minVal.coerceIn(14.0, 62.0)
@@ -733,6 +776,7 @@ object AceOfDiamondsProcessor {
       paperR = mean[2].coerceIn(60.0, 250.0),
       shadowFloor = shadowFloor,
       blurSigma = blurSigma,
+      noiseSigma = noiseSigma,
     )
   }
 
@@ -886,9 +930,14 @@ object AceOfDiamondsProcessor {
   }
 
   /**
-   * Multiply blend: result = paper_illumination_map * (new_ink_layer / 255f)
+   * Multiply blend: result = paper_illumination_map * (new_ink_layer / 255f),
+   * plus subtle matched sensor noise on printed ink regions so dark inks retain natural grain.
    */
-  private fun multiplyInkOntoPaper(paperBgr: Mat, inkLayerBgr: Mat): Mat {
+  private fun multiplyInkOntoPaper(
+    paperBgr: Mat,
+    inkLayerBgr: Mat,
+    noiseSigma: Double,
+  ): Mat {
     val paperF = Mat()
     val inkF = Mat()
     paperBgr.convertTo(paperF, CvType.CV_32FC3)
@@ -896,6 +945,27 @@ object AceOfDiamondsProcessor {
 
     val prod = Mat()
     Core.multiply(paperF, inkF, prod)
+
+    // Add gentle sensor grain scaled by ink presence so dark/colored ink doesn't look overly smooth
+    val inkGray = Mat()
+    Imgproc.cvtColor(inkLayerBgr, inkGray, Imgproc.COLOR_BGR2GRAY)
+    val onesMat = Mat(FLAT_H, FLAT_W, CvType.CV_32FC1, Scalar(1.0))
+    val inkPresence = Mat()
+    inkGray.convertTo(inkGray, CvType.CV_32FC1, 1.0 / 255.0)
+    Core.subtract(onesMat, inkGray, inkPresence)
+    onesMat.release()
+    inkGray.release()
+
+    val noise = Mat(FLAT_H, FLAT_W, CvType.CV_32FC3)
+    Core.randn(noise, 0.0, noiseSigma * 0.55)
+    val inkPres3 = Mat()
+    Core.merge(listOf(inkPresence, inkPresence, inkPresence), inkPres3)
+    Core.multiply(noise, inkPres3, noise)
+    Core.add(prod, noise, prod)
+    inkPresence.release()
+    inkPres3.release()
+    noise.release()
+
     val out = Mat()
     prod.convertTo(out, CvType.CV_8UC3)
 
