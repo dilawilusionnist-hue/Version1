@@ -4,14 +4,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.test.core.app.ApplicationProvider
+import com.example.magic.CardAssetLoader
 import com.example.magic.CardCompositor
-import com.example.magic.PlayingCardRenderer
 import com.example.model.CardTransform
 import com.example.model.PlayingCard
 import com.example.model.Rank
 import com.example.model.Suit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -29,7 +30,8 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `render all 52 playing cards and composite onto photo`() {
+  fun `load all 52 Bicycle card assets and composite onto photo`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
     val photo = Bitmap.createBitmap(800, 1000, Bitmap.Config.ARGB_8888)
     photo.eraseColor(Color.rgb(65, 58, 52))
 
@@ -44,15 +46,16 @@ class ExampleRobolectricTest {
     for (suit in Suit.entries) {
       for (rank in Rank.entries) {
         val card = PlayingCard(suit, rank)
-        val cardBmp = PlayingCardRenderer.renderCard(card)
-        assertEquals(750, cardBmp.width)
-        assertEquals(1050, cardBmp.height)
+        val cardBmp = CardAssetLoader.loadCardBitmap(context, card)
+        assertTrue(cardBmp.width > 50)
+        assertTrue(cardBmp.height > 80)
         cardBmp.recycle()
       }
     }
 
     val composited =
       CardCompositor.compositeCard(
+        context = context,
         source = photo,
         transform = transform,
         card = PlayingCard(Suit.DIAMONDS, Rank.EIGHT),

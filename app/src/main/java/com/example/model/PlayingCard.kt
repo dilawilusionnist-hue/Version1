@@ -4,12 +4,13 @@ enum class Suit(
   val digit: Int,
   val symbol: String,
   val displayName: String,
+  val assetCode: String,
   val isRed: Boolean,
 ) {
-  SPADES(1, "♠", "Spades", false),
-  HEARTS(2, "♥", "Hearts", true),
-  CLUBS(3, "♣", "Clubs", false),
-  DIAMONDS(4, "♦", "Diamonds", true);
+  SPADES(1, "♠", "Spades", "S", false),
+  HEARTS(2, "♥", "Hearts", "H", true),
+  CLUBS(3, "♣", "Clubs", "C", false),
+  DIAMONDS(4, "♦", "Diamonds", "D", true);
 
   companion object {
     fun fromDigit(digit: Int): Suit? = entries.firstOrNull { it.digit == digit }
@@ -46,6 +47,10 @@ data class PlayingCard(
 ) {
   val label: String
     get() = "${rank.fullName} of ${suit.displayName}"
+
+  /** Matches extracted Bicycle asset filename in assets/cards/, e.g. AS.png, 2H.png, 10D.png, KC.png */
+  val assetFileName: String
+    get() = "${rank.cornerLabel}${suit.assetCode}.png"
 }
 
 object PasscodeParser {

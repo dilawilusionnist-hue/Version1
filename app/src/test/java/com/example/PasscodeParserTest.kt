@@ -52,4 +52,12 @@ class PasscodeParserTest {
     assertNull(PasscodeParser.parse("123"))
     assertNull(PasscodeParser.parse("12345"))
   }
+
+  @Test
+  fun assetFileNamesMatchExpectedNaming() {
+    assertEquals("AS.png", PasscodeParser.parse("1001")?.assetFileName)
+    assertEquals("2H.png", PasscodeParser.parse("2502")?.assetFileName)
+    assertEquals("10D.png", PasscodeParser.parse("4910")?.assetFileName)
+    assertEquals("KC.png", PasscodeParser.parse("3113")?.assetFileName)
+  }
 }

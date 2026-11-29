@@ -1,5 +1,6 @@
 package com.example.magic
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
@@ -22,9 +23,10 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Composites a selected playing card onto the spectator photo at the marked position, size, and
- * rotation while adapting ambient luminance, color temperature, directional lighting gradient, soft
- * cast shadow, and subtle photographic sensor grain.
+ * Composites one of the 52 real Bicycle playing card images onto the spectator photo at the marked
+ * position, size, and rotation while preserving the original aspect ratio (no stretching) and
+ * adapting ambient luminance, color temperature, directional lighting, cast shadow, and subtle
+ * camera grain.
  */
 object CardCompositor {
 
@@ -40,6 +42,7 @@ object CardCompositor {
   )
 
   fun compositeCard(
+    context: Context,
     source: Bitmap,
     transform: CardTransform,
     card: PlayingCard,
@@ -47,8 +50,13 @@ object CardCompositor {
     val result = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(result)
 
+    // Load real Bicycle card PNG from assets/cards/ with original quality
+    val rawCard = CardAssetLoader.loadCardBitmap(context, card)
+    val naturalRatio = rawCard.width.toFloat() / rawCard.height.toFloat().coerceAtLeast(1f)
+
+    // Preserve exact native aspect ratio of the card image (no stretching)
     val cardWidthPx = (transform.widthNorm * source.width).coerceAtLeast(36f)
-    val cardHeightPx = cardWidthPx / CardTransform.CARD_ASPECT_RATIO
+    val cardHeightPx = cardWidthPx / naturalRatio
     val centerXPx = transform.centerX * source.width
     val centerYPx = transform.centerY * source.height
 
@@ -62,8 +70,6 @@ object CardCompositor {
         angleDeg = transform.rotationDegrees,
       )
 
-    // Render crisp card and scale to target size
-    val rawCard = PlayingCardRenderer.renderCard(card)
     val targetW = cardWidthPx.roundToInt().coerceAtLeast(24)
     val targetH = cardHeightPx.roundToInt().coerceAtLeast(34)
     val scaledCard = Bitmap.createScaledBitmap(rawCard, targetW, targetH, true)
@@ -71,7 +77,6 @@ object CardCompositor {
       rawCard.recycle()
     }
 
-    // Apply scene lighting, color cast, directional shading, edge feathering, and sensor grain
     val litCard = applyPhotographicAdaptation(scaledCard, lighting)
     scaledCard.recycle()
 
@@ -81,7 +86,7 @@ object CardCompositor {
 
     val halfW = targetW / 2f
     val halfH = targetH / 2f
-    val cornerRadius = targetW * 0.062f
+    val cornerRadius = targetW * 0.072f
 
     // Determine shadow offset opposite to brighter side of scene
     val lightBiasX = (lighting.rightLuma - lighting.leftLuma).coerceIn(-0.25f, 0.25f)
@@ -93,7 +98,13 @@ object CardCompositor {
     val shadowBlur = max(6f, targetW * 0.045f)
     val shadowPaint =
       Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb((88 * (0.4f + lighting.avgLuma * 0.6f)).roundToInt().coerceIn(30, 110), 0, 0, 0)
+        color =
+          Color.argb(
+            (88 * (0.4f + lighting.avgLuma * 0.6f)).roundToInt().coerceIn(30, 110),
+            0,
+            0,
+            0,
+          )
         maskFilter = BlurMaskFilter(shadowBlur, BlurMaskFilter.Blur.NORMAL)
       }
     canvas.drawRoundRect(
@@ -111,7 +122,7 @@ object CardCompositor {
     // 2. Subtle dark contact ambient occlusion along card border
     val contactPaint =
       Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(54, 0, 0, 0)
+        color = Color.argb(50, 0, 0, 0)
         maskFilter = BlurMaskFilter(max(2f, targetW * 0.012f), BlurMaskFilter.Blur.NORMAL)
       }
     canvas.drawRoundRect(
@@ -121,7 +132,7 @@ object CardCompositor {
       contactPaint,
     )
 
-    // 3. Draw adapted playing card bitmap
+    // 3. Draw adapted Bicycle card bitmap
     val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     canvas.drawBitmap(litCard, -halfW, -halfH, cardPaint)
     litCard.recycle()
@@ -157,7 +168,6 @@ object CardCompositor {
     var rightLuma = 0.0
     var rightCount = 0
 
-    // Sample points inside and just around the card boundary (excluding saturated outliers)
     val steps = listOf(-0.6f, -0.35f, 0f, 0.35f, 0.6f)
     for (nx in steps) {
       for (ny in steps) {
@@ -201,16 +211,14 @@ object CardCompositor {
     val avgB = (sumB / safeCount).toFloat().coerceAtLeast(0.05f)
     val avgLuma = (sumLuma / safeCount).toFloat().coerceIn(0.18f, 0.95f)
 
-    // Normalize RGB color balance relative to green channel to capture warm/cool ambient cast
     val meanChannel = (avgR + avgG + avgB) / 3f
-    val rawRScale = (avgR / meanChannel).coerceIn(0.82f, 1.18f)
-    val rawGScale = (avgG / meanChannel).coerceIn(0.86f, 1.14f)
-    val rawBScale = (avgB / meanChannel).coerceIn(0.80f, 1.18f)
+    val rawRScale = (avgR / meanChannel).coerceIn(0.84f, 1.16f)
+    val rawGScale = (avgG / meanChannel).coerceIn(0.88f, 1.12f)
+    val rawBScale = (avgB / meanChannel).coerceIn(0.82f, 1.16f)
 
-    // Blend gently (40%) so white card stays believable without taking extreme hand skin tint
-    val rScale = 1f + (rawRScale - 1f) * 0.38f
-    val gScale = 1f + (rawGScale - 1f) * 0.38f
-    val bScale = 1f + (rawBScale - 1f) * 0.38f
+    val rScale = 1f + (rawRScale - 1f) * 0.32f
+    val gScale = 1f + (rawGScale - 1f) * 0.32f
+    val bScale = 1f + (rawBScale - 1f) * 0.32f
 
     return LightingSample(
       avgLuma = avgLuma,
@@ -230,10 +238,9 @@ object CardCompositor {
     val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(out)
 
-    // Brightness scale: keep card brighter than background shadows, but dim realistically in dark rooms
-    val brightnessFactor = (0.58f + lighting.avgLuma * 0.44f).coerceIn(0.54f, 0.98f)
-    // Slight contrast softening so blacks aren't unnaturally pure #000000 vs camera shadow floor
-    val blackLift = ((1f - lighting.avgLuma) * 14f).coerceIn(3f, 16f)
+    // Note: real Bicycle sheet stock is already natural warm ivory (~218/255), so scale lightly
+    val brightnessFactor = (0.76f + lighting.avgLuma * 0.34f).coerceIn(0.72f, 1.08f)
+    val blackLift = ((1f - lighting.avgLuma) * 10f).coerceIn(2f, 12f)
 
     val cm =
       ColorMatrix(
@@ -267,11 +274,11 @@ object CardCompositor {
       }
     canvas.drawBitmap(cardBitmap, 0f, 0f, adaptedPaint)
 
-    // Directional light gradient overlay matching scene light gradient
+    // Subtle directional lighting gradient
     val dx = (lighting.leftLuma - lighting.rightLuma).coerceIn(-0.35f, 0.35f)
     val dy = (lighting.topLuma - lighting.bottomLuma).coerceIn(-0.35f, 0.35f)
-    val topLeftAlpha = ((0.04f + max(0f, -dx - dy) * 0.22f) * 255f).roundToInt().coerceIn(0, 56)
-    val botRightAlpha = ((0.04f + max(0f, dx + dy) * 0.22f) * 255f).roundToInt().coerceIn(0, 56)
+    val topLeftAlpha = ((0.03f + max(0f, -dx - dy) * 0.20f) * 255f).roundToInt().coerceIn(0, 48)
+    val botRightAlpha = ((0.03f + max(0f, dx + dy) * 0.20f) * 255f).roundToInt().coerceIn(0, 48)
 
     val shadingPaint =
       Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -293,18 +300,18 @@ object CardCompositor {
       }
     canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), shadingPaint)
 
-    // Subtle photographic grain so card surface matches camera sensor noise
+    // Light camera sensor grain
     val grainPaint =
       Paint().apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
       }
     val rng = Random(1337)
-    val grainCount = min(3500, (w * h) / 45)
+    val grainCount = min(2800, (w * h) / 50)
     for (i in 0 until grainCount) {
       val gx = rng.nextFloat() * w
       val gy = rng.nextFloat() * h
       grainPaint.color =
-        if (i % 2 == 0) Color.argb(12, 0, 0, 0) else Color.argb(10, 255, 255, 255)
+        if (i % 2 == 0) Color.argb(9, 0, 0, 0) else Color.argb(8, 255, 255, 255)
       canvas.drawPoint(gx, gy, grainPaint)
     }
 

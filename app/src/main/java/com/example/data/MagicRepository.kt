@@ -159,7 +159,7 @@ class MagicRepository(private val context: Context) {
 
       val composited =
         try {
-          CardCompositor.compositeCard(source, transform, card)
+          CardCompositor.compositeCard(context, source, transform, card)
         } finally {
           source.recycle()
         }

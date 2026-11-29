@@ -86,10 +86,10 @@ fun CardAdjustScreen(
 
   val imageBitmap = remember(captureBitmap) { captureBitmap.asImageBitmap() }
 
-  var centerX by remember { mutableFloatStateOf(initialTransform.centerX) }
-  var centerY by remember { mutableFloatStateOf(initialTransform.centerY) }
-  var widthNorm by remember { mutableFloatStateOf(initialTransform.widthNorm) }
-  var rotationDegrees by remember { mutableFloatStateOf(initialTransform.rotationDegrees) }
+  var centerX by remember(captureBitmap, initialTransform) { mutableFloatStateOf(initialTransform.centerX) }
+  var centerY by remember(captureBitmap, initialTransform) { mutableFloatStateOf(initialTransform.centerY) }
+  var widthNorm by remember(captureBitmap, initialTransform) { mutableFloatStateOf(initialTransform.widthNorm) }
+  var rotationDegrees by remember(captureBitmap, initialTransform) { mutableFloatStateOf(initialTransform.rotationDegrees) }
 
   Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
     // Photo canvas + exact 1:1 normalized coordinate frame

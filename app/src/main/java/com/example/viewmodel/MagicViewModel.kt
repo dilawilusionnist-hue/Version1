@@ -33,7 +33,10 @@ sealed interface AppDestination {
 sealed interface PerformanceStage {
   data object Camera : PerformanceStage
 
-  data class FrameAdjust(val captureBitmap: Bitmap) : PerformanceStage
+  data class FrameAdjust(
+    val captureBitmap: Bitmap,
+    val initialTransform: CardTransform = CardTransform(),
+  ) : PerformanceStage
 
   data class Armed(
     val captureBitmap: Bitmap,
@@ -137,8 +140,9 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _destination.value = AppDestination.Home
   }
 
-  fun onPhotoCaptured(bitmap: Bitmap) {
-    _destination.value = AppDestination.Performance(PerformanceStage.FrameAdjust(bitmap))
+  fun onPhotoCaptured(bitmap: Bitmap, initialTransform: CardTransform = CardTransform()) {
+    _destination.value =
+      AppDestination.Performance(PerformanceStage.FrameAdjust(bitmap, initialTransform))
   }
 
   fun retakePhoto() {
