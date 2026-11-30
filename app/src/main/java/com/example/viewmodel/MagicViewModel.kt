@@ -241,13 +241,21 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _destination.value =
       AppDestination.Performance(PerformanceStage.Detecting(ProcessingProgressStage.DETECTING))
     viewModelScope.launch {
-      val verified =
+      val outcome =
         withContext(Dispatchers.Default) {
-          AceOfDiamondsProcessor.locateAndVerify(payload.workingBitmap, payload.guideQuad)
+          AceOfDiamondsProcessor.locateAndVerifyDetailed(
+            source = payload.workingBitmap,
+            guideQuad = payload.guideQuad,
+            previewQuad = payload.previewQuad,
+          )
         }
+      val verified = outcome.target
       if (verified == null) {
         payload.workingBitmap.recycle()
-        val msg = getApplication<Application>().getString(R.string.detection_failed_body)
+        val resId =
+          if (outcome.lowEdgeConfidence) R.string.detection_failed_low_edge_confidence
+          else R.string.detection_failed_body
+        val msg = getApplication<Application>().getString(resId)
         _destination.value = AppDestination.Performance(PerformanceStage.DetectionFailed(msg))
       } else {
         repository.savePendingCapture(payload.workingBitmap)

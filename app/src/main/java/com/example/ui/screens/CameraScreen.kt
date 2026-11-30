@@ -137,6 +137,7 @@ data class CapturedCameraPayload(
   val originalHeight: Int,
   val decodeMs: Long,
   val guideQuad: DetectedCardQuad,
+  val previewQuad: DetectedCardQuad? = null,
 )
 
 /**
@@ -221,6 +222,7 @@ fun CameraScreen(
   var frameHeightPxState by remember { mutableFloatStateOf(1f) }
 
   val lastAnalyzedMs = remember { AtomicLong(0L) }
+  val readyQuadHistory = remember { ArrayDeque<DetectedCardQuad>(MagicPipelineConstants.PREVIEW_QUAD_SMOOTH_FRAMES + 1) }
   val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
 
   // Fire ONE subtle haptic click when transitioning from RED -> GREEN
@@ -272,6 +274,7 @@ fun CameraScreen(
     liveHint = LiveHint.CARD_NOT_DETECTED
     isZoneGreen = false
     readySinceMs = 0L
+    readyQuadHistory.clear()
 
     val providerFuture = ProcessCameraProvider.getInstance(context)
     providerFuture.addListener(
@@ -298,9 +301,9 @@ fun CameraScreen(
           }
           lastAnalyzedMs.set(now)
 
-          val hint =
+          val result =
             try {
-              LiveCardAnalyzer.analyzePreviewFrame(
+              LiveCardAnalyzer.analyzePreviewFrameWithQuad(
                 image = image,
                 mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
                 viewWidth = viewWidthPxState,
@@ -309,23 +312,33 @@ fun CameraScreen(
                 frameHeight = frameHeightPxState,
               )
             } catch (_: Exception) {
-              LiveHint.CARD_NOT_DETECTED
+              LiveCardAnalyzer.LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
             } finally {
               image.close()
             }
 
           mainExecutor.execute {
             if (isDisposed.get()) return@execute
+            val hint = result.hint
             liveHint = hint
             val ts = SystemClock.elapsedRealtime()
             if (hint == LiveHint.READY) {
               if (readySinceMs == 0L) {
                 readySinceMs = ts
               }
+              result.normalizedQuad?.let { q ->
+                readyQuadHistory.addLast(q)
+                while (readyQuadHistory.size > MagicPipelineConstants.PREVIEW_QUAD_SMOOTH_FRAMES) {
+                  readyQuadHistory.removeFirst()
+                }
+              }
               isZoneGreen = (ts - readySinceMs) >= MagicPipelineConstants.READY_HOLD_MS
             } else {
               readySinceMs = 0L
               isZoneGreen = false
+              if (hint == LiveHint.CARD_NOT_DETECTED || hint == LiveHint.NOT_ENOUGH_LIGHT) {
+                readyQuadHistory.clear()
+              }
             }
           }
         }
@@ -612,6 +625,7 @@ fun CameraScreen(
                     mainExecutor.execute {
                       isCapturing = false
                       if (decoded != null) {
+                        val averagedPreview = LiveCardAnalyzer.averageQuads(readyQuadHistory.toList())
                         onPhotoCaptured(
                           CapturedCameraPayload(
                             workingBitmap = decoded.bitmap,
@@ -619,6 +633,7 @@ fun CameraScreen(
                             originalHeight = decoded.originalHeight,
                             decodeMs = decoded.decodeMs,
                             guideQuad = guideQuad,
+                            previewQuad = averagedPreview,
                           ),
                         )
                       } else {

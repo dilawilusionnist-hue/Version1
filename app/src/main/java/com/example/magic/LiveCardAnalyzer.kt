@@ -45,6 +45,11 @@ object LiveCardAnalyzer {
     READY("Ready", true),
   }
 
+  data class LiveAnalysisResult(
+    val hint: LiveHint,
+    val normalizedQuad: DetectedCardQuad? = null,
+  )
+
   fun analyzePreviewFrame(
     image: ImageProxy,
     mirror: Boolean,
@@ -52,15 +57,32 @@ object LiveCardAnalyzer {
     viewHeight: Float,
     frameWidth: Float,
     frameHeight: Float,
-  ): LiveHint {
-    if (!OpenCvInitializer.ensureLoaded()) return LiveHint.CARD_NOT_DETECTED
+  ): LiveHint =
+    analyzePreviewFrameWithQuad(
+      image = image,
+      mirror = mirror,
+      viewWidth = viewWidth,
+      viewHeight = viewHeight,
+      frameWidth = frameWidth,
+      frameHeight = frameHeight,
+    ).hint
+
+  fun analyzePreviewFrameWithQuad(
+    image: ImageProxy,
+    mirror: Boolean,
+    viewWidth: Float,
+    viewHeight: Float,
+    frameWidth: Float,
+    frameHeight: Float,
+  ): LiveAnalysisResult {
+    if (!OpenCvInitializer.ensureLoaded()) return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
     if (viewWidth <= 1f || viewHeight <= 1f || frameWidth <= 1f || frameHeight <= 1f) {
-      return LiveHint.CARD_NOT_DETECTED
+      return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
     }
 
-    val bgr = yuvImageProxyToUprightBgr(image, mirror) ?: return LiveHint.CARD_NOT_DETECTED
+    val bgr = yuvImageProxyToUprightBgr(image, mirror) ?: return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
     try {
-      return analyzeUprightBgrMat(
+      return analyzeUprightBgrMatWithQuad(
         bgr = bgr,
         viewWidth = viewWidth,
         viewHeight = viewHeight,
@@ -78,10 +100,25 @@ object LiveCardAnalyzer {
     viewHeight: Float,
     frameWidth: Float,
     frameHeight: Float,
-  ): LiveHint {
+  ): LiveHint =
+    analyzeUprightBgrMatWithQuad(
+      bgr = bgr,
+      viewWidth = viewWidth,
+      viewHeight = viewHeight,
+      frameWidth = frameWidth,
+      frameHeight = frameHeight,
+    ).hint
+
+  internal fun analyzeUprightBgrMatWithQuad(
+    bgr: Mat,
+    viewWidth: Float,
+    viewHeight: Float,
+    frameWidth: Float,
+    frameHeight: Float,
+  ): LiveAnalysisResult {
     val imgW = bgr.cols()
     val imgH = bgr.rows()
-    if (imgW < 64 || imgH < 64) return LiveHint.CARD_NOT_DETECTED
+    if (imgW < 64 || imgH < 64) return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
 
     val fillScale = max(viewWidth / imgW.toFloat(), viewHeight / imgH.toFloat())
     val zoneW = (frameWidth / fillScale).coerceIn(36f, imgW * 0.96f)
@@ -110,7 +147,7 @@ object LiveCardAnalyzer {
     if (sceneMeanLuma < MagicPipelineConstants.MIN_SCENE_LUMA) {
       gray.release()
       roi.release()
-      return LiveHint.NOT_ENOUGH_LIGHT
+      return LiveAnalysisResult(LiveHint.NOT_ENOUGH_LIGHT)
     }
 
     val blurred = Mat()
@@ -196,15 +233,15 @@ object LiveCardAnalyzer {
     edges.release()
     otsu.release()
 
-    val quad = bestQuad ?: return LiveHint.CARD_NOT_DETECTED
+    val quad = bestQuad ?: return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
 
     // Card size check: 90% - 105% of guide zone
     val sizeRatio = sqrt((bestArea / zoneArea).coerceAtLeast(0.01)).toFloat()
     if (sizeRatio < MagicPipelineConstants.MIN_CARD_SIZE_RATIO) {
-      return LiveHint.MOVE_CLOSER
+      return LiveAnalysisResult(LiveHint.MOVE_CLOSER)
     }
     if (sizeRatio > MagicPipelineConstants.MAX_CARD_SIZE_RATIO) {
-      return LiveHint.MOVE_BACK
+      return LiveAnalysisResult(LiveHint.MOVE_BACK)
     }
 
     // Centering check inside zone
@@ -214,7 +251,7 @@ object LiveCardAnalyzer {
       abs(qCx - zoneCx) > zoneW * MagicPipelineConstants.MAX_CENTER_OFFSET_X_FRAC ||
         abs(qCy - zoneCy) > zoneH * MagicPipelineConstants.MAX_CENTER_OFFSET_Y_FRAC
     ) {
-      return LiveHint.CENTER_CARD
+      return LiveAnalysisResult(LiveHint.CENTER_CARD)
     }
 
     // 5:7 aspect ratio & tilt < 10 deg check
@@ -242,7 +279,7 @@ object LiveCardAnalyzer {
         skew > MagicPipelineConstants.MAX_SKEW_DEGREES ||
         ratio !in MagicPipelineConstants.MIN_ASPECT_RATIO..MagicPipelineConstants.MAX_ASPECT_RATIO
     ) {
-      return LiveHint.HOLD_STRAIGHT
+      return LiveAnalysisResult(LiveHint.HOLD_STRAIGHT)
     }
 
     // Warp candidate quad to compact 140x196 patch for blur, lighting, white cardstock & 3 Ace marks
@@ -291,7 +328,7 @@ object LiveCardAnalyzer {
       flatGray.release()
 
       if (lapStd < MagicPipelineConstants.MIN_LAPLACIAN_STD) {
-        return LiveHint.TOO_BLURRY
+        return LiveAnalysisResult(LiveHint.TOO_BLURRY)
       }
 
       val hsv = Mat()
@@ -309,7 +346,8 @@ object LiveCardAnalyzer {
       if (meanL < MagicPipelineConstants.MIN_CARD_WHITE_LUMA) {
         hsv.release()
         lab.release()
-        return if (meanL < MagicPipelineConstants.MIN_SCENE_LUMA) LiveHint.NOT_ENOUGH_LIGHT else LiveHint.CARD_NOT_DETECTED
+        val hint = if (meanL < MagicPipelineConstants.MIN_SCENE_LUMA) LiveHint.NOT_ENOUGH_LIGHT else LiveHint.CARD_NOT_DETECTED
+        return LiveAnalysisResult(hint)
       }
 
       val redA = Mat()
@@ -345,10 +383,47 @@ object LiveCardAnalyzer {
       redMask.release()
 
       val hasAceMarks = tlRatio >= 0.004 && brRatio >= 0.004 && cRatio in 0.015..0.44
-      return if (hasAceMarks) LiveHint.READY else LiveHint.CARD_NOT_DETECTED
+      return if (hasAceMarks) {
+        val invW = 1f / imgW.toFloat()
+        val invH = 1f / imgH.toFloat()
+        val normalized =
+          DetectedCardQuad(
+            topLeft = PointF2D((quad.topLeft.x * invW).coerceIn(0f, 1f), (quad.topLeft.y * invH).coerceIn(0f, 1f)),
+            topRight = PointF2D((quad.topRight.x * invW).coerceIn(0f, 1f), (quad.topRight.y * invH).coerceIn(0f, 1f)),
+            bottomRight = PointF2D((quad.bottomRight.x * invW).coerceIn(0f, 1f), (quad.bottomRight.y * invH).coerceIn(0f, 1f)),
+            bottomLeft = PointF2D((quad.bottomLeft.x * invW).coerceIn(0f, 1f), (quad.bottomLeft.y * invH).coerceIn(0f, 1f)),
+          )
+        LiveAnalysisResult(LiveHint.READY, normalized)
+      } else {
+        LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
+      }
     } finally {
       flat.release()
     }
+  }
+
+  /**
+   * Averages up to the last N detected green-frame quads component-wise to eliminate jitter.
+   */
+  fun averageQuads(quads: List<DetectedCardQuad>): DetectedCardQuad? {
+    if (quads.isEmpty()) return null
+    val inv = 1f / quads.size.toFloat()
+    var tlx = 0f; var tly = 0f
+    var trx = 0f; var try_ = 0f
+    var brx = 0f; var bry = 0f
+    var blx = 0f; var bly = 0f
+    for (q in quads) {
+      tlx += q.topLeft.x; tly += q.topLeft.y
+      trx += q.topRight.x; try_ += q.topRight.y
+      brx += q.bottomRight.x; bry += q.bottomRight.y
+      blx += q.bottomLeft.x; bly += q.bottomLeft.y
+    }
+    return DetectedCardQuad(
+      topLeft = PointF2D((tlx * inv).coerceIn(0f, 1f), (tly * inv).coerceIn(0f, 1f)),
+      topRight = PointF2D((trx * inv).coerceIn(0f, 1f), (try_ * inv).coerceIn(0f, 1f)),
+      bottomRight = PointF2D((brx * inv).coerceIn(0f, 1f), (bry * inv).coerceIn(0f, 1f)),
+      bottomLeft = PointF2D((blx * inv).coerceIn(0f, 1f), (bly * inv).coerceIn(0f, 1f)),
+    )
   }
 
   private fun yuvImageProxyToUprightBgr(image: ImageProxy, mirror: Boolean): Mat? {

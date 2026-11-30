@@ -49,10 +49,18 @@ object MagicPipelineConstants {
   // Hand segmentation
   const val HAND_SEGMENTER_MAX_DIM = 256
 
-  // Final card edge mask, border cleanup, hand feather, grain & sharpness matching
+  // Final card edge mask, hand proximity, grain & sharpness matching
+  const val CARD_CORNER_RADIUS_FRACTION = 0.035f
+  const val MASK_SUPERSAMPLE = 4
   const val FINAL_MASK_INSET_PX = 1.0f
-  const val BORDER_INPAINT_RING_PX = 2
+  const val MASK_FEATHER_SIGMA = 0.65
+  const val WHITE_EDGE_EXTEND_PX = 1.0f
+  const val HAND_LANDMARK_RADIUS_PX = 40f
   const val HAND_MASK_FEATHER_SIGMA = 0.65
+  const val PREVIEW_QUAD_SMOOTH_FRAMES = 5
+  const val MIN_CORNER_ANGLE_DEG = 78f
+  const val MAX_CORNER_ANGLE_DEG = 102f
+  const val LOW_CONFIDENCE_EDGE_THRESHOLD = 0.28f
   const val GRAIN_INK_SCALE = 0.40f
   const val GRAIN_MAX_SIGMA = 4.2
   const val UNSHARP_AMOUNT = 0.18

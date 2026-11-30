@@ -34,8 +34,11 @@ import org.opencv.imgproc.Imgproc
 /**
  * Segments fingers and thumb overlapping the playing card using pre-warmed cached MediaPipe
  * HandLandmarker + ImageSegmenter singletons run in parallel at ~256 px inside the card ROI.
- * Produces a near-binary full-ROI alpha byte mask with a tight 1 px edge feather and hole-filled
- * fingernail tips so no semi-transparent pale strip appears near the thumb.
+ *
+ * Strictly restricts all hand candidates to within ~40 ROI px of detected fingers/thumb so
+ * warm backgrounds (wooden desks, walls) can NEVER carve notches along the card's outer borders.
+ * Refines the alpha edge at native ROI resolution inside the tight finger bbox so fingers composite
+ * smoothly on top of the new card face while the card edge next to the thumb stays geometrically straight.
  */
 object MediaPipeHandSegmenter {
 
@@ -132,7 +135,87 @@ object MediaPipeHandSegmenter {
   }
 
   /**
-   * Segments overlapping fingers/thumb directly inside the card ROI at ~256 px long side.
+   * Pure-Kotlin helper that zeroes any hand mask pixel outside the valid landmark/finger proximity zone.
+   */
+  internal fun restrictAlphaMaskToProximity(
+    alphaMask: ByteArray,
+    proximityZone: BooleanArray,
+  ): ByteArray {
+    val out = ByteArray(alphaMask.size)
+    for (i in alphaMask.indices) {
+      out[i] = if (i < proximityZone.size && proximityZone[i]) alphaMask[i] else 0
+    }
+    return out
+  }
+
+  /**
+   * Builds a pure-Kotlin boolean proximity mask within [radiusPx] of the provided finger/thumb
+   * polyline segments (used both for unit tests and landmark clamping).
+   */
+  internal fun buildSegmentProximityMask(
+    w: Int,
+    h: Int,
+    segments: List<Pair<PointF2D, PointF2D>>,
+    tips: List<PointF2D>,
+    radiusPx: Float,
+  ): BooleanArray {
+    val out = BooleanArray(w * h)
+    if (segments.isEmpty() && tips.isEmpty()) return out
+    val rSq = radiusPx * radiusPx
+    for (y in 0 until h) {
+      val py = y + 0.5f
+      for (x in 0 until w) {
+        val px = x + 0.5f
+        var minDistSq = Float.MAX_VALUE
+        for ((a, b) in segments) {
+          val dSq = distPointToSegmentSq(px, py, a.x, a.y, b.x, b.y)
+          if (dSq < minDistSq) minDistSq = dSq
+          if (minDistSq <= rSq) break
+        }
+        if (minDistSq > rSq) {
+          for (t in tips) {
+            val dx = px - t.x
+            val dy = py - t.y
+            val dSq = dx * dx + dy * dy
+            if (dSq < minDistSq) minDistSq = dSq
+            if (minDistSq <= rSq) break
+          }
+        }
+        if (minDistSq <= rSq) {
+          out[y * w + x] = true
+        }
+      }
+    }
+    return out
+  }
+
+  private fun distPointToSegmentSq(
+    px: Float,
+    py: Float,
+    ax: Float,
+    ay: Float,
+    bx: Float,
+    by: Float,
+  ): Float {
+    val dx = bx - ax
+    val dy = by - ay
+    val lenSq = dx * dx + dy * dy
+    if (lenSq <= 1e-4f) {
+      val ex = px - ax
+      val ey = py - ay
+      return ex * ex + ey * ey
+    }
+    val t = (((px - ax) * dx + (py - ay) * dy) / lenSq).coerceIn(0f, 1f)
+    val projX = ax + t * dx
+    val projY = ay + t * dy
+    val ex = px - projX
+    val ey = py - projY
+    return ex * ex + ey * ey
+  }
+
+  /**
+   * Segments overlapping fingers/thumb directly inside the card ROI, strictly clamped to within
+   * ~40 ROI px of detected fingers/thumb so no background pixels along top/left/right card edges leak.
    */
   fun segmentHandOverQuad(
     context: Context,
@@ -170,8 +253,8 @@ object MediaPipeHandSegmenter {
       )
     val mw = (roiW * scale).roundToInt().coerceAtLeast(48)
     val mh = (roiH * scale).roundToInt().coerceAtLeast(48)
+    val proximityWorkPx = max(3f, MagicPipelineConstants.HAND_LANDMARK_RADIUS_PX * scale)
 
-    // Draw ROI directly into compact 256px workBitmap (avoids allocating an intermediate full-ROI Bitmap)
     val workBitmap = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888)
     Canvas(workBitmap).drawBitmap(
       photo,
@@ -184,9 +267,20 @@ object MediaPipeHandSegmenter {
       val mpImage = BitmapImageBuilder(workBitmap).build()
       val bgExecutor = Dispatchers.Default.asExecutor()
       val segFuture = CompletableFuture.supplyAsync({ runMediaPipeSkinSegmenter(context, mpImage, mw, mh) }, bgExecutor)
-      val lmFuture = CompletableFuture.supplyAsync({ runMediaPipeHandLandmarker(context, mpImage, mw, mh) }, bgExecutor)
+      val lmFuture = CompletableFuture.supplyAsync({ runMediaPipeHandLandmarker(context, mpImage, mw, mh, proximityWorkPx) }, bgExecutor)
       val segSkinMap = segFuture.join()
-      val landmarkMask = lmFuture.join()
+      val landmarkData = lmFuture.join()
+
+      val landmarkMask = landmarkData?.skeletonCore
+      val landmarkProximity = landmarkData?.proximityZone
+
+      // If HandLandmarker missed (e.g., partial thumb tip only), require high-confidence MediaPipe
+      // skin segmentation cores and restrict strictly within ~40 ROI px of those cores.
+      val effectiveProximity: BooleanArray =
+        landmarkProximity ?: run {
+          if (segSkinMap == null) return null
+          buildSegCoreProximityMask(segSkinMap, mw, mh, proximityWorkPx) ?: return null
+        }
 
       fun toWork(p: PointF2D): PointF2D =
         PointF2D(
@@ -243,11 +337,11 @@ object MediaPipeHandSegmenter {
               r >= g * 0.94f &&
               chromaSpread >= 11f
 
-          val isSeedSkin = !inQ && (colorSkin && (segProb > 0.22f || nearHandSkeleton || segSkinMap == null))
           broadSkin[idx] = colorSkin
 
-          if (isSeedSkin) {
-            val w = if (nearHandSkeleton || segProb > 0.45f) 2.5f else 1f
+          // Only collect hand skin statistics from pixels strictly inside the finger proximity zone!
+          if (!inQ && effectiveProximity[idx] && colorSkin && (nearHandSkeleton || segProb > 0.32f)) {
+            val w = if (nearHandSkeleton || segProb > 0.52f) 2.5f else 1f
             skinCbSum += cb * w
             skinCrSum += cr * w
             skinYSum += yVal * w
@@ -256,17 +350,20 @@ object MediaPipeHandSegmenter {
         }
       }
 
-      if (skinWeightSum < 14f && landmarkMask == null && (segSkinMap == null || segSkinMap.none { it > 0.45f })) {
+      if (skinWeightSum < 8f && landmarkMask == null && (segSkinMap == null || segSkinMap.none { it > 0.54f })) {
         return null
       }
 
-      val hasLocalStats = skinWeightSum >= 14f
+      val hasLocalStats = skinWeightSum >= 8f
       val meanCb = if (hasLocalStats) skinCbSum / skinWeightSum else 112f
       val meanCr = if (hasLocalStats) skinCrSum / skinWeightSum else 150f
       val meanY = if (hasLocalStats) skinYSum / skinWeightSum else 145f
 
       val skinCandidate = BooleanArray(mw * mh)
       for (idx in pixels.indices) {
+        // Hard restriction: NEVER allow pixels outside ~40 px of detected fingers/thumb!
+        if (!effectiveProximity[idx]) continue
+
         val c = pixels[idx]
         val r = Color.red(c)
         val g = Color.green(c)
@@ -275,11 +372,10 @@ object MediaPipeHandSegmenter {
         val segProb = segSkinMap?.get(idx) ?: 0f
         val inSkeleton = landmarkMask?.get(idx) == true
 
-        // Do not reject bright fingernail tips inside hand skeleton / high-confidence hand mask
         val neutralWhiteCard = abs(r - g) < 12 && abs(g - b) < 12 && yArr[idx] > 162f
         val vividCardRedInk = (r - g) > 58 && (r - b) > 58 && g < 110 && b < 110
         if (vividCardRedInk) continue
-        if (neutralWhiteCard && !inSkeleton && segProb < 0.56f) continue
+        if (neutralWhiteCard && !inSkeleton && segProb < 0.62f) continue
 
         val dCb = cbArr[idx] - meanCb
         val dCr = crArr[idx] - meanCr
@@ -287,15 +383,13 @@ object MediaPipeHandSegmenter {
         val chromaDist = sqrt(dCb * dCb + dCr * dCr)
 
         val mpSupport =
-          (segProb >= 0.45f && (broadSkin[idx] || chromaDist < 20f)) ||
-            (inSkeleton && (broadSkin[idx] || (hasLocalStats && chromaDist < 19f && dY < 68f && r >= b)))
-        val fallbackSkin =
-          broadSkin[idx] || (hasLocalStats && chromaDist < 15f && dY < 60f && r > b)
+          (segProb >= 0.48f && (broadSkin[idx] || (hasLocalStats && chromaDist < 19f))) ||
+            (inSkeleton && (broadSkin[idx] || (hasLocalStats && chromaDist < 18f && dY < 64f && r >= b)))
 
-        skinCandidate[idx] = mpSupport || (landmarkMask == null && fallbackSkin) || (!insideCard[idx] && fallbackSkin)
+        skinCandidate[idx] = mpSupport
       }
 
-      // Boundary-connected geodesic BFS starting strictly outside the card quad
+      // Boundary-connected geodesic BFS starting strictly outside the card quad & inside finger proximity
       val fingerMask = ByteArray(mw * mh)
       val visited = BooleanArray(mw * mh)
       val queue = IntArray(mw * mh)
@@ -303,7 +397,7 @@ object MediaPipeHandSegmenter {
       var tail = 0
 
       for (idx in pixels.indices) {
-        if (!insideCard[idx] && (skinCandidate[idx] || (segSkinMap?.get(idx) ?: 0f) > 0.55f)) {
+        if (!insideCard[idx] && effectiveProximity[idx] && (skinCandidate[idx] || (segSkinMap?.get(idx) ?: 0f) > 0.58f)) {
           visited[idx] = true
           queue[tail++] = idx
         }
@@ -313,7 +407,7 @@ object MediaPipeHandSegmenter {
         val idx = queue[head++]
         val cx = idx % mw
         val cy = idx / mw
-        if (insideCard[idx]) {
+        if (insideCard[idx] && effectiveProximity[idx]) {
           fingerMask[idx] = 255.toByte()
         }
         for (dy in -1..1) {
@@ -323,7 +417,7 @@ object MediaPipeHandSegmenter {
             val ny = cy + dy
             if (nx in 0 until mw && ny in 0 until mh) {
               val nIdx = ny * mw + nx
-              if (!visited[nIdx] && skinCandidate[nIdx]) {
+              if (!visited[nIdx] && effectiveProximity[nIdx] && skinCandidate[nIdx]) {
                 visited[nIdx] = true
                 queue[tail++] = nIdx
               }
@@ -333,41 +427,131 @@ object MediaPipeHandSegmenter {
       }
 
       val overlapCount = fingerMask.count { it != 0.toByte() }
-      if (overlapCount < 10) return null
+      if (overlapCount < 6) return null
 
+      // Fill strictly interior holes (e.g. fingernail specular highlights) without outward morph dilation
       val maskMat = Mat(mh, mw, CvType.CV_8UC1)
       maskMat.put(0, 0, fingerMask)
-
-      // Close small edge gaps and fill interior fingernail/highlight holes completely
-      val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
-      Imgproc.morphologyEx(maskMat, maskMat, Imgproc.MORPH_CLOSE, closeKernel)
-      closeKernel.release()
-
       val contours = ArrayList<MatOfPoint>()
       val hierarchy = Mat()
-      Imgproc.findContours(maskMat.clone(), contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+      Imgproc.findContours(maskMat.clone(), contours, hierarchy, Imgproc.RETR_CCOMP, Imgproc.CHAIN_APPROX_SIMPLE)
       hierarchy.release()
       if (contours.isNotEmpty()) {
+        // Draw filled contours strictly to remove internal holes without bridging outside gaps
         Imgproc.drawContours(maskMat, contours, -1, Scalar(255.0), -1)
         contours.forEach { it.release() }
       }
 
-      // Upscale to full ROI, threshold to near-binary, and apply strictly a 1 px feather
+      // Enforce proximity mask after hole filling
+      val cleanedWorkBytes = ByteArray(mw * mh)
+      maskMat.get(0, 0, cleanedWorkBytes)
+      val clampedWorkBytes = restrictAlphaMaskToProximity(cleanedWorkBytes, effectiveProximity)
+      maskMat.put(0, 0, clampedWorkBytes)
+
+      // Compute tight finger bbox in ROI coordinates so full-res edge refinement runs in < 2ms
+      var minWx = mw; var maxWx = -1; var minWy = mh; var maxWy = -1
+      for (py in 0 until mh) {
+        for (px in 0 until mw) {
+          if (clampedWorkBytes[py * mw + px] != 0.toByte()) {
+            if (px < minWx) minWx = px
+            if (px > maxWx) maxWx = px
+            if (py < minWy) minWy = py
+            if (py > maxWy) maxWy = py
+          }
+        }
+      }
+      if (maxWx < minWx) {
+        maskMat.release()
+        return null
+      }
+
+      // Upscale 256px mask and refine finger edge at native ROI pixel resolution inside the tight finger bbox
       val fullMask = Mat()
       Imgproc.resize(maskMat, fullMask, Size(roiW.toDouble(), roiH.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
       maskMat.release()
 
-      Imgproc.threshold(fullMask, fullMask, 128.0, 255.0, Imgproc.THRESH_BINARY)
-      Imgproc.GaussianBlur(
-        fullMask,
-        fullMask,
-        Size(3.0, 3.0),
-        MagicPipelineConstants.HAND_MASK_FEATHER_SIGMA,
-      )
-
       val alphaMask = ByteArray(roiW * roiH)
       fullMask.get(0, 0, alphaMask)
       fullMask.release()
+
+      val invScale = 1f / scale
+      val padRoi = (invScale * 2f).roundToInt().coerceIn(4, 14)
+      val rx0 = (minWx * invScale - padRoi).roundToInt().coerceIn(0, roiW - 1)
+      val rx1 = (maxWx * invScale + padRoi).roundToInt().coerceIn(rx0, roiW - 1)
+      val ry0 = (minWy * invScale - padRoi).roundToInt().coerceIn(0, roiH - 1)
+      val ry1 = (maxWy * invScale + padRoi).roundToInt().coerceIn(ry0, roiH - 1)
+      val boxW = rx1 - rx0 + 1
+      val boxH = ry1 - ry0 + 1
+
+      val roiPx = IntArray(boxW * boxH)
+      photo.getPixels(roiPx, 0, boxW, cropRect.left + rx0, cropRect.top + ry0, boxW, boxH)
+
+      // Refine only the upscaled transition band [24..232] at full native ROI resolution against real skin color
+      for (by in 0 until boxH) {
+        val ry = ry0 + by
+        val rowOff = ry * roiW
+        val wy = (ry * scale).roundToInt().coerceIn(0, mh - 1)
+        for (bx in 0 until boxW) {
+          val rx = rx0 + bx
+          val idx = rowOff + rx
+          if (!effectiveProximity[wy * mw + (rx * scale).roundToInt().coerceIn(0, mw - 1)]) {
+            alphaMask[idx] = 0
+            continue
+          }
+          val upA = alphaMask[idx].toInt() and 0xFF
+          if (upA == 0) continue
+
+          val c = roiPx[by * boxW + bx]
+          val r = Color.red(c).toFloat()
+          val g = Color.green(c).toFloat()
+          val b = Color.blue(c).toFloat()
+          val yVal = 0.299f * r + 0.587f * g + 0.114f * b
+          val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+          val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+          val dCb = cb - meanCb
+          val dCr = cr - meanCr
+          val chromaDist = sqrt(dCb * dCb + dCr * dCr)
+          val neutralCardPixel = abs(r - g) < 11f && abs(g - b) < 11f && yVal > 165f
+          val isSkinAtFullRes = !neutralCardPixel && r >= b && (chromaDist < 20f || (cb in 74f..131f && cr in 131f..180f))
+
+          alphaMask[idx] =
+            when {
+              upA >= 232 && isSkinAtFullRes -> 255.toByte()
+              upA >= 96 && isSkinAtFullRes -> 255.toByte()
+              else -> 0
+            }
+        }
+      }
+
+      // Zero everything outside the tight finger bbox so far-away areas are guaranteed 0
+      for (y in 0 until roiH) {
+        val rowOff = y * roiW
+        if (y < ry0 || y > ry1) {
+          java.util.Arrays.fill(alphaMask, rowOff, rowOff + roiW, 0.toByte())
+        } else {
+          if (rx0 > 0) java.util.Arrays.fill(alphaMask, rowOff, rowOff + rx0, 0.toByte())
+          if (rx1 + 1 < roiW) java.util.Arrays.fill(alphaMask, rowOff + rx1 + 1, rowOff + roiW, 0.toByte())
+        }
+      }
+
+      // Strictly 1 px edge feather inside the small finger bbox only
+      val fullBoxMat = Mat(boxH, boxW, CvType.CV_8UC1)
+      val boxBytes = ByteArray(boxW * boxH)
+      for (by in 0 until boxH) {
+        System.arraycopy(alphaMask, (ry0 + by) * roiW + rx0, boxBytes, by * boxW, boxW)
+      }
+      fullBoxMat.put(0, 0, boxBytes)
+      Imgproc.GaussianBlur(
+        fullBoxMat,
+        fullBoxMat,
+        Size(3.0, 3.0),
+        MagicPipelineConstants.HAND_MASK_FEATHER_SIGMA,
+      )
+      fullBoxMat.get(0, 0, boxBytes)
+      fullBoxMat.release()
+      for (by in 0 until boxH) {
+        System.arraycopy(boxBytes, by * boxW, alphaMask, (ry0 + by) * roiW + rx0, boxW)
+      }
 
       return HandMaskResult(
         alphaMask = alphaMask,
@@ -378,6 +562,33 @@ object MediaPipeHandSegmenter {
     } finally {
       workBitmap.recycle()
     }
+  }
+
+  private fun buildSegCoreProximityMask(
+    segSkinMap: FloatArray,
+    w: Int,
+    h: Int,
+    proximityPx: Float,
+  ): BooleanArray? {
+    val core = ByteArray(w * h)
+    var coreCount = 0
+    for (i in segSkinMap.indices) {
+      if (segSkinMap[i] >= 0.56f) {
+        core[i] = 255.toByte()
+        coreCount++
+      }
+    }
+    if (coreCount < 6) return null
+    val mat = Mat(h, w, CvType.CV_8UC1)
+    mat.put(0, 0, core)
+    val kRad = (proximityPx * 2f + 1f).roundToInt().coerceAtLeast(3).toDouble()
+    val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kRad, kRad))
+    Imgproc.dilate(mat, mat, k)
+    k.release()
+    val dilated = ByteArray(w * h)
+    mat.get(0, 0, dilated)
+    mat.release()
+    return BooleanArray(w * h) { i -> dilated[i] != 0.toByte() }
   }
 
   private fun runMediaPipeSkinSegmenter(
@@ -421,48 +632,58 @@ object MediaPipeHandSegmenter {
     }.getOrNull()
   }
 
+  private data class LandmarkMasks(
+    val skeletonCore: BooleanArray,
+    val proximityZone: BooleanArray,
+  )
+
   private fun runMediaPipeHandLandmarker(
     context: Context,
     mpImage: com.google.mediapipe.framework.image.MPImage,
     w: Int,
     h: Int,
-  ): BooleanArray? {
+    proximityRadiusPx: Float,
+  ): LandmarkMasks? {
     val landmarker = getOrCreateLandmarker(context) ?: return null
     return runCatching {
       val result = synchronized(landmarkerLock) { landmarker.detect(mpImage) }
       val hands = result.landmarks()
       if (hands.isEmpty()) return@runCatching null
 
-      val boneThickness = max(10.0, max(w, h) * 0.075).roundToInt()
+      val boneThickness = max(8.0, max(w, h) * 0.06).roundToInt()
+      val proxThickness = max(boneThickness + 4, (proximityRadiusPx * 2f).roundToInt())
       val skeletonMat = Mat.zeros(h, w, CvType.CV_8UC1)
+      val proximityMat = Mat.zeros(h, w, CvType.CV_8UC1)
+
       for (hand in hands) {
         if (hand.size < 21) continue
         for (bone in HAND_BONES) {
           val a = hand[bone[0]]
           val b = hand[bone[1]]
-          Imgproc.line(
-            skeletonMat,
-            Point((a.x() * w).toDouble(), (a.y() * h).toDouble()),
-            Point((b.x() * w).toDouble(), (b.y() * h).toDouble()),
-            Scalar(255.0),
-            boneThickness,
-          )
+          val pA = Point((a.x() * w).toDouble(), (a.y() * h).toDouble())
+          val pB = Point((b.x() * w).toDouble(), (b.y() * h).toDouble())
+          Imgproc.line(skeletonMat, pA, pB, Scalar(255.0), boneThickness)
+          Imgproc.line(proximityMat, pA, pB, Scalar(255.0), proxThickness)
         }
         for (tipIdx in intArrayOf(4, 8, 12, 16, 20)) {
           val tip = hand[tipIdx]
-          Imgproc.circle(
-            skeletonMat,
-            Point((tip.x() * w).toDouble(), (tip.y() * h).toDouble()),
-            (boneThickness * 0.65).roundToInt(),
-            Scalar(255.0),
-            -1,
-          )
+          val pTip = Point((tip.x() * w).toDouble(), (tip.y() * h).toDouble())
+          Imgproc.circle(skeletonMat, pTip, (boneThickness * 0.65).roundToInt(), Scalar(255.0), -1)
+          Imgproc.circle(proximityMat, pTip, proximityRadiusPx.roundToInt().coerceAtLeast(4), Scalar(255.0), -1)
         }
       }
-      val bytes = ByteArray(w * h)
-      skeletonMat.get(0, 0, bytes)
+
+      val skelBytes = ByteArray(w * h)
+      val proxBytes = ByteArray(w * h)
+      skeletonMat.get(0, 0, skelBytes)
+      proximityMat.get(0, 0, proxBytes)
       skeletonMat.release()
-      BooleanArray(w * h) { i -> bytes[i] != 0.toByte() }
+      proximityMat.release()
+
+      LandmarkMasks(
+        skeletonCore = BooleanArray(w * h) { i -> skelBytes[i] != 0.toByte() },
+        proximityZone = BooleanArray(w * h) { i -> proxBytes[i] != 0.toByte() },
+      )
     }.getOrNull()
   }
 

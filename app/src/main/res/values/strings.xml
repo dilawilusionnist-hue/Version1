@@ -22,6 +22,7 @@
     <string name="detecting_card_subtitle">Aligning corners &amp; verifying card</string>
     <string name="detection_failed_title">Verification Failed</string>
     <string name="detection_failed_body">Ace of Diamonds not detected, retake</string>
+    <string name="detection_failed_low_edge_confidence">Edges not clear, retake with a darker background</string>
     <string name="stage_replacing_title">Replacing</string>
     <string name="stage_finishing_title">Finishing</string>
     <string name="action_save_share">Save / Share</string>

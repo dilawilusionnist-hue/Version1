@@ -259,8 +259,8 @@ class MagicRepository(private val context: Context) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext 0
       val names =
         listOf(
-          "flat_real_card.png",
-          "new_face_warped.png",
+          "detected_quad.png",
+          "geometric_mask.png",
           "final_result.png",
         )
       val stamp = System.currentTimeMillis()
