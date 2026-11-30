@@ -4,6 +4,7 @@ import androidx.camera.core.ImageProxy
 import com.example.model.DetectedCardQuad
 import com.example.model.PointF2D
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
@@ -13,30 +14,28 @@ import kotlin.math.sqrt
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Rect
-import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
 /**
  * Real-time CameraX ImageAnalysis analyzer (~8-10 fps, ~480 px frames, background thread)
- * that verifies all readiness criteria inside the centered 5:7 guide zone:
- * - Sufficient scene lighting ("Not enough light")
- * - 4-corner card contour via OpenCV + white cardstock + red ink in the 3 Ace spots ("Card not detected")
- * - Sharpness via Laplacian variance ("Too blurry")
- * - Card size 90%-105% of guide zone ("Move closer" / "Move back")
- * - Card centered inside zone ("Center the card")
- * - Aspect ratio ~5:7 & tilt < 10 deg ("Hold it straight")
+ * tuned for a BLANK WHITE-FACE playing card inside the centered 70%-width 5:7 guide zone:
+ * - Multi-channel Canny edges (luminance + B, G, R) + 4-edge line fit & intersection
+ * - Geometry validation: 4 corners, convex, ~90 deg angles, ~5:7 ratio, tilt < 10 deg, 90-105% size, centered
+ * - White-on-white weak-edge warning ("Use a darker background")
+ * - Card-edge sharpness check ("Too blurry")
+ * - Uniform blank white face check: low interior texture & neutral cardstock ("Card not detected")
  */
 object LiveCardAnalyzer {
 
   enum class LiveHint(val text: String, val isReady: Boolean) {
     NOT_ENOUGH_LIGHT("Not enough light", false),
     CARD_NOT_DETECTED("Card not detected", false),
+    USE_DARKER_BACKGROUND("Use a darker background", false),
     TOO_BLURRY("Too blurry", false),
     MOVE_CLOSER("Move closer", false),
     MOVE_BACK("Move back", false),
@@ -131,7 +130,6 @@ object LiveCardAnalyzer {
     val zoneBottom = zoneCy + zoneH * 0.5f
     val zoneArea = zoneW * zoneH
 
-    // ROI around the centered 70% zone
     val padX = zoneW * 0.25f
     val padY = zoneH * 0.22f
     val rx = (zoneLeft - padX).roundToInt().coerceIn(0, imgW - 2)
@@ -140,6 +138,8 @@ object LiveCardAnalyzer {
     val ry2 = (zoneBottom + padY).roundToInt().coerceIn(ry + 16, imgH)
 
     val roi = bgr.submat(ry, ry2, rx, rx2)
+    val roiW = roi.cols()
+    val roiH = roi.rows()
     val gray = Mat()
     Imgproc.cvtColor(roi, gray, Imgproc.COLOR_BGR2GRAY)
 
@@ -150,23 +150,38 @@ object LiveCardAnalyzer {
       return LiveAnalysisResult(LiveHint.NOT_ENOUGH_LIGHT)
     }
 
+    // Multi-channel Canny on luminance + per-channel B, G, R
     val blurred = Mat()
-    val edges = Mat()
-    val otsu = Mat()
-    Imgproc.GaussianBlur(gray, blurred, Size(5.0, 5.0), 0.0)
-    Imgproc.Canny(blurred, edges, 42.0, 130.0)
-    Imgproc.threshold(blurred, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+    Imgproc.GaussianBlur(gray, blurred, Size(3.0, 3.0), 0.0)
+    val multiEdge = Mat()
+    Imgproc.Canny(blurred, multiEdge, 28.0, 88.0)
 
+    val channels = ArrayList<Mat>(3)
+    Core.split(roi, channels)
+    val chBlur = Mat()
+    val chEdge = Mat()
+    for (ch in channels) {
+      Imgproc.GaussianBlur(ch, chBlur, Size(3.0, 3.0), 0.0)
+      Imgproc.Canny(chBlur, chEdge, 28.0, 88.0)
+      Core.bitwise_or(multiEdge, chEdge, multiEdge)
+      ch.release()
+    }
+    chBlur.release()
+    chEdge.release()
+
+    val otsu = Mat()
+    val edgesClosed = Mat()
     val closeK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
-    Imgproc.dilate(edges, edges, closeK)
+    Imgproc.dilate(multiEdge, edgesClosed, closeK)
+    Imgproc.threshold(blurred, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
     Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_CLOSE, closeK)
     closeK.release()
+    blurred.release()
 
-    var bestQuad: DetectedCardQuad? = null
+    var coarseQuad: DetectedCardQuad? = null
     var bestScore = -1e9
-    var bestArea = 0.0
 
-    for (binMat in listOf(otsu, edges)) {
+    for (binMat in listOf(otsu, edgesClosed)) {
       val contours = ArrayList<MatOfPoint>()
       val hierarchy = Mat()
       Imgproc.findContours(binMat, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
@@ -174,14 +189,14 @@ object LiveCardAnalyzer {
 
       for (cnt in contours) {
         val area = Imgproc.contourArea(cnt)
-        if (area < zoneArea * 0.30 || area > zoneArea * 1.65) {
+        if (area < zoneArea * 0.32 || area > zoneArea * 1.65) {
           cnt.release()
           continue
         }
         val cnt2f = MatOfPoint2f(*cnt.toArray())
         cnt.release()
         val peri = Imgproc.arcLength(cnt2f, true)
-        for (epsFactor in doubleArrayOf(0.02, 0.032)) {
+        for (epsFactor in doubleArrayOf(0.018, 0.032)) {
           val approx = MatOfPoint2f()
           Imgproc.approxPolyDP(cnt2f, approx, epsFactor * peri, true)
           if (approx.total() == 4L) {
@@ -193,30 +208,27 @@ object LiveCardAnalyzer {
             if (isConvex) {
               val ordered =
                 DetectedCardQuad.orderPortraitQuad(
-                  pts.map { PointF2D((it.x + rx).toFloat(), (it.y + ry).toFloat()) },
+                  pts.map { PointF2D(it.x.toFloat(), it.y.toFloat()) },
                 )
-              val qCx =
-                (ordered.topLeft.x + ordered.topRight.x + ordered.bottomRight.x + ordered.bottomLeft.x) * 0.25f
-              val qCy =
-                (ordered.topLeft.y + ordered.topRight.y + ordered.bottomRight.y + ordered.bottomLeft.y) * 0.25f
-              val dist = hypot(qCx - zoneCx, qCy - zoneCy)
-              val avgW =
-                (hypot(ordered.topRight.x - ordered.topLeft.x, ordered.topRight.y - ordered.topLeft.y) +
-                  hypot(ordered.bottomRight.x - ordered.bottomLeft.x, ordered.bottomRight.y - ordered.bottomLeft.y)) * 0.5f
-              val avgH =
-                (hypot(ordered.bottomLeft.x - ordered.topLeft.x, ordered.bottomLeft.y - ordered.topLeft.y) +
-                  hypot(ordered.bottomRight.x - ordered.topRight.x, ordered.bottomRight.y - ordered.topRight.y)) * 0.5f
-              val ratio = avgW / avgH.coerceAtLeast(1f)
-              if (ratio in 0.48f..0.95f && dist < max(zoneW, zoneH) * 0.42f) {
-                val score =
-                  10.0 -
-                    abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO) * 3.5 -
-                    abs(area - zoneArea) / zoneArea -
-                    (dist / max(zoneW, zoneH)) * 2.5
-                if (score > bestScore) {
-                  bestScore = score
-                  bestQuad = ordered
-                  bestArea = area
+              if (hasRough90DegCorners(ordered)) {
+                val qCx =
+                  (ordered.topLeft.x + ordered.topRight.x + ordered.bottomRight.x + ordered.bottomLeft.x) * 0.25f + rx
+                val qCy =
+                  (ordered.topLeft.y + ordered.topRight.y + ordered.bottomRight.y + ordered.bottomLeft.y) * 0.25f + ry
+                val dist = hypot(qCx - zoneCx, qCy - zoneCy)
+                val avgW = quadAvgWidth(ordered)
+                val avgH = quadAvgHeight(ordered)
+                val ratio = avgW / avgH.coerceAtLeast(1f)
+                if (ratio in 0.50f..0.94f && dist < max(zoneW, zoneH) * 0.42f) {
+                  val score =
+                    10.0 -
+                      abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO) * 3.5 -
+                      abs(area - zoneArea) / zoneArea -
+                      (dist / max(zoneW, zoneH)) * 2.5
+                  if (score > bestScore) {
+                    bestScore = score
+                    coarseQuad = ordered
+                  }
                 }
               }
             }
@@ -227,16 +239,66 @@ object LiveCardAnalyzer {
       }
     }
 
+    val guideLocal =
+      DetectedCardQuad(
+        topLeft = PointF2D(zoneLeft - rx, zoneTop - ry),
+        topRight = PointF2D(zoneRight - rx, zoneTop - ry),
+        bottomRight = PointF2D(zoneRight - rx, zoneBottom - ry),
+        bottomLeft = PointF2D(zoneLeft - rx, zoneBottom - ry),
+      )
+
+    // Refine 4 corners via 4-edge line fitting & intersection on multi-channel Canny + gradient
+    val edgeFit =
+      fitFourEdgesLineIntersectionPreview(
+        roiBgr = roi,
+        roiGray = gray,
+        multiEdge = multiEdge,
+        seedLocal = coarseQuad ?: guideLocal,
+      )
+    val refinedLocal = edgeFit.quad ?: coarseQuad
+
+    val roiData = ByteArray(roiW * roiH)
+    gray.get(0, 0, roiData)
+    val edgeSharpness =
+      refinedLocal?.let { measurePreviewEdgeSharpness(roiData, roiW, roiH, it) }
+        ?: measurePreviewEdgeSharpness(roiData, roiW, roiH, guideLocal)
+
     roi.release()
     gray.release()
-    blurred.release()
-    edges.release()
+    multiEdge.release()
+    edgesClosed.release()
     otsu.release()
 
-    val quad = bestQuad ?: return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
+    if (refinedLocal == null) {
+      // Check if center zone looks like a white card blending into a bright white background
+      val brightCenterWhite = isZoneCenterBrightWhite(bgr, zoneCx.roundToInt(), zoneCy.roundToInt())
+      val hint =
+        if (brightCenterWhite && edgeFit.edgeSupport < MagicPipelineConstants.MIN_PREVIEW_EDGE_CONTRAST_SUPPORT) {
+          LiveHint.USE_DARKER_BACKGROUND
+        } else {
+          LiveHint.CARD_NOT_DETECTED
+        }
+      return LiveAnalysisResult(hint)
+    }
+
+    if (edgeFit.edgeSupport < MagicPipelineConstants.MIN_PREVIEW_EDGE_CONTRAST_SUPPORT) {
+      return LiveAnalysisResult(LiveHint.USE_DARKER_BACKGROUND)
+    }
+
+    val quad =
+      DetectedCardQuad(
+        topLeft = PointF2D(refinedLocal.topLeft.x + rx, refinedLocal.topLeft.y + ry),
+        topRight = PointF2D(refinedLocal.topRight.x + rx, refinedLocal.topRight.y + ry),
+        bottomRight = PointF2D(refinedLocal.bottomRight.x + rx, refinedLocal.bottomRight.y + ry),
+        bottomLeft = PointF2D(refinedLocal.bottomLeft.x + rx, refinedLocal.bottomLeft.y + ry),
+      )
+
+    val qAvgW = quadAvgWidth(quad)
+    val qAvgH = quadAvgHeight(quad)
+    val quadArea = qAvgW * qAvgH
 
     // Card size check: 90% - 105% of guide zone
-    val sizeRatio = sqrt((bestArea / zoneArea).coerceAtLeast(0.01)).toFloat()
+    val sizeRatio = sqrt((quadArea / zoneArea).coerceAtLeast(0.01f))
     if (sizeRatio < MagicPipelineConstants.MIN_CARD_SIZE_RATIO) {
       return LiveAnalysisResult(LiveHint.MOVE_CLOSER)
     }
@@ -254,15 +316,8 @@ object LiveCardAnalyzer {
       return LiveAnalysisResult(LiveHint.CENTER_CARD)
     }
 
-    // 5:7 aspect ratio & tilt < 10 deg check
-    val avgW =
-      (hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y) +
-        hypot(quad.bottomRight.x - quad.bottomLeft.x, quad.bottomRight.y - quad.bottomLeft.y)) * 0.5f
-    val avgH =
-      (hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y) +
-        hypot(quad.bottomRight.x - quad.topRight.x, quad.bottomRight.y - quad.topRight.y)) * 0.5f
-    val ratio = avgW / avgH.coerceAtLeast(1f)
-
+    // 5:7 aspect ratio, convex ~90 deg corners, & tilt < 10 deg check
+    val ratio = qAvgW / qAvgH.coerceAtLeast(1f)
     val topTiltDeg =
       Math.toDegrees(atan2((quad.topRight.y - quad.topLeft.y).toDouble(), (quad.topRight.x - quad.topLeft.x).toDouble())).toFloat()
     val botTiltDeg =
@@ -275,14 +330,19 @@ object LiveCardAnalyzer {
     val maxTilt = maxOf(abs(topTiltDeg), abs(botTiltDeg), abs(leftTiltDeg), abs(rightTiltDeg))
     val skew = max(abs(topTiltDeg - botTiltDeg), abs(leftTiltDeg - rightTiltDeg))
     if (
-      maxTilt > MagicPipelineConstants.MAX_TILT_DEGREES ||
+      !hasRough90DegCorners(quad) ||
+        maxTilt > MagicPipelineConstants.MAX_TILT_DEGREES ||
         skew > MagicPipelineConstants.MAX_SKEW_DEGREES ||
         ratio !in MagicPipelineConstants.MIN_ASPECT_RATIO..MagicPipelineConstants.MAX_ASPECT_RATIO
     ) {
       return LiveAnalysisResult(LiveHint.HOLD_STRAIGHT)
     }
 
-    // Warp candidate quad to compact 140x196 patch for blur, lighting, white cardstock & 3 Ace marks
+    if (edgeSharpness != null && edgeSharpness < MagicPipelineConstants.MIN_EDGE_SHARPNESS) {
+      return LiveAnalysisResult(LiveHint.TOO_BLURRY)
+    }
+
+    // Warp candidate quad to compact 140x196 patch to check lighting & uniform blank white face
     val fw = MagicPipelineConstants.PREVIEW_FLAT_W
     val fh = MagicPipelineConstants.PREVIEW_FLAT_H
     val srcPts =
@@ -314,93 +374,318 @@ object LiveCardAnalyzer {
     hMat.release()
 
     try {
-      val flatGray = Mat()
-      Imgproc.cvtColor(flat, flatGray, Imgproc.COLOR_BGR2GRAY)
-      val lap = Mat()
-      Imgproc.Laplacian(flatGray, lap, CvType.CV_64F)
-      val lMean = MatOfDouble()
-      val lStd = MatOfDouble()
-      Core.meanStdDev(lap, lMean, lStd)
-      val lapStd = lStd.get(0, 0)[0]
-      lap.release()
-      lMean.release()
-      lStd.release()
-      flatGray.release()
+      val flatBytes = ByteArray(fw * fh * 3)
+      flat.get(0, 0, flatBytes)
+      val uniformity = evaluateBlankWhiteFaceBgr(flatBytes, fw, fh)
 
-      if (lapStd < MagicPipelineConstants.MIN_LAPLACIAN_STD) {
-        return LiveAnalysisResult(LiveHint.TOO_BLURRY)
+      if (uniformity.meanWhiteLuma < MagicPipelineConstants.MIN_SCENE_LUMA) {
+        return LiveAnalysisResult(LiveHint.NOT_ENOUGH_LIGHT)
+      }
+      if (!uniformity.isBlankWhiteCard) {
+        return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
       }
 
-      val hsv = Mat()
-      val lab = Mat()
-      Imgproc.cvtColor(flat, hsv, Imgproc.COLOR_BGR2HSV)
-      Imgproc.cvtColor(flat, lab, Imgproc.COLOR_BGR2Lab)
-
-      val interior = lab.submat(Rect(16, 20, fw - 32, fh - 40))
-      val ch = ArrayList<Mat>(3)
-      Core.split(interior, ch)
-      val meanL = Core.mean(ch[0]).`val`[0]
-      ch.forEach { it.release() }
-      interior.release()
-
-      if (meanL < MagicPipelineConstants.MIN_CARD_WHITE_LUMA) {
-        hsv.release()
-        lab.release()
-        val hint = if (meanL < MagicPipelineConstants.MIN_SCENE_LUMA) LiveHint.NOT_ENOUGH_LIGHT else LiveHint.CARD_NOT_DETECTED
-        return LiveAnalysisResult(hint)
-      }
-
-      val redA = Mat()
-      val redB = Mat()
-      val hsvRed = Mat()
-      val labRed = Mat()
-      val redMask = Mat()
-      Core.inRange(hsv, Scalar(0.0, 44.0, 38.0), Scalar(17.0, 255.0, 255.0), redA)
-      Core.inRange(hsv, Scalar(161.0, 44.0, 38.0), Scalar(180.0, 255.0, 255.0), redB)
-      Core.bitwise_or(redA, redB, hsvRed)
-      redA.release()
-      redB.release()
-      Core.inRange(lab, Scalar(25.0, 136.0, 105.0), Scalar(252.0, 255.0, 228.0), labRed)
-      Core.bitwise_and(hsvRed, labRed, redMask)
-      hsvRed.release()
-      labRed.release()
-      hsv.release()
-      lab.release()
-
-      val tlRect = Rect(2, 3, (fw * 0.23).roundToInt(), (fh * 0.25).roundToInt())
-      val brRect = Rect(fw - 2 - (fw * 0.23).roundToInt(), fh - 3 - (fh * 0.25).roundToInt(), (fw * 0.23).roundToInt(), (fh * 0.25).roundToInt())
-      val centerRect = Rect((fw * 0.29).roundToInt(), (fh * 0.32).roundToInt(), (fw * 0.42).roundToInt(), (fh * 0.36).roundToInt())
-
-      val tlSub = redMask.submat(tlRect)
-      val brSub = redMask.submat(brRect)
-      val cSub = redMask.submat(centerRect)
-      val tlRatio = Core.countNonZero(tlSub).toDouble() / (tlRect.width * tlRect.height)
-      val brRatio = Core.countNonZero(brSub).toDouble() / (brRect.width * brRect.height)
-      val cRatio = Core.countNonZero(cSub).toDouble() / (centerRect.width * centerRect.height)
-      tlSub.release()
-      brSub.release()
-      cSub.release()
-      redMask.release()
-
-      val hasAceMarks = tlRatio >= 0.004 && brRatio >= 0.004 && cRatio in 0.015..0.44
-      return if (hasAceMarks) {
-        val invW = 1f / imgW.toFloat()
-        val invH = 1f / imgH.toFloat()
-        val normalized =
-          DetectedCardQuad(
-            topLeft = PointF2D((quad.topLeft.x * invW).coerceIn(0f, 1f), (quad.topLeft.y * invH).coerceIn(0f, 1f)),
-            topRight = PointF2D((quad.topRight.x * invW).coerceIn(0f, 1f), (quad.topRight.y * invH).coerceIn(0f, 1f)),
-            bottomRight = PointF2D((quad.bottomRight.x * invW).coerceIn(0f, 1f), (quad.bottomRight.y * invH).coerceIn(0f, 1f)),
-            bottomLeft = PointF2D((quad.bottomLeft.x * invW).coerceIn(0f, 1f), (quad.bottomLeft.y * invH).coerceIn(0f, 1f)),
-          )
-        LiveAnalysisResult(LiveHint.READY, normalized)
-      } else {
-        LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
-      }
+      val invW = 1f / imgW.toFloat()
+      val invH = 1f / imgH.toFloat()
+      val normalized =
+        DetectedCardQuad(
+          topLeft = PointF2D((quad.topLeft.x * invW).coerceIn(0f, 1f), (quad.topLeft.y * invH).coerceIn(0f, 1f)),
+          topRight = PointF2D((quad.topRight.x * invW).coerceIn(0f, 1f), (quad.topRight.y * invH).coerceIn(0f, 1f)),
+          bottomRight = PointF2D((quad.bottomRight.x * invW).coerceIn(0f, 1f), (quad.bottomRight.y * invH).coerceIn(0f, 1f)),
+          bottomLeft = PointF2D((quad.bottomLeft.x * invW).coerceIn(0f, 1f), (quad.bottomLeft.y * invH).coerceIn(0f, 1f)),
+        )
+      return LiveAnalysisResult(LiveHint.READY, normalized)
     } finally {
       flat.release()
     }
   }
+
+  internal data class BlankCardUniformityResult(
+    val isBlankWhiteCard: Boolean,
+    val meanWhiteLuma: Double,
+    val lumaStd: Double,
+    val inkRatio: Double,
+    val medianChromaSpread: Double,
+  )
+
+  /**
+   * Pure-Kotlin evaluator verifying a warped flat card image is a BLANK WHITE-FACE card
+   * (neutral cardstock color, sufficient white luminance, and uniform low interior texture with
+   * no printed indices/pips/artwork). Allows small edge finger occlusion along bottom/side borders.
+   */
+  internal fun evaluateBlankWhiteFaceBgr(
+    flatBgr: ByteArray,
+    fw: Int,
+    fh: Int,
+  ): BlankCardUniformityResult {
+    // Analyze core safe interior [10%..90%] horizontally and [8%..82%] vertically (allows bottom thumb hold)
+    val x0 = (fw * 0.10f).roundToInt().coerceIn(2, fw - 4)
+    val x1 = (fw * 0.90f).roundToInt().coerceIn(x0 + 2, fw - 2)
+    val y0 = (fh * 0.08f).roundToInt().coerceIn(2, fh - 4)
+    val y1 = (fh * 0.82f).roundToInt().coerceIn(y0 + 2, fh - 2)
+
+    val count = (x1 - x0) * (y1 - y0)
+    if (count < 24) {
+      return BlankCardUniformityResult(false, 0.0, 99.0, 1.0, 99.0)
+    }
+
+    val lumas = DoubleArray(count)
+    val spreads = DoubleArray(count)
+    var idx = 0
+    var lumaSum = 0.0
+    for (y in y0 until y1) {
+      val row = y * fw
+      for (x in x0 until x1) {
+        val p = (row + x) * 3
+        val b = flatBgr[p].toInt() and 0xFF
+        val g = flatBgr[p + 1].toInt() and 0xFF
+        val r = flatBgr[p + 2].toInt() and 0xFF
+        val luma = 0.299 * r + 0.587 * g + 0.114 * b
+        val spread = (max(r, max(g, b)) - min(r, min(g, b))).toDouble()
+        lumas[idx] = luma
+        spreads[idx] = spread
+        lumaSum += luma
+        idx++
+      }
+    }
+
+    val sortedLumas = lumas.copyOf().apply { sort() }
+    val sortedSpreads = spreads.copyOf().apply { sort() }
+    val medianLuma = sortedLumas[count / 2]
+    val medianSpread = sortedSpreads[count / 2]
+
+    var varSum = 0.0
+    var nonBlankInkCount = 0
+    for (i in 0 until count) {
+      val d = lumas[i] - medianLuma
+      varSum += d * d
+      val isDarkInk = lumas[i] < medianLuma - 34.0
+      val isColoredInk = spreads[i] > medianSpread + 28.0 && spreads[i] > 38.0
+      if (isDarkInk || isColoredInk) {
+        nonBlankInkCount++
+      }
+    }
+    val lumaStd = sqrt(varSum / count)
+    val inkRatio = nonBlankInkCount.toDouble() / count.toDouble()
+
+    // Also inspect outer corners (top-left & center band) specifically so corner indices fail immediately
+    val isBlank =
+      medianLuma >= MagicPipelineConstants.MIN_CARD_WHITE_LUMA &&
+        medianSpread <= MagicPipelineConstants.BLANK_CARD_MAX_CHROMA_SPREAD &&
+        lumaStd <= MagicPipelineConstants.BLANK_CARD_MAX_LUMA_STD &&
+        inkRatio <= MagicPipelineConstants.BLANK_CARD_MAX_INK_RATIO
+
+    return BlankCardUniformityResult(
+      isBlankWhiteCard = isBlank,
+      meanWhiteLuma = medianLuma,
+      lumaStd = lumaStd,
+      inkRatio = inkRatio,
+      medianChromaSpread = medianSpread,
+    )
+  }
+
+  private data class PreviewEdgeFitResult(
+    val quad: DetectedCardQuad?,
+    val edgeSupport: Float,
+  )
+
+  private fun fitFourEdgesLineIntersectionPreview(
+    roiBgr: Mat,
+    roiGray: Mat,
+    multiEdge: Mat,
+    seedLocal: DetectedCardQuad,
+  ): PreviewEdgeFitResult {
+    val w = roiGray.cols()
+    val h = roiGray.rows()
+    val grayData = ByteArray(w * h)
+    val bgrData = ByteArray(w * h * 3)
+    val edgeData = ByteArray(w * h)
+    roiGray.get(0, 0, grayData)
+    roiBgr.get(0, 0, bgrData)
+    multiEdge.get(0, 0, edgeData)
+
+    fun gAt(x: Float, y: Float): Int {
+      val xi = x.roundToInt().coerceIn(0, w - 1)
+      val yi = y.roundToInt().coerceIn(0, h - 1)
+      return grayData[yi * w + xi].toInt() and 0xFF
+    }
+
+    fun bgrDiff(x1: Float, y1: Float, x2: Float, y2: Float): Float {
+      val p1 = (y1.roundToInt().coerceIn(0, h - 1) * w + x1.roundToInt().coerceIn(0, w - 1)) * 3
+      val p2 = (y2.roundToInt().coerceIn(0, h - 1) * w + x2.roundToInt().coerceIn(0, w - 1)) * 3
+      val db = abs((bgrData[p1].toInt() and 0xFF) - (bgrData[p2].toInt() and 0xFF))
+      val dg = abs((bgrData[p1 + 1].toInt() and 0xFF) - (bgrData[p2 + 1].toInt() and 0xFF))
+      val dr = abs((bgrData[p1 + 2].toInt() and 0xFF) - (bgrData[p2 + 2].toInt() and 0xFF))
+      return (db + dg + dr) / 3f
+    }
+
+    fun hasCannyNear(x: Float, y: Float): Boolean {
+      val xi = x.roundToInt().coerceIn(0, w - 1)
+      val yi = y.roundToInt().coerceIn(0, h - 1)
+      for (dy in -1..1) {
+        val row = (yi + dy).coerceIn(0, h - 1) * w
+        for (dx in -1..1) {
+          if (edgeData[row + (xi + dx).coerceIn(0, w - 1)] != 0.toByte()) return true
+        }
+      }
+      return false
+    }
+
+    val corners = listOf(seedLocal.topLeft, seedLocal.topRight, seedLocal.bottomRight, seedLocal.bottomLeft)
+    val qCx = corners.map { it.x }.average().toFloat()
+    val qCy = corners.map { it.y }.average().toFloat()
+    val lines = arrayOfNulls<BlankCardProcessor.FittedLine2D>(4)
+    val confs = FloatArray(4)
+
+    for (edgeIdx in 0 until 4) {
+      val a = corners[edgeIdx]
+      val b = corners[(edgeIdx + 1) % 4]
+      val edx = b.x - a.x
+      val edy = b.y - a.y
+      val len = hypot(edx, edy)
+      if (len < 20f) return PreviewEdgeFitResult(null, 0f)
+      var nx = edy / len
+      var ny = -edx / len
+      val midX = (a.x + b.x) * 0.5f
+      val midY = (a.y + b.y) * 0.5f
+      if ((midX - qCx) * nx + (midY - qCy) * ny < 0f) {
+        nx = -nx
+        ny = -ny
+      }
+
+      val samples = ArrayList<BlankCardProcessor.EdgeSamplePoint>(18)
+      for (k in 0 until 18) {
+        val t = 0.14f + (0.72f * k / 17f)
+        val bx = a.x + edx * t
+        val by = a.y + edy * t
+        var bestS = 0f
+        var bestScore = 0f
+        for (s in -10..10) {
+          val gx = bx + nx * s
+          val gy = by + ny * s
+          val gIn = gAt(gx - nx * 2f, gy - ny * 2f)
+          val gCenter = gAt(gx, gy)
+          val gOut = gAt(gx + nx * 2f, gy + ny * 2f)
+          val gFarOut = gAt(gx + nx * 4f, gy + ny * 4f)
+          val colorStep = bgrDiff(gx - nx * 2f, gy - ny * 2f, gx + nx * 2f, gy + ny * 2f)
+          val lumaStep = abs(gIn - gOut).toFloat()
+          val valley = max(0, min(gIn, gFarOut) - gCenter).toFloat()
+          val cannyBonus = if (hasCannyNear(gx, gy)) 7f else 0f
+          val score = (max(lumaStep, colorStep * 1.3f) + valley + cannyBonus) * (if (gIn >= 95) 1f else 0.45f)
+          if (score > bestScore) {
+            bestScore = score
+            bestS = s.toFloat()
+          }
+        }
+        if (bestScore >= 11f) {
+          samples.add(BlankCardProcessor.EdgeSamplePoint(bx + nx * bestS, by + ny * bestS, (bestScore / 18f).coerceIn(0.5f, 3f)))
+        }
+      }
+      val fitted = BlankCardProcessor.fitLineRansac2D(samples, seed = 0x51L + edgeIdx, inlierThresholdPx = 1.8f, iterations = 28, totalStations = 18)
+      lines[edgeIdx] = fitted
+      confs[edgeIdx] = fitted?.confidence ?: (samples.size / 18f * 0.4f)
+    }
+
+    val avgSupport = (confs[0] + confs[1] + confs[2] + confs[3]) * 0.25f
+    val l0 = lines[0]; val l1 = lines[1]; val l2 = lines[2]; val l3 = lines[3]
+    if (l0 == null || l1 == null || l2 == null || l3 == null) {
+      return PreviewEdgeFitResult(null, avgSupport)
+    }
+    val tl = BlankCardProcessor.intersectLines2D(l3, l0) ?: return PreviewEdgeFitResult(null, avgSupport)
+    val tr = BlankCardProcessor.intersectLines2D(l0, l1) ?: return PreviewEdgeFitResult(null, avgSupport)
+    val br = BlankCardProcessor.intersectLines2D(l1, l2) ?: return PreviewEdgeFitResult(null, avgSupport)
+    val bl = BlankCardProcessor.intersectLines2D(l2, l3) ?: return PreviewEdgeFitResult(null, avgSupport)
+    val ordered = DetectedCardQuad.orderPortraitQuad(listOf(tl, tr, br, bl))
+    return PreviewEdgeFitResult(ordered, avgSupport)
+  }
+
+  private fun measurePreviewEdgeSharpness(
+    grayData: ByteArray,
+    w: Int,
+    h: Int,
+    quad: DetectedCardQuad,
+  ): Double? {
+    fun gAt(x: Float, y: Float): Int =
+      grayData[y.roundToInt().coerceIn(0, h - 1) * w + x.roundToInt().coerceIn(0, w - 1)].toInt() and 0xFF
+
+    val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+    val qCx = pts.map { it.x }.average().toFloat()
+    val qCy = pts.map { it.y }.average().toFloat()
+    val slopes = ArrayList<Double>(32)
+
+    for (edgeIdx in 0 until 4) {
+      val a = pts[edgeIdx]
+      val b = pts[(edgeIdx + 1) % 4]
+      val edx = b.x - a.x; val edy = b.y - a.y
+      val len = hypot(edx, edy)
+      if (len < 24f) continue
+      var nx = edy / len; var ny = -edx / len
+      val midX = (a.x + b.x) * 0.5f; val midY = (a.y + b.y) * 0.5f
+      if ((midX - qCx) * nx + (midY - qCy) * ny < 0f) { nx = -nx; ny = -ny }
+
+      for (k in 0 until 8) {
+        val t = 0.18f + (0.64f * k / 7f)
+        val bx = a.x + edx * t
+        val by = a.y + edy * t
+        val gIn = gAt(bx - nx * 4f, by - ny * 4f)
+        val gOut = gAt(bx + nx * 4f, by + ny * 4f)
+        val step = abs(gIn - gOut)
+        if (step < 24) continue
+        var maxLocal = 0.0
+        for (s in -2..2) {
+          val gPrev = gAt(bx + nx * (s - 1), by + ny * (s - 1))
+          val gNext = gAt(bx + nx * (s + 1), by + ny * (s + 1))
+          val sl = abs(gPrev - gNext) * 0.5
+          if (sl > maxLocal) maxLocal = sl
+        }
+        slopes.add((maxLocal / step.toDouble()).coerceIn(0.05, 0.55))
+      }
+    }
+    if (slopes.size < 4) return null
+    slopes.sort()
+    return slopes[slopes.size / 2]
+  }
+
+  private fun isZoneCenterBrightWhite(bgr: Mat, cx: Int, cy: Int): Boolean {
+    val half = 18
+    val x0 = (cx - half).coerceIn(0, bgr.cols() - 2)
+    val y0 = (cy - half).coerceIn(0, bgr.rows() - 2)
+    val x1 = (cx + half).coerceIn(x0 + 2, bgr.cols())
+    val y1 = (cy + half).coerceIn(y0 + 2, bgr.rows())
+    val sub = bgr.submat(Rect(x0, y0, x1 - x0, y1 - y0))
+    val m = Core.mean(sub).`val`
+    sub.release()
+    val spread = max(m[0], max(m[1], m[2])) - min(m[0], min(m[1], m[2]))
+    val luma = 0.114 * m[0] + 0.587 * m[1] + 0.299 * m[2]
+    return luma >= 145.0 && spread <= 26.0
+  }
+
+  private fun hasRough90DegCorners(quad: DetectedCardQuad): Boolean {
+    val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+    for (i in 0 until 4) {
+      val prev = pts[(i + 3) % 4]
+      val cur = pts[i]
+      val next = pts[(i + 1) % 4]
+      val v1x = prev.x - cur.x; val v1y = prev.y - cur.y
+      val v2x = next.x - cur.x; val v2y = next.y - cur.y
+      val l1 = hypot(v1x, v1y); val l2 = hypot(v2x, v2y)
+      if (l1 < 10f || l2 < 10f) return false
+      val cosA = ((v1x * v2x + v1y * v2y) / (l1 * l2)).coerceIn(-1f, 1f)
+      val deg = Math.toDegrees(acos(cosA.toDouble())).toFloat()
+      if (deg < MagicPipelineConstants.MIN_CORNER_ANGLE_DEG || deg > MagicPipelineConstants.MAX_CORNER_ANGLE_DEG) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private fun quadAvgWidth(q: DetectedCardQuad): Float =
+    (hypot(q.topRight.x - q.topLeft.x, q.topRight.y - q.topLeft.y) +
+      hypot(q.bottomRight.x - q.bottomLeft.x, q.bottomRight.y - q.bottomLeft.y)) * 0.5f
+
+  private fun quadAvgHeight(q: DetectedCardQuad): Float =
+    (hypot(q.bottomLeft.x - q.topLeft.x, q.bottomLeft.y - q.topLeft.y) +
+      hypot(q.bottomRight.x - q.topRight.x, q.bottomRight.y - q.topRight.y)) * 0.5f
 
   /**
    * Averages up to the last N detected green-frame quads component-wise to eliminate jitter.

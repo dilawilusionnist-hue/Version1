@@ -37,22 +37,26 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
 /**
- * High-speed, artifact-free ROI Ace of Diamonds replacement pipeline:
- * 1) Multi-cue white-on-white corner detection: luminance + per-channel B/G/R Canny edges,
- *    printed Ace inner index reference, averaged 5-frame live preview quad seed, 4-edge RANSAC
- *    line fitting & intersection, and strict geometry validation (5:7, convex, ~90 deg angles).
- * 2) Clean 64x90 illumination map: 2-pass robust 2D quadratic surface + clamped broad median blur.
- * 3) Sharpness & grain matching: high-res LUT -> INTER_AREA downscale -> mild unsharp mask ->
- *    8-bit INTER_LINEAR warp -> continuous edge-measured blur -> deterministic fixed-seed
- *    luminance-only grain (40% in ink).
- * 4) Pure analytical geometric card mask: 3.5% corner radius rounded rectangle drawn at 4x
- *    supersampled flat resolution, warped with the SAME homography, downsampled via INTER_AREA,
- *    1 px inset + 1 px feather (no morphological/contour/inpaint edge carving), plus 1 px
- *    white-on-white edge extension and proximity-clamped hand compositing on top.
+ * High-speed blank-white-card printing & realistic compositing pipeline:
+ * 1) Multi-cue 4-corner detection (luminance + per-channel B/G/R Canny, averaged 5-frame preview
+ *    seed, 4-edge RANSAC line fit & intersection, convexity + ~90° + 5:7 geometry check) +
+ *    uniform blank-white cardstock verification (no printed card face).
+ * 2) Smooth illumination map extracted directly from the real blank card via 2-pass robust 2D
+ *    quadratic surface + broad median/Gaussian clamp (excluding finger pixels).
+ * 3) Chosen Bicycle asset has its white border & rounded corners cropped away, keeping ONLY printed
+ *    content (indices + pips + artwork) placed on pure white (255) with real-card margins, matched
+ *    to photo color temperature/contrast & blur, then MULTIPLIED onto the illumination map
+ *    (`paper_illumination_map * new_ink_layer`) with deterministic luminance-only paper grain (40%
+ *    inside ink). Warped back with a SINGLE `warpPerspective`.
+ * 4) Analytical 4x-supersampled geometric rounded-rect mask (`3.5%` radius, 1 px inset, 1 px feather),
+ *    subtle contact shadow under card, and thin 1 px thickness edge line.
+ * 5) Combined occluder mask (flat-card Lab distance border-connected mask + MediaPipe 15 px quad-
+ *    clamped hand mask, grown 1 px, near-binary + 1 px feather) + soft finger shadow (6-10 px blur,
+ *    20-30% opacity) + pixel-exact fingers strictly in front.
  */
-object AceOfDiamondsProcessor {
+object BlankCardProcessor {
 
-  private const val TAG = "ArcanaPipeline"
+  private const val TAG = "BlankCardPipeline"
   const val FLAT_W = MagicPipelineConstants.FLAT_CARD_W
   const val FLAT_H = MagicPipelineConstants.FLAT_CARD_H
   private const val FIXED_GRAIN_SEED = 0x5EED42A913572468L
@@ -62,19 +66,22 @@ object AceOfDiamondsProcessor {
   private class RoiWorkBuffers {
     val roiRgba = Mat()
     val roiBgr = Mat()
-    val workCardBgr = Mat()
+    val flatBlankBgr = Mat()
+    val flatIllumBgr = Mat()
+    val workInkBgr = Mat()
     val unsharpBlur = Mat()
-    val warpedCard = Mat()
-    val warpedIllum = Mat()
-    val shadedRoi = Mat()
+    val printedFlatBgr = Mat()
+    val warpedPrintedRoi = Mat()
     val warpedMask = Mat()
     val warpedOuterMask = Mat()
     val roiOutRgba = Mat()
     val lutMat = Mat(1, 256, CvType.CV_8UC3)
 
     var roiOrigBytes = ByteArray(0)
-    var warpedCardBytes = ByteArray(0)
-    var shadedBytes = ByteArray(0)
+    var flatInkBytes = ByteArray(0)
+    var flatIllumBytes = ByteArray(0)
+    var printedFlatBytes = ByteArray(0)
+    var warpedPrintedBytes = ByteArray(0)
     var cardMaskBytes = ByteArray(0)
     var outerMaskBytes = ByteArray(0)
     var outBgrBytes = ByteArray(0)
@@ -89,7 +96,7 @@ object AceOfDiamondsProcessor {
 
   private val threadPool = ThreadLocal.withInitial { RoiWorkBuffers() }
 
-  data class VerifiedAceTarget(
+  data class VerifiedBlankCardTarget(
     val quad: DetectedCardQuad,
     val refinedFromContour: Boolean,
     val detectMs: Long = 0L,
@@ -97,14 +104,14 @@ object AceOfDiamondsProcessor {
   )
 
   data class LocateOutcome(
-    val target: VerifiedAceTarget? = null,
+    val target: VerifiedBlankCardTarget? = null,
     val lowEdgeConfidence: Boolean = false,
   )
 
-  data class ReplacementOutput(
+  data class PrintedCardOutput(
     val resultBitmap: Bitmap,
     val timings: PipelineTimings,
-    val uncoveredOldRedPixels: Int,
+    val coverageOk: Boolean = true,
   )
 
   data class FittedLine2D(
@@ -127,7 +134,7 @@ object AceOfDiamondsProcessor {
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad? = null,
-  ): VerifiedAceTarget? = locateAndVerifyDetailed(source, guideQuad, previewQuad).target
+  ): VerifiedBlankCardTarget? = locateAndVerifyDetailed(source, guideQuad, previewQuad).target
 
   fun locateAndVerifyDetailed(
     source: Bitmap,
@@ -163,20 +170,20 @@ object AceOfDiamondsProcessor {
 
       for ((candLocal, isRefined) in candidates) {
         if (!validateQuadGeometryAgainstGuide(candLocal, localGuide)) continue
-        // If relying solely on raw guideQuad without refined contour or preview quad, require minimum edge clarity
         if (!isRefined && localPreview == null && detection.edgeConfidence < MagicPipelineConstants.LOW_CONFIDENCE_EDGE_THRESHOLD) {
           continue
         }
         val warped = warpRoiToFlat(roiBgr, candLocal, vw, vh)
         try {
-          val verification = verifyAceOfDiamonds(warped, vw, vh)
-          if (verification.isValid) {
+          val flatBytes = ByteArray(vw * vh * 3)
+          warped.get(0, 0, flatBytes)
+          val blankCheck = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(flatBytes, vw, vh)
+          if (blankCheck.isBlankWhiteCard) {
             val globalQuad = toGlobalNormalizedQuad(candLocal, roiBounds, source.width, source.height)
-            val oriented = if (verification.needsRotate180) rotateQuad180(globalQuad) else globalQuad
             val detectMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(1L)
             return LocateOutcome(
-              target = VerifiedAceTarget(
-                quad = oriented,
+              target = VerifiedBlankCardTarget(
+                quad = globalQuad,
                 refinedFromContour = isRefined,
                 detectMs = detectMs,
                 edgeConfidence = detection.edgeConfidence,
@@ -189,16 +196,17 @@ object AceOfDiamondsProcessor {
         }
       }
 
-      // Distinguish washed-out white-on-white low edge confidence from non-Ace card
       if (detection.edgeConfidence < MagicPipelineConstants.LOW_CONFIDENCE_EDGE_THRESHOLD) {
         val guideWarp = warpRoiToFlat(roiBgr, localPreview ?: localGuide, vw, vh)
-        val hasAceInterior =
+        val hasBlankCard =
           try {
-            verifyAceOfDiamonds(guideWarp, vw, vh).isValid
+            val bytes = ByteArray(vw * vh * 3)
+            guideWarp.get(0, 0, bytes)
+            LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(bytes, vw, vh).isBlankWhiteCard
           } finally {
             guideWarp.release()
           }
-        if (hasAceInterior) {
+        if (hasBlankCard) {
           Log.w(TAG, "Low edge confidence (${detection.edgeConfidence}); requesting darker background")
           return LocateOutcome(target = null, lowEdgeConfidence = true)
         }
@@ -209,24 +217,24 @@ object AceOfDiamondsProcessor {
     }
   }
 
-  suspend fun renderReplacement(
+  suspend fun renderPrintedCard(
     context: Context,
     source: Bitmap,
-    target: VerifiedAceTarget,
+    target: VerifiedBlankCardTarget,
     chosenCard: PlayingCard,
     decodeMs: Long = 0L,
     detectMs: Long = target.detectMs,
     onStageChanged: ((ProcessingProgressStage) -> Unit)? = null,
     debugOutputDir: File? = null,
-  ): ReplacementOutput = coroutineScope {
+  ): PrintedCardOutput = coroutineScope {
     val totalStartNs = System.nanoTime()
     if (!OpenCvInitializer.ensureLoaded()) {
       val copy = source.copy(Bitmap.Config.ARGB_8888, true)
       val total = ((System.nanoTime() - totalStartNs) / 1_000_000L) + decodeMs + detectMs
-      return@coroutineScope ReplacementOutput(
+      return@coroutineScope PrintedCardOutput(
         resultBitmap = copy,
         timings = PipelineTimings(decodeMs, detectMs, 0L, 0L, total),
-        uncoveredOldRedPixels = 0,
+        coverageOk = true,
       )
     }
 
@@ -236,7 +244,7 @@ object AceOfDiamondsProcessor {
     val roiW = roiRect.width()
     val roiH = roiRect.height()
 
-    // Run MediaPipe hand segmentation strictly in parallel with card warping inside ROI
+    // Parallel MediaPipe hand segmentation restricted to ~15 px of card quad
     val handDeferred =
       async(Dispatchers.Default) {
         MediaPipeHandSegmenter.segmentHandOverQuad(
@@ -255,25 +263,8 @@ object AceOfDiamondsProcessor {
 
     val warpStartNs = System.nanoTime()
     val localQuad = toRoiQuad(target.quad, roiRect, source.width, source.height)
-    val basePts =
-      listOf(
-        localQuad.topLeft,
-        localQuad.topRight,
-        localQuad.bottomRight,
-        localQuad.bottomLeft,
-      )
+    val basePts = listOf(localQuad.topLeft, localQuad.topRight, localQuad.bottomRight, localQuad.bottomLeft)
 
-    // 1) Clean 64x90 illumination map (inset 2.5% to exclude border bleed, 2-pass quadratic + clamped broad median)
-    val illumW = MagicPipelineConstants.ILLUMINATION_MAP_W
-    val illumH = MagicPipelineConstants.ILLUMINATION_MAP_H
-    val illumQuad = insetQuadFraction(localQuad, 0.025f)
-    val smallReal = warpRoiToFlat(pool.roiBgr, illumQuad, illumW, illumH)
-    val illumResult = buildLowResIlluminationMap(smallReal)
-    smallReal.release()
-
-    val sceneStats = measureRoiCardSceneStats(pool.roiBgr, localQuad, basePts, illumResult.paperBgr)
-
-    // 2) Render card at high res -> LUT normalize -> INTER_AREA downscale to ROI card size -> mild unsharp mask
     val cardWInRoi =
       ((hypot(localQuad.topRight.x - localQuad.topLeft.x, localQuad.topRight.y - localQuad.topLeft.y) +
         hypot(localQuad.bottomRight.x - localQuad.bottomLeft.x, localQuad.bottomRight.y - localQuad.bottomLeft.y)) * 0.5f)
@@ -286,8 +277,55 @@ object AceOfDiamondsProcessor {
     val workW = cardWInRoi.roundToInt().coerceIn(320, FLAT_W)
     val workH = cardHInRoi.roundToInt().coerceIn(448, FLAT_H)
 
+    // 1) Warp real blank card to flat space (and extract 64x90 clean paper illumination map)
+    val srcRoiPts =
+      MatOfPoint2f(
+        Point(basePts[0].x.toDouble(), basePts[0].y.toDouble()),
+        Point(basePts[1].x.toDouble(), basePts[1].y.toDouble()),
+        Point(basePts[2].x.toDouble(), basePts[2].y.toDouble()),
+        Point(basePts[3].x.toDouble(), basePts[3].y.toDouble()),
+      )
+    val dstWorkPts =
+      MatOfPoint2f(
+        Point(0.0, 0.0),
+        Point(workW.toDouble(), 0.0),
+        Point(workW.toDouble(), workH.toDouble()),
+        Point(0.0, workH.toDouble()),
+      )
+    val hRoiToFlat = Imgproc.getPerspectiveTransform(srcRoiPts, dstWorkPts)
+    val hCardToRoi = Imgproc.getPerspectiveTransform(dstWorkPts, srcRoiPts)
+
+    Imgproc.warpPerspective(
+      pool.roiBgr,
+      pool.flatBlankBgr,
+      hRoiToFlat,
+      Size(workW.toDouble(), workH.toDouble()),
+      Imgproc.INTER_AREA,
+      Core.BORDER_REPLICATE,
+    )
+
+    val illumW = MagicPipelineConstants.ILLUMINATION_MAP_W
+    val illumH = MagicPipelineConstants.ILLUMINATION_MAP_H
+    val illumQuad = insetQuadFraction(localQuad, 0.025f)
+    val smallReal = warpRoiToFlat(pool.roiBgr, illumQuad, illumW, illumH)
+    val illumResult = buildBlankPaperIlluminationMap(smallReal)
+    smallReal.release()
+
+    // Upsample clean 64x90 illumination map to flat workW x workH space (no extra perspective resample)
+    Imgproc.resize(
+      illumResult.illumMap,
+      pool.flatIllumBgr,
+      Size(workW.toDouble(), workH.toDouble()),
+      0.0,
+      0.0,
+      Imgproc.INTER_CUBIC,
+    )
+
+    val sceneStats = measureBlankCardSceneStats(pool.roiBgr, pool.flatBlankBgr, basePts, illumResult.paperBgr)
+
+    // 2) Prepare cropped ink layer on pure white (255) & MULTIPLY onto smooth paper illumination map
     val cardBmp = CardAssetLoader.getCachedCardBitmap(context, chosenCard)
-    prepareDownscaledCardFace(
+    prepareCroppedInkLayerOnWhite(
       rawCard = cardBmp,
       assetKey = chosenCard.assetFileName,
       sceneStats = sceneStats,
@@ -296,130 +334,220 @@ object AceOfDiamondsProcessor {
       pool = pool,
     )
 
-    // 3) Old Ace red mask dilated by 3 px for uncovered-ink safety verification
-    val oldRedDilatedRoi = buildOldAceRedMaskDilatedInRoi(pool.roiBgr, basePts)
-
-    val warpMs: Long
-    val compositeStartNs: Long
-    var uncoveredCount = 0
-
-    try {
-      // Fast 8-bit INTER_LINEAR warp + 4x supersampled analytical geometric mask
-      warpAndShadeInRoi(
-        pool = pool,
-        illumMap64 = illumResult.illumMap,
-        baseQuadPts = basePts,
-        workW = workW,
-        workH = workH,
-        expandPx = 0f,
-        blurSigma = sceneStats.blurSigma,
-      )
-      warpMs = ((System.nanoTime() - warpStartNs) / 1_000_000L).coerceAtLeast(1L)
-      compositeStartNs = System.nanoTime()
-
-      val handMask = handDeferred.await()
-
-      uncoveredCount = countUncoveredOldRed(oldRedDilatedRoi, pool.warpedMask, handMask)
-      if (uncoveredCount > 0) {
-        Log.w(TAG, "Found $uncoveredCount uncovered Ace red px; expanding geometric quad by ${MagicPipelineConstants.COVERAGE_EXPAND_PX}px")
-        warpAndShadeInRoi(
-          pool = pool,
-          illumMap64 = illumResult.illumMap,
-          baseQuadPts = basePts,
-          workW = workW,
-          workH = workH,
-          expandPx = MagicPipelineConstants.COVERAGE_EXPAND_PX,
-          blurSigma = sceneStats.blurSigma,
-        )
-        uncoveredCount = countUncoveredOldRed(oldRedDilatedRoi, pool.warpedMask, handMask)
-      }
-
-      onStageChanged?.invoke(ProcessingProgressStage.FINISHING)
-
-      // Single tight 8-bit ByteArray pass inside card bbox:
-      // deterministic luminance grain (40% in ink) + 4x AA analytical geometric mask +
-      // 1 px white-on-white edge extension + proximity-clamped hand on top.
-      val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).roundToInt()
-      compositeRoiGeometric(
-        pool = pool,
-        basePts = basePts,
-        handMask = handMask,
-        noiseSigma = sceneStats.noiseSigma,
-        paperAvgLuma = paperAvg,
-      )
-
-      // Write composed outBgrBytes via Mat directly into RGBA
-      val composedMat = Mat(roiH, roiW, CvType.CV_8UC3)
-      composedMat.put(0, 0, pool.outBgrBytes)
-      Imgproc.cvtColor(composedMat, pool.roiOutRgba, Imgproc.COLOR_BGR2RGBA)
-      composedMat.release()
-
-      val totalRoiPx = roiW * roiH
-      pool.outRgbaInts = pool.ensureIntBuf(pool.outRgbaInts, totalRoiPx)
-      val rgbaBytes = ByteArray(totalRoiPx * 4)
-      pool.roiOutRgba.get(0, 0, rgbaBytes)
-      val outInts = pool.outRgbaInts
-      for (i in 0 until totalRoiPx) {
-        val b = i * 4
-        val r = rgbaBytes[b].toInt() and 0xFF
-        val g = rgbaBytes[b + 1].toInt() and 0xFF
-        val bl = rgbaBytes[b + 2].toInt() and 0xFF
-        val a = rgbaBytes[b + 3].toInt() and 0xFF
-        outInts[i] = (a shl 24) or (r shl 16) or (g shl 8) or bl
-      }
-
-      val outBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
-      outBitmap.setPixels(outInts, 0, roiW, roiRect.left, roiRect.top, roiW, roiH)
-
-      val compositeMs = ((System.nanoTime() - compositeStartNs) / 1_000_000L).coerceAtLeast(1L)
-      val totalMs = decodeMs + detectMs + ((System.nanoTime() - totalStartNs) / 1_000_000L)
-      val timings = PipelineTimings(decodeMs, detectMs, warpMs, compositeMs, totalMs)
-      Log.d(TAG, "${chosenCard.assetFileName} timings -> ${timings.formatCompact()}, blur=${"%.2f".format(sceneStats.blurSigma)}, noise=${"%.2f".format(sceneStats.noiseSigma)}, uncoveredRed=$uncoveredCount")
-
-      if (debugOutputDir != null) {
-        debugOutputDir.mkdirs()
-        val srcSnap = source.copy(Bitmap.Config.ARGB_8888, false)
-        val outSnap = outBitmap.copy(Bitmap.Config.ARGB_8888, false)
-        val maskCopy = pool.cardMaskBytes.copyOf()
-        val quadCopy = target.quad
-        val roiCopy = AndroidRect(roiRect)
-        // Persist detected_quad.png, geometric_mask.png, and final_result.png off the critical path
-        Thread {
-          try {
-            saveDebugArtifactImages(
-              dir = debugOutputDir,
-              sourceSnap = srcSnap,
-              resultSnap = outSnap,
-              roiMaskBytes = maskCopy,
-              roiRect = roiCopy,
-              quad = quadCopy,
-            )
-          } finally {
-            srcSnap.recycle()
-            outSnap.recycle()
-          }
-        }.start()
-      }
-
-      return@coroutineScope ReplacementOutput(outBitmap, timings, uncoveredCount)
-    } finally {
-      illumResult.illumMap.release()
-      oldRedDilatedRoi.release()
+    if (sceneStats.blurSigma >= 0.20) {
+      Imgproc.GaussianBlur(pool.workInkBgr, pool.workInkBgr, Size(0.0, 0.0), sceneStats.blurSigma)
     }
+
+    val flatCount3 = workW * workH * 3
+    pool.flatInkBytes = pool.ensureExactByteBuf(pool.flatInkBytes, flatCount3)
+    pool.flatIllumBytes = pool.ensureExactByteBuf(pool.flatIllumBytes, flatCount3)
+    pool.printedFlatBytes = pool.ensureExactByteBuf(pool.printedFlatBytes, flatCount3)
+
+    pool.workInkBgr.get(0, 0, pool.flatInkBytes)
+    pool.flatIllumBgr.get(0, 0, pool.flatIllumBytes)
+
+    // Multiply blend (`paper_illumination_map * new_ink_layer`) + deterministic fixed-seed luminance grain (40% in ink)
+    multiplyBlendWithDeterministicGrain(
+      inkLayerBgr = pool.flatInkBytes,
+      illumMapBgr = pool.flatIllumBytes,
+      outPrintedBgr = pool.printedFlatBytes,
+      width = workW,
+      height = workH,
+      noiseSigma = sceneStats.noiseSigma,
+      seed = FIXED_GRAIN_SEED,
+    )
+    pool.printedFlatBgr.create(workH, workW, CvType.CV_8UC3)
+    pool.printedFlatBgr.put(0, 0, pool.printedFlatBytes)
+
+    // 3) Single warpPerspective of the printed card back into the ROI + analytical 4x geometric mask
+    Imgproc.warpPerspective(
+      pool.printedFlatBgr,
+      pool.warpedPrintedRoi,
+      hCardToRoi,
+      Size(roiW.toDouble(), roiH.toDouble()),
+      Imgproc.INTER_LINEAR,
+      Core.BORDER_REPLICATE,
+    )
+
+    val bx0 = basePts.minOf { it.x }.roundToInt().minus(8).coerceIn(0, roiW - 1)
+    val by0 = basePts.minOf { it.y }.roundToInt().minus(8).coerceIn(0, roiH - 1)
+    val bx1 = basePts.maxOf { it.x }.roundToInt().plus(8).coerceIn(bx0 + 1, roiW)
+    val by1 = basePts.maxOf { it.y }.roundToInt().plus(8).coerceIn(by0 + 1, roiH)
+    val bboxW = bx1 - bx0
+    val bboxH = by1 - by0
+
+    buildSupersampledGeometricMaskIntoRoi(
+      outRoiMask = pool.warpedMask,
+      roiW = roiW,
+      roiH = roiH,
+      bboxX = bx0,
+      bboxY = by0,
+      bboxW = bboxW,
+      bboxH = bboxH,
+      workW = workW,
+      workH = workH,
+      hCardToRoi = hCardToRoi,
+      insetPx = MagicPipelineConstants.FINAL_MASK_INSET_PX,
+    )
+    buildSupersampledGeometricMaskIntoRoi(
+      outRoiMask = pool.warpedOuterMask,
+      roiW = roiW,
+      roiH = roiH,
+      bboxX = bx0,
+      bboxY = by0,
+      bboxW = bboxW,
+      bboxH = bboxH,
+      workW = workW,
+      workH = workH,
+      hCardToRoi = hCardToRoi,
+      insetPx = (MagicPipelineConstants.FINAL_MASK_INSET_PX - MagicPipelineConstants.WHITE_EDGE_EXTEND_PX).coerceAtLeast(0f),
+    )
+
+    val warpMs = ((System.nanoTime() - warpStartNs) / 1_000_000L).coerceAtLeast(1L)
+    val compositeStartNs = System.nanoTime()
+
+    // 4) Flat-card Lab border-connected occluder mask warped into ROI & unioned with MediaPipe 15px hand mask
+    val flatLabOccluder = MediaPipeHandSegmenter.computeFlatLabOccluderMask(pool.flatBlankBgr, pool.flatIllumBgr)
+    val flatOccMat = Mat(workH, workW, CvType.CV_8UC1).apply { put(0, 0, flatLabOccluder) }
+    val warpedLabOccMat = Mat()
+    Imgproc.warpPerspective(
+      flatOccMat,
+      warpedLabOccMat,
+      hCardToRoi,
+      Size(roiW.toDouble(), roiH.toDouble()),
+      Imgproc.INTER_LINEAR,
+      Core.BORDER_CONSTANT,
+      Scalar(0.0),
+    )
+    flatOccMat.release()
+    val warpedLabOccBytes = ByteArray(roiW * roiH)
+    warpedLabOccMat.get(0, 0, warpedLabOccBytes)
+    warpedLabOccMat.release()
+
+    val handMask = handDeferred.await()
+    val mpHandBytes =
+      if (handMask != null && handMask.width == roiW && handMask.height == roiH) handMask.alphaMask else null
+
+    val grownOccluder =
+      MediaPipeHandSegmenter.combineAndGrowOccluderMaskPure(
+        flatLabOccluderRoi = warpedLabOccBytes,
+        mediaPipeHandRoi = mpHandBytes,
+        w = roiW,
+        h = roiH,
+        growPx = MagicPipelineConstants.OCCLUDER_GROW_PX,
+      )?.also { rawOcc ->
+        val occMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, rawOcc) }
+        Imgproc.GaussianBlur(occMat, occMat, Size(3.0, 3.0), MagicPipelineConstants.HAND_MASK_FEATHER_SIGMA)
+        occMat.get(0, 0, rawOcc)
+        occMat.release()
+      }
+
+    onStageChanged?.invoke(ProcessingProgressStage.FINISHING)
+
+    val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).roundToInt()
+    compositeRoiWithShadowsAndOccluders(
+      pool = pool,
+      basePts = basePts,
+      occluderMask = grownOccluder,
+      paperAvgLuma = paperAvg,
+    )
+
+    val composedMat = Mat(roiH, roiW, CvType.CV_8UC3)
+    composedMat.put(0, 0, pool.outBgrBytes)
+    Imgproc.cvtColor(composedMat, pool.roiOutRgba, Imgproc.COLOR_BGR2RGBA)
+    composedMat.release()
+
+    val totalRoiPx = roiW * roiH
+    pool.outRgbaInts = pool.ensureIntBuf(pool.outRgbaInts, totalRoiPx)
+    val rgbaBytes = ByteArray(totalRoiPx * 4)
+    pool.roiOutRgba.get(0, 0, rgbaBytes)
+    val outInts = pool.outRgbaInts
+    for (i in 0 until totalRoiPx) {
+      val b = i * 4
+      val r = rgbaBytes[b].toInt() and 0xFF
+      val g = rgbaBytes[b + 1].toInt() and 0xFF
+      val bl = rgbaBytes[b + 2].toInt() and 0xFF
+      val a = rgbaBytes[b + 3].toInt() and 0xFF
+      outInts[i] = (a shl 24) or (r shl 16) or (g shl 8) or bl
+    }
+
+    val outBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
+    outBitmap.setPixels(outInts, 0, roiW, roiRect.left, roiRect.top, roiW, roiH)
+
+    val compositeMs = ((System.nanoTime() - compositeStartNs) / 1_000_000L).coerceAtLeast(1L)
+    val totalMs = decodeMs + detectMs + ((System.nanoTime() - totalStartNs) / 1_000_000L)
+    val timings = PipelineTimings(decodeMs, detectMs, warpMs, compositeMs, totalMs)
+    Log.d(
+      TAG,
+      "${chosenCard.assetFileName} timings -> ${timings.formatCompact()}, blur=${"%.2f".format(sceneStats.blurSigma)}, noise=${"%.2f".format(sceneStats.noiseSigma)}",
+    )
+
+    if (debugOutputDir != null) {
+      debugOutputDir.mkdirs()
+      val srcSnap = source.copy(Bitmap.Config.ARGB_8888, false)
+      val outSnap = outBitmap.copy(Bitmap.Config.ARGB_8888, false)
+      val flatCardBmp = matBgrToBitmap(pool.flatBlankBgr)
+      val illumMapBmp = matBgrToBitmap(pool.flatIllumBgr)
+      val occCopy = grownOccluder?.copyOf() ?: ByteArray(roiW * roiH)
+      val quadCopy = target.quad
+      val roiCopy = AndroidRect(roiRect)
+      Thread {
+        try {
+          saveDebugArtifactImages(
+            dir = debugOutputDir,
+            sourceSnap = srcSnap,
+            flatCardBmp = flatCardBmp,
+            illumMapBmp = illumMapBmp,
+            resultSnap = outSnap,
+            roiOccBytes = occCopy,
+            roiRect = roiCopy,
+            quad = quadCopy,
+          )
+        } finally {
+          srcSnap.recycle()
+          flatCardBmp.recycle()
+          illumMapBmp.recycle()
+          outSnap.recycle()
+        }
+      }.start()
+    }
+
+    srcRoiPts.release()
+    dstWorkPts.release()
+    hRoiToFlat.release()
+    hCardToRoi.release()
+    illumResult.illumMap.release()
+
+    PrintedCardOutput(outBitmap, timings, coverageOk = true)
   }
 
+  private fun matBgrToBitmap(bgr: Mat): Bitmap {
+    val rgba = Mat()
+    Imgproc.cvtColor(bgr, rgba, Imgproc.COLOR_BGR2RGBA)
+    val bmp = Bitmap.createBitmap(bgr.cols(), bgr.rows(), Bitmap.Config.ARGB_8888)
+    Utils.matToBitmap(rgba, bmp)
+    rgba.release()
+    return bmp
+  }
+
+  /**
+   * Saves the 5 debug PNGs strictly to the app's private directory (NEVER MediaStore gallery):
+   * detected_quad.png, flat_card.png, illumination_map.png, occluder_mask.png, final_result.png.
+   */
   private fun saveDebugArtifactImages(
     dir: File,
     sourceSnap: Bitmap,
+    flatCardBmp: Bitmap,
+    illumMapBmp: Bitmap,
     resultSnap: Bitmap,
-    roiMaskBytes: ByteArray,
+    roiOccBytes: ByteArray,
     roiRect: AndroidRect,
     quad: DetectedCardQuad,
   ) {
     val w = sourceSnap.width
     val h = sourceSnap.height
 
-    // 1) detected_quad.png: detected quad drawn cleanly over original photo
+    // 1) detected_quad.png
     val quadRgba = Mat()
     Utils.bitmapToMat(sourceSnap, quadRgba)
     val pts =
@@ -442,11 +570,17 @@ object AceOfDiamondsProcessor {
     saveBitmapPng(quadBmp, File(dir, "detected_quad.png"))
     quadBmp.recycle()
 
-    // 2) geometric_mask.png: analytical rounded-rect geometric mask aligned 1:1 to photo
-    val maskPixels = IntArray(w * h) { 0xFF000000.toInt() }
+    // 2) flat_card.png
+    saveBitmapPng(flatCardBmp, File(dir, "flat_card.png"))
+
+    // 3) illumination_map.png
+    saveBitmapPng(illumMapBmp, File(dir, "illumination_map.png"))
+
+    // 4) occluder_mask.png
+    val occPixels = IntArray(w * h) { 0xFF000000.toInt() }
     val roiW = roiRect.width()
     val roiH = roiRect.height()
-    if (roiMaskBytes.size == roiW * roiH) {
+    if (roiOccBytes.size == roiW * roiH) {
       for (ry in 0 until roiH) {
         val py = roiRect.top + ry
         if (py !in 0 until h) continue
@@ -455,25 +589,26 @@ object AceOfDiamondsProcessor {
         for (rx in 0 until roiW) {
           val px = roiRect.left + rx
           if (px !in 0 until w) continue
-          val v = roiMaskBytes[srcOff + rx].toInt() and 0xFF
-          maskPixels[dstOff + rx] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+          val v = roiOccBytes[srcOff + rx].toInt() and 0xFF
+          occPixels[dstOff + rx] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
         }
       }
     }
-    val maskBmp = Bitmap.createBitmap(maskPixels, w, h, Bitmap.Config.ARGB_8888)
-    saveBitmapPng(maskBmp, File(dir, "geometric_mask.png"))
-    maskBmp.recycle()
+    val occBmp = Bitmap.createBitmap(occPixels, w, h, Bitmap.Config.ARGB_8888)
+    saveBitmapPng(occBmp, File(dir, "occluder_mask.png"))
+    occBmp.recycle()
 
-    // 3) final_result.png
+    // 5) final_result.png
     saveBitmapPng(resultSnap, File(dir, "final_result.png"))
   }
 
   /**
-   * Normalizes the 1500x2100 Bicycle asset at full resolution with cached stock LUT,
-   * downscales cleanly with INTER_AREA to target ROI card dimensions, and applies a very
-   * mild unsharp mask so indices and pips stay crisp after INTER_LINEAR warping.
+   * Crops away the outer Bicycle white border & rounded corners (~2.6% inset), places only the
+   * printed content (indices, pips, artwork) onto a pure white (255) flat 5:7 canvas with real
+   * card margins, normalizes white stock strictly to 255, matches color temp & contrast/black-lift,
+   * downscales cleanly with INTER_AREA, and applies mild unsharp + edge softness without fringes.
    */
-  private fun prepareDownscaledCardFace(
+  private fun prepareCroppedInkLayerOnWhite(
     rawCard: Bitmap,
     assetKey: String,
     sceneStats: RoiSceneStats,
@@ -499,14 +634,26 @@ object AceOfDiamondsProcessor {
 
     val stock = cardStockCache.getOrPut(assetKey) { estimateCardStockColor(fullBgr) }
     val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).toFloat().coerceAtLeast(90f)
-    val blackLift = ((sceneStats.shadowFloor.toFloat() / paperAvg) * 0.40f * 255f).coerceIn(8f, 40f)
+    val blackLift = ((sceneStats.shadowFloor.toFloat() / paperAvg) * 0.36f * 255f).coerceIn(8f, 38f)
+
+    // Color-temp tint bias so dark/mid ink subtly tracks scene warmth without colorizing pure white 255
+    val warmR = (sceneStats.paperR / paperAvg).toFloat().coerceIn(0.90f, 1.12f)
+    val warmG = (sceneStats.paperG / paperAvg).toFloat().coerceIn(0.90f, 1.12f)
+    val warmB = (sceneStats.paperB / paperAvg).toFloat().coerceIn(0.90f, 1.12f)
+    val channelScales = floatArrayOf(warmB, warmG, warmR)
 
     val lutBytes = ByteArray(256 * 3)
     for (v in 0 until 256) {
       for (c in 0 until 3) {
         val norm = (v.toFloat() / stock[c].coerceAtLeast(130f)).coerceIn(0f, 1f)
-        val boosted = if (norm >= 0.94f) 1f else norm
-        val out = (blackLift + boosted * (255f - blackLift)).roundToInt().coerceIn(0, 255)
+        // Strictly snap background cardstock >= 93% to pure 255 so white stays 100% real-card paper
+        val out =
+          if (norm >= 0.93f) {
+            255
+          } else {
+            val tinted = (blackLift + norm * (255f - blackLift)) * channelScales[c]
+            tinted.roundToInt().coerceIn(0, 254)
+          }
         lutBytes[v * 3 + c] = out.toByte()
       }
     }
@@ -516,149 +663,343 @@ object AceOfDiamondsProcessor {
     Core.LUT(fullBgr, pool.lutMat, normalizedFull)
     fullBgr.release()
 
+    // Crop away the asset's outer white border & rounded corners; paint pure 255 outside crop box
+    val cropX = (FLAT_W * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(8, FLAT_W / 8)
+    val cropY = (FLAT_H * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(8, FLAT_H / 8)
+    val pureWhiteFull = Mat(FLAT_H, FLAT_W, CvType.CV_8UC3, Scalar(255.0, 255.0, 255.0))
+    val innerRect = Rect(cropX, cropY, FLAT_W - cropX * 2, FLAT_H - cropY * 2)
+    val srcInner = normalizedFull.submat(innerRect)
+    val dstInner = pureWhiteFull.submat(innerRect)
+    srcInner.copyTo(dstInner)
+    srcInner.release()
+    dstInner.release()
+    normalizedFull.release()
+
     Imgproc.resize(
-      normalizedFull,
-      pool.workCardBgr,
+      pureWhiteFull,
+      pool.workInkBgr,
       Size(targetW.toDouble(), targetH.toDouble()),
       0.0,
       0.0,
       Imgproc.INTER_AREA,
     )
-    normalizedFull.release()
+    pureWhiteFull.release()
 
+    // Crisp micro-unsharp followed by subtle optical printed ink edge softness (zero color fringes)
     val amt = MagicPipelineConstants.UNSHARP_AMOUNT
-    Imgproc.GaussianBlur(pool.workCardBgr, pool.unsharpBlur, Size(3.0, 3.0), 0.75)
-    Core.addWeighted(pool.workCardBgr, 1.0 + amt, pool.unsharpBlur, -amt, 0.0, pool.workCardBgr)
+    Imgproc.GaussianBlur(pool.workInkBgr, pool.unsharpBlur, Size(3.0, 3.0), 0.75)
+    Core.addWeighted(pool.workInkBgr, 1.0 + amt, pool.unsharpBlur, -amt, 0.0, pool.workInkBgr)
+    Imgproc.GaussianBlur(
+      pool.workInkBgr,
+      pool.workInkBgr,
+      Size(3.0, 3.0),
+      MagicPipelineConstants.INK_EDGE_SOFTNESS_SIGMA,
+    )
   }
 
   /**
-   * Warps the downscaled card face and builds the analytical 4x-supersampled geometric rounded-rect
-   * mask (3.5% corner radius, 1 px inset, 1 px feather) plus a 0 px-inset outer boundary mask
-   * using the EXACT SAME homography [hCardToRoi], with INTER_AREA downsampling for crisp AA edges.
+   * Pure-Kotlin multiply blend (`paper_illumination_map * new_ink_layer / 255`) combined with
+   * deterministic fixed-seed luminance-only paper grain (attenuated to 40% inside printed ink).
    */
-  private fun warpAndShadeInRoi(
+  internal fun multiplyBlendWithDeterministicGrain(
+    inkLayerBgr: ByteArray,
+    illumMapBgr: ByteArray,
+    outPrintedBgr: ByteArray,
+    width: Int,
+    height: Int,
+    noiseSigma: Double,
+    seed: Long = FIXED_GRAIN_SEED,
+  ) {
+    var rng = seed xor 0x6E3779B97F4A7C15L
+    val inkScale = MagicPipelineConstants.GRAIN_INK_SCALE
+    val sigmaF = noiseSigma.toFloat().coerceAtLeast(0f)
+    val total = width * height
+
+    for (idx in 0 until total) {
+      val p = idx * 3
+      val ib = inkLayerBgr[p].toInt() and 0xFF
+      val ig = inkLayerBgr[p + 1].toInt() and 0xFF
+      val ir = inkLayerBgr[p + 2].toInt() and 0xFF
+
+      val lb = illumMapBgr[p].toInt() and 0xFF
+      val lg = illumMapBgr[p + 1].toInt() and 0xFF
+      val lr = illumMapBgr[p + 2].toInt() and 0xFF
+
+      // Multiply blend: white ink (255) preserves real paper illumination map pixel-for-pixel
+      val mb = (ib * lb + 127) / 255
+      val mg = (ig * lg + 127) / 255
+      val mr = (ir * lr + 127) / 255
+
+      val minCh = min(ib, min(ig, ir))
+      val inkFactor =
+        when {
+          minCh >= 232 -> 1.0f
+          minCh <= 180 -> inkScale
+          else -> inkScale + (1.0f - inkScale) * ((minCh - 180) / 52f)
+        }
+
+      rng = rng xor (rng shl 13)
+      rng = rng xor (rng ushr 7)
+      rng = rng xor (rng shl 17)
+      val u1 = ((rng and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
+      val u2 = (((rng ushr 16) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
+      val u3 = (((rng ushr 32) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
+      val u4 = (((rng ushr 48) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
+      val gauss = ((u1 + u2 + u3 + u4) * 1.7320508f).coerceIn(-2.6f, 2.6f)
+      val dy = (gauss * sigmaF * inkFactor).roundToInt()
+
+      outPrintedBgr[p] = (mb + dy).coerceIn(0, 255).toByte()
+      outPrintedBgr[p + 1] = (mg + dy).coerceIn(0, 255).toByte()
+      outPrintedBgr[p + 2] = (mr + dy).coerceIn(0, 255).toByte()
+    }
+  }
+
+  /**
+   * Composites:
+   * - Subtle contact shadow under the card perimeter
+   * - Thin 1 px edge thickness bevel along card rim
+   * - Printed card via analytical 4x AA geometric mask + 1 px white-on-white extension
+   * - Soft blurred finger shadow (6-10 px blur, ~25% opacity) onto card face beneath occluder
+   * - Pixel-exact original photo fingers/thumb strictly in front via combined occluderMask.
+   */
+  private fun compositeRoiWithShadowsAndOccluders(
     pool: RoiWorkBuffers,
-    illumMap64: Mat,
-    baseQuadPts: List<PointF2D>,
-    workW: Int,
-    workH: Int,
-    expandPx: Float,
-    blurSigma: Double,
+    basePts: List<PointF2D>,
+    occluderMask: ByteArray?,
+    paperAvgLuma: Int,
   ) {
     val roiW = pool.roiBgr.cols()
     val roiH = pool.roiBgr.rows()
-    val targetPts =
-      if (expandPx > 0f) {
-        val cx = baseQuadPts.map { it.x }.average().toFloat()
-        val cy = baseQuadPts.map { it.y }.average().toFloat()
-        baseQuadPts.map { p ->
-          val dx = p.x - cx
-          val dy = p.y - cy
-          val len = hypot(dx, dy).coerceAtLeast(1f)
-          PointF2D(p.x + (dx / len) * expandPx, p.y + (dy / len) * expandPx)
+    val byteCount3 = roiW * roiH * 3
+    val byteCount1 = roiW * roiH
+
+    pool.roiOrigBytes = pool.ensureExactByteBuf(pool.roiOrigBytes, byteCount3)
+    pool.warpedPrintedBytes = pool.ensureExactByteBuf(pool.warpedPrintedBytes, byteCount3)
+    pool.cardMaskBytes = pool.ensureExactByteBuf(pool.cardMaskBytes, byteCount1)
+    pool.outerMaskBytes = pool.ensureExactByteBuf(pool.outerMaskBytes, byteCount1)
+    pool.outBgrBytes = pool.ensureExactByteBuf(pool.outBgrBytes, byteCount3)
+
+    pool.roiBgr.get(0, 0, pool.roiOrigBytes)
+    pool.warpedPrintedRoi.get(0, 0, pool.warpedPrintedBytes)
+    pool.warpedMask.get(0, 0, pool.cardMaskBytes)
+    pool.warpedOuterMask.get(0, 0, pool.outerMaskBytes)
+
+    System.arraycopy(pool.roiOrigBytes, 0, pool.outBgrBytes, 0, byteCount3)
+
+    val minX = basePts.minOf { it.x }.roundToInt().minus(14).coerceIn(0, roiW - 1)
+    val maxX = basePts.maxOf { it.x }.roundToInt().plus(14).coerceIn(minX, roiW - 1)
+    val minY = basePts.minOf { it.y }.roundToInt().minus(14).coerceIn(0, roiH - 1)
+    val maxY = basePts.maxOf { it.y }.roundToInt().plus(14).coerceIn(minY, roiH - 1)
+
+    applyWhiteOnWhite1PxExtension(
+      origBgr = pool.roiOrigBytes,
+      cardMask = pool.cardMaskBytes,
+      outerMask = pool.outerMaskBytes,
+      handMask = occluderMask,
+      strideW = roiW,
+      x0 = minX,
+      y0 = minY,
+      x1 = maxX,
+      y1 = maxY,
+      paperAvgLuma = paperAvgLuma,
+    )
+
+    // Soft contact shadow around outer card perimeter (subtle 14% drop-off)
+    val contactShadow = buildBlurredShiftMask(
+      srcMask = pool.warpedOuterMask,
+      roiW = roiW,
+      roiH = roiH,
+      dx = 3,
+      dy = 4,
+      sigma = MagicPipelineConstants.CONTACT_SHADOW_BLUR_SIGMA,
+    )
+
+    // Soft finger shadow on the card face (blur sigma ~7.5 => 6-10 px blur radius, 25% opacity)
+    val fingerShadow =
+      if (occluderMask != null) {
+        val occCardOnly = ByteArray(byteCount1)
+        for (i in 0 until byteCount1) {
+          val cA = pool.cardMaskBytes[i].toInt() and 0xFF
+          val oA = occluderMask[i].toInt() and 0xFF
+          occCardOnly[i] = if (cA > 64 && oA > 64) 255.toByte() else 0
         }
+        val occMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, occCardOnly) }
+        val res =
+          buildBlurredShiftMask(
+            srcMask = occMat,
+            roiW = roiW,
+            roiH = roiH,
+            dx = MagicPipelineConstants.FINGER_SHADOW_OFFSET_X,
+            dy = MagicPipelineConstants.FINGER_SHADOW_OFFSET_Y,
+            sigma = MagicPipelineConstants.FINGER_SHADOW_BLUR_SIGMA,
+          )
+        occMat.release()
+        res
       } else {
-        baseQuadPts
+        null
       }
 
-    val dstRoiMat =
-      MatOfPoint2f(
-        Point(targetPts[0].x.toDouble(), targetPts[0].y.toDouble()),
-        Point(targetPts[1].x.toDouble(), targetPts[1].y.toDouble()),
-        Point(targetPts[2].x.toDouble(), targetPts[2].y.toDouble()),
-        Point(targetPts[3].x.toDouble(), targetPts[3].y.toDouble()),
-      )
-    val srcWorkMat =
-      MatOfPoint2f(
-        Point(0.0, 0.0),
-        Point(workW.toDouble(), 0.0),
-        Point(workW.toDouble(), workH.toDouble()),
-        Point(0.0, workH.toDouble()),
-      )
-    val srcIllumMat =
-      MatOfPoint2f(
-        Point(0.0, 0.0),
-        Point(MagicPipelineConstants.ILLUMINATION_MAP_W.toDouble(), 0.0),
-        Point(MagicPipelineConstants.ILLUMINATION_MAP_W.toDouble(), MagicPipelineConstants.ILLUMINATION_MAP_H.toDouble()),
-        Point(0.0, MagicPipelineConstants.ILLUMINATION_MAP_H.toDouble()),
-      )
-
-    val hCardToRoi = Imgproc.getPerspectiveTransform(srcWorkMat, dstRoiMat)
-    val hIllumToRoi = Imgproc.getPerspectiveTransform(srcIllumMat, dstRoiMat)
-
-    Imgproc.warpPerspective(
-      pool.workCardBgr,
-      pool.warpedCard,
-      hCardToRoi,
-      Size(roiW.toDouble(), roiH.toDouble()),
-      Imgproc.INTER_LINEAR,
-      Core.BORDER_REPLICATE,
+    compositeRoiWithMasksPure(
+      origBgr = pool.roiOrigBytes,
+      warpedPrintedBgr = pool.warpedPrintedBytes,
+      cardMask = pool.cardMaskBytes,
+      outerMask = pool.outerMaskBytes,
+      contactShadow = contactShadow,
+      fingerShadow = fingerShadow,
+      occluderMask = occluderMask,
+      outBgr = pool.outBgrBytes,
+      strideW = roiW,
+      x0 = minX,
+      y0 = minY,
+      x1 = maxX,
+      y1 = maxY,
     )
+  }
 
-    if (blurSigma >= 0.20) {
-      Imgproc.GaussianBlur(pool.warpedCard, pool.warpedCard, Size(0.0, 0.0), blurSigma)
+  private fun buildBlurredShiftMask(
+    srcMask: Mat,
+    roiW: Int,
+    roiH: Int,
+    dx: Int,
+    dy: Int,
+    sigma: Double,
+  ): ByteArray {
+    val m = Mat(2, 3, CvType.CV_64FC1).apply {
+      put(0, 0, 1.0, 0.0, dx.toDouble(), 0.0, 1.0, dy.toDouble())
     }
-
-    Imgproc.warpPerspective(
-      illumMap64,
-      pool.warpedIllum,
-      hIllumToRoi,
+    val shifted = Mat()
+    Imgproc.warpAffine(
+      srcMask,
+      shifted,
+      m,
       Size(roiW.toDouble(), roiH.toDouble()),
       Imgproc.INTER_LINEAR,
-      Core.BORDER_REPLICATE,
+      Core.BORDER_CONSTANT,
+      Scalar(0.0),
     )
+    m.release()
+    Imgproc.GaussianBlur(shifted, shifted, Size(0.0, 0.0), sigma, sigma, Core.BORDER_CONSTANT)
+    val out = ByteArray(roiW * roiH)
+    shifted.get(0, 0, out)
+    shifted.release()
+    return out
+  }
 
-    Core.multiply(pool.warpedCard, pool.warpedIllum, pool.shadedRoi, 1.0 / 255.0, CvType.CV_8UC3)
+  /**
+   * Pure-Kotlin final pixel compositor combining:
+   * - Contact shadow under outer perimeter
+   * - Thin 1 px edge thickness bevel along card boundary
+   * - Multiply-printed card face inside analytical geometric card mask
+   * - Soft finger shadow (20-30% opacity) on card face
+   * - Pixel-exact original fingers/thumb strictly in front via [occluderMask]
+   */
+  internal fun compositeRoiWithMasksPure(
+    origBgr: ByteArray,
+    warpedPrintedBgr: ByteArray,
+    cardMask: ByteArray,
+    outerMask: ByteArray,
+    contactShadow: ByteArray?,
+    fingerShadow: ByteArray?,
+    occluderMask: ByteArray?,
+    outBgr: ByteArray,
+    strideW: Int,
+    x0: Int,
+    y0: Int,
+    x1: Int,
+    y1: Int,
+  ) {
+    val contactOpacity = MagicPipelineConstants.CONTACT_SHADOW_OPACITY
+    val fingerShadowOpacity = MagicPipelineConstants.FINGER_SHADOW_OPACITY
+    val edgeAlpha = MagicPipelineConstants.CARD_THICKNESS_EDGE_ALPHA
 
-    // Analytical 4x-supersampled rounded-rectangle geometric masks (inset 1 px + outer 0 px for white-on-white)
-    val bx0 = targetPts.minOf { it.x }.roundToInt().minus(6).coerceIn(0, roiW - 1)
-    val by0 = targetPts.minOf { it.y }.roundToInt().minus(6).coerceIn(0, roiH - 1)
-    val bx1 = targetPts.maxOf { it.x }.roundToInt().plus(6).coerceIn(bx0 + 1, roiW)
-    val by1 = targetPts.maxOf { it.y }.roundToInt().plus(6).coerceIn(by0 + 1, roiH)
-    val bboxW = bx1 - bx0
-    val bboxH = by1 - by0
+    for (y in y0..y1) {
+      val rowOff = y * strideW
+      for (x in x0..x1) {
+        val idx = rowOff + x
+        val p = idx * 3
+        val ob = origBgr[p].toInt() and 0xFF
+        val og = origBgr[p + 1].toInt() and 0xFF
+        val or_ = origBgr[p + 2].toInt() and 0xFF
 
-    buildSupersampledGeometricMaskIntoRoi(
-      outRoiMask = pool.warpedMask,
-      roiW = roiW,
-      roiH = roiH,
-      bboxX = bx0,
-      bboxY = by0,
-      bboxW = bboxW,
-      bboxH = bboxH,
-      workW = workW,
-      workH = workH,
-      hCardToRoi = hCardToRoi,
-      insetPx = MagicPipelineConstants.FINAL_MASK_INSET_PX,
-    )
+        val oAlpha = if (occluderMask != null) (occluderMask[idx].toInt() and 0xFF) else 0
+        if (oAlpha >= 255) {
+          outBgr[p] = ob.toByte()
+          outBgr[p + 1] = og.toByte()
+          outBgr[p + 2] = or_.toByte()
+          continue
+        }
 
-    // Outer boundary mask (1 px beyond the 1 px-inset geometric mask, i.e. 0 px inset) for white-on-white edge guard
-    buildSupersampledGeometricMaskIntoRoi(
-      outRoiMask = pool.warpedOuterMask,
-      roiW = roiW,
-      roiH = roiH,
-      bboxX = bx0,
-      bboxY = by0,
-      bboxW = bboxW,
-      bboxH = bboxH,
-      workW = workW,
-      workH = workH,
-      hCardToRoi = hCardToRoi,
-      insetPx = (MagicPipelineConstants.FINAL_MASK_INSET_PX - MagicPipelineConstants.WHITE_EDGE_EXTEND_PX).coerceAtLeast(0f),
-    )
+        val cAlpha = cardMask[idx].toInt() and 0xFF
+        val outAlpha = outerMask[idx].toInt() and 0xFF
 
-    dstRoiMat.release()
-    srcWorkMat.release()
-    srcIllumMat.release()
-    hCardToRoi.release()
-    hIllumToRoi.release()
+        var cb: Int
+        var cg: Int
+        var cr: Int
+
+        if (cAlpha == 0) {
+          cb = ob; cg = og; cr = or_
+          if (contactShadow != null) {
+            val cs = (contactShadow[idx].toInt() and 0xFF) / 255f
+            if (cs > 0.02f) {
+              val shade = (1f - cs * contactOpacity).coerceIn(0.75f, 1f)
+              cb = (cb * shade).roundToInt()
+              cg = (cg * shade).roundToInt()
+              cr = (cr * shade).roundToInt()
+            }
+          }
+        } else {
+          val wb = warpedPrintedBgr[p].toInt() and 0xFF
+          val wg = warpedPrintedBgr[p + 1].toInt() and 0xFF
+          val wr = warpedPrintedBgr[p + 2].toInt() and 0xFF
+
+          if (cAlpha >= 255) {
+            cb = wb; cg = wg; cr = wr
+          } else {
+            val invC = 255 - cAlpha
+            cb = (wb * cAlpha + ob * invC + 127) / 255
+            cg = (wg * cAlpha + og * invC + 127) / 255
+            cr = (wr * cAlpha + or_ * invC + 127) / 255
+          }
+
+          // Subtle thin 1 px edge line for card thickness along outer boundary bevel
+          if (outAlpha > cAlpha && cAlpha in 24..210) {
+            val rimFactor = 1f - edgeAlpha * ((outAlpha - cAlpha) / 255f).coerceIn(0f, 1f)
+            cb = (cb * rimFactor).roundToInt()
+            cg = (cg * rimFactor).roundToInt()
+            cr = (cr * rimFactor).roundToInt()
+          }
+
+          // Soft finger shadow on the card face beneath overlapping fingers
+          if (fingerShadow != null) {
+            val fs = (fingerShadow[idx].toInt() and 0xFF) / 255f
+            if (fs > 0.01f) {
+              val shadowScale = (1f - fs * fingerShadowOpacity * (cAlpha / 255f)).coerceIn(0.65f, 1f)
+              cb = (cb * shadowScale).roundToInt()
+              cg = (cg * shadowScale).roundToInt()
+              cr = (cr * shadowScale).roundToInt()
+            }
+          }
+        }
+
+        // Pixel-exact finger overlay strictly in front
+        if (oAlpha > 0) {
+          val invO = 255 - oAlpha
+          cb = (ob * oAlpha + cb * invO + 127) / 255
+          cg = (og * oAlpha + cg * invO + 127) / 255
+          cr = (or_ * oAlpha + cr * invO + 127) / 255
+        }
+
+        outBgr[p] = cb.toByte()
+        outBgr[p + 1] = cg.toByte()
+        outBgr[p + 2] = cr.toByte()
+      }
+    }
   }
 
   /**
    * Builds a 4x supersampled analytical rounded rectangle (corner radius = 3.5% of card width) in
    * flat card space, warps it with the exact same homography [hCardToRoi] into the 4x ROI bbox,
    * downsamples via INTER_AREA for clean anti-aliased edges, and applies a 1 px feather.
-   * Zero color thresholding, zero contours, zero morphological edge carving.
    */
   private fun buildSupersampledGeometricMaskIntoRoi(
     outRoiMask: Mat,
@@ -690,7 +1031,6 @@ object AceOfDiamondsProcessor {
     val flatSsMat = Mat(ssH, ssW, CvType.CV_8UC1)
     flatSsMat.put(0, 0, flatSsBytes)
 
-    // H_4x = S(ss) * T(-bboxX, -bboxY) * hCardToRoi * S(1/ss)
     val hData = DoubleArray(9)
     hCardToRoi.get(0, 0, hData)
     val h4 = Mat(3, 3, CvType.CV_64FC1)
@@ -733,7 +1073,6 @@ object AceOfDiamondsProcessor {
     )
     ssBboxMat.release()
 
-    // Soft 1 px feather while preserving strictly 255 inside the card face
     Imgproc.GaussianBlur(
       dsBboxMat,
       dsBboxMat,
@@ -751,11 +1090,6 @@ object AceOfDiamondsProcessor {
     dsBboxMat.release()
   }
 
-  /**
-   * Pure-Kotlin analytical rounded-rectangle rasterizer (255 inside, 0 outside) with exact
-   * corner arc geometry. Uses fast Arrays.fill on interior spans and exact Euclidean corner
-   * tests on the 4 corner boxes.
-   */
   internal fun fillAnalyticalRoundedRectMask(
     out: ByteArray,
     w: Int,
@@ -787,7 +1121,6 @@ object AceOfDiamondsProcessor {
       if (py < top || py > bottom) continue
       val rowOff = y * w
       if (py >= cyT && py <= cyB) {
-        // Straight middle band: 100% span between left and right
         val sx0 = max(xStart, kotlin.math.ceil((left - 0.5f).toDouble()).toInt()).coerceIn(0, w)
         val sx1 = min(xEnd + 1, kotlin.math.floor((right - 0.5f).toDouble()).toInt() + 1).coerceIn(sx0, w)
         if (sx1 > sx0) {
@@ -797,13 +1130,11 @@ object AceOfDiamondsProcessor {
         val cy = if (py < cyT) cyT else cyB
         val dy = py - cy
         val dySq = dy * dy
-        // Inner straight span between the two corner centers
         val midX0 = max(xStart, kotlin.math.ceil((cxL - 0.5f).toDouble()).toInt()).coerceIn(0, w)
         val midX1 = min(xEnd + 1, kotlin.math.floor((cxR - 0.5f).toDouble()).toInt() + 1).coerceIn(midX0, w)
         if (midX1 > midX0) {
           Arrays.fill(out, rowOff + midX0, rowOff + midX1, 255.toByte())
         }
-        // Left corner arc
         for (x in xStart until min(midX0, w)) {
           val px = x + 0.5f
           if (px < left) continue
@@ -812,7 +1143,6 @@ object AceOfDiamondsProcessor {
             out[rowOff + x] = 255.toByte()
           }
         }
-        // Right corner arc
         for (x in max(midX1, 0)..xEnd) {
           val px = x + 0.5f
           if (px > right) continue
@@ -825,86 +1155,6 @@ object AceOfDiamondsProcessor {
     }
   }
 
-  /**
-   * Composites shaded card + deterministic luminance-only grain (40% in ink) + analytical
-   * geometric mask + 1 px white-on-white outer edge guard + proximity-clamped hand on top.
-   */
-  private fun compositeRoiGeometric(
-    pool: RoiWorkBuffers,
-    basePts: List<PointF2D>,
-    handMask: MediaPipeHandSegmenter.HandMaskResult?,
-    noiseSigma: Double,
-    paperAvgLuma: Int,
-  ) {
-    val roiW = pool.roiBgr.cols()
-    val roiH = pool.roiBgr.rows()
-    val byteCount3 = roiW * roiH * 3
-    val byteCount1 = roiW * roiH
-
-    pool.roiOrigBytes = pool.ensureExactByteBuf(pool.roiOrigBytes, byteCount3)
-    pool.warpedCardBytes = pool.ensureExactByteBuf(pool.warpedCardBytes, byteCount3)
-    pool.shadedBytes = pool.ensureExactByteBuf(pool.shadedBytes, byteCount3)
-    pool.cardMaskBytes = pool.ensureExactByteBuf(pool.cardMaskBytes, byteCount1)
-    pool.outerMaskBytes = pool.ensureExactByteBuf(pool.outerMaskBytes, byteCount1)
-    pool.outBgrBytes = pool.ensureExactByteBuf(pool.outBgrBytes, byteCount3)
-
-    pool.roiBgr.get(0, 0, pool.roiOrigBytes)
-    pool.warpedCard.get(0, 0, pool.warpedCardBytes)
-    pool.shadedRoi.get(0, 0, pool.shadedBytes)
-    pool.warpedMask.get(0, 0, pool.cardMaskBytes)
-    pool.warpedOuterMask.get(0, 0, pool.outerMaskBytes)
-
-    System.arraycopy(pool.roiOrigBytes, 0, pool.outBgrBytes, 0, byteCount3)
-
-    val minX = basePts.minOf { it.x }.roundToInt().minus(4).coerceIn(0, roiW - 1)
-    val maxX = basePts.maxOf { it.x }.roundToInt().plus(4).coerceIn(minX, roiW - 1)
-    val minY = basePts.minOf { it.y }.roundToInt().minus(4).coerceIn(0, roiH - 1)
-    val maxY = basePts.maxOf { it.y }.roundToInt().plus(4).coerceIn(minY, roiH - 1)
-
-    val handBytes =
-      if (handMask != null && handMask.width == roiW && handMask.height == roiH) {
-        handMask.alphaMask
-      } else {
-        null
-      }
-
-    // Extend the new face by 1 px beyond the 1 px-inset geometric mask ONLY where original pixels
-    // are bright white-on-white edge candidates that could leave an old card edge sliver.
-    applyWhiteOnWhite1PxExtension(
-      origBgr = pool.roiOrigBytes,
-      cardMask = pool.cardMaskBytes,
-      outerMask = pool.outerMaskBytes,
-      handMask = handBytes,
-      strideW = roiW,
-      x0 = minX,
-      y0 = minY,
-      x1 = maxX,
-      y1 = maxY,
-      paperAvgLuma = paperAvgLuma,
-    )
-
-    compositeBboxDeterministicLuminanceGrain(
-      origBgr = pool.roiOrigBytes,
-      unshadedCardBgr = pool.warpedCardBytes,
-      shadedCardBgr = pool.shadedBytes,
-      cardMask = pool.cardMaskBytes,
-      handMask = handBytes,
-      outBgr = pool.outBgrBytes,
-      strideW = roiW,
-      x0 = minX,
-      y0 = minY,
-      x1 = maxX,
-      y1 = maxY,
-      noiseSigma = noiseSigma,
-      seed = FIXED_GRAIN_SEED,
-    )
-  }
-
-  /**
-   * Pure-Kotlin helper: extends [cardMask] into [outerMask] (1 px outside the inset mask) ONLY at
-   * pixels whose original color matches bright cardstock/white-on-white edge (preventing old card
-   * sliver show-through without leaking over darker or colorful backgrounds).
-   */
   internal fun applyWhiteOnWhite1PxExtension(
     origBgr: ByteArray,
     cardMask: ByteArray,
@@ -941,112 +1191,11 @@ object AceOfDiamondsProcessor {
     }
   }
 
-  /**
-   * Pure-Kotlin deterministic 8-bit compositor:
-   * - Fixed-seed bounded CLT Gaussian (zero salt-and-pepper outliers)
-   * - Luminance-only grain (identical deltaY added to B, G, R -> zero color noise)
-   * - Attenuates grain to 40% inside ink pixels (pips/court artwork)
-   * - Fully opaque inside cardMask; proximity-clamped hand composite strictly ON TOP of card.
-   */
-  internal fun compositeBboxDeterministicLuminanceGrain(
-    origBgr: ByteArray,
-    unshadedCardBgr: ByteArray,
-    shadedCardBgr: ByteArray,
-    cardMask: ByteArray,
-    handMask: ByteArray?,
-    outBgr: ByteArray,
-    strideW: Int,
-    x0: Int,
-    y0: Int,
-    x1: Int,
-    y1: Int,
-    noiseSigma: Double,
-    seed: Long = FIXED_GRAIN_SEED,
-  ) {
-    var rng = seed xor 0x6E3779B97F4A7C15L
-    val inkScale = MagicPipelineConstants.GRAIN_INK_SCALE
-    val sigmaF = noiseSigma.toFloat().coerceAtLeast(0f)
-
-    for (y in y0..y1) {
-      val rowOff = y * strideW
-      for (x in x0..x1) {
-        val idx = rowOff + x
-        val cAlpha = cardMask[idx].toInt() and 0xFF
-        // Outside geometric card mask, outBgr already equals origBgr; handMask never modifies outer card outline.
-        if (cAlpha == 0) continue
-
-        val p = idx * 3
-        val sb = shadedCardBgr[p].toInt() and 0xFF
-        val sg = shadedCardBgr[p + 1].toInt() and 0xFF
-        val sr = shadedCardBgr[p + 2].toInt() and 0xFF
-
-        val ub = unshadedCardBgr[p].toInt() and 0xFF
-        val ug = unshadedCardBgr[p + 1].toInt() and 0xFF
-        val ur = unshadedCardBgr[p + 2].toInt() and 0xFF
-        val minCh = min(ub, min(ug, ur))
-        val inkFactor =
-          when {
-            minCh >= 230 -> 1.0f
-            minCh <= 180 -> inkScale
-            else -> inkScale + (1.0f - inkScale) * ((minCh - 180) / 50f)
-          }
-
-        rng = rng xor (rng shl 13)
-        rng = rng xor (rng ushr 7)
-        rng = rng xor (rng shl 17)
-        val u1 = ((rng and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
-        val u2 = (((rng ushr 16) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
-        val u3 = (((rng ushr 32) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
-        val u4 = (((rng ushr 48) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
-        val gauss = ((u1 + u2 + u3 + u4) * 1.7320508f).coerceIn(-2.6f, 2.6f)
-        val dy = (gauss * sigmaF * inkFactor).roundToInt()
-
-        var cb = (sb + dy).coerceIn(0, 255)
-        var cg = (sg + dy).coerceIn(0, 255)
-        var cr = (sr + dy).coerceIn(0, 255)
-
-        val ob = origBgr[p].toInt() and 0xFF
-        val og = origBgr[p + 1].toInt() and 0xFF
-        val or_ = origBgr[p + 2].toInt() and 0xFF
-
-        if (cAlpha < 255) {
-          val invC = 255 - cAlpha
-          cb = (cb * cAlpha + ob * invC + 127) / 255
-          cg = (cg * cAlpha + og * invC + 127) / 255
-          cr = (cr * cAlpha + or_ * invC + 127) / 255
-        }
-
-        val hAlpha = if (handMask != null) (handMask[idx].toInt() and 0xFF) else 0
-        if (hAlpha >= 255) {
-          cb = ob
-          cg = og
-          cr = or_
-        } else if (hAlpha > 0) {
-          val invH = 255 - hAlpha
-          cb = (ob * hAlpha + cb * invH + 127) / 255
-          cg = (og * hAlpha + cg * invH + 127) / 255
-          cr = (or_ * hAlpha + cr * invH + 127) / 255
-        }
-
-        outBgr[p] = cb.toByte()
-        outBgr[p + 1] = cg.toByte()
-        outBgr[p + 2] = cr.toByte()
-      }
-    }
-  }
-
   private data class MultiCueDetectionResult(
     val ransacQuad: DetectedCardQuad?,
     val edgeConfidence: Float,
   )
 
-  /**
-   * Detects 4 corners on white-on-white or textured backgrounds using multiple cues:
-   * - Canny edges on Luminance + B, G, R channels
-   * - Printed Ace red index reference when outer edges are ambiguous
-   * - Averaged 5-frame green preview quad seed
-   * - Subpixel 4-edge RANSAC line fit + line intersection + strict 90°/convex/5:7 validation.
-   */
   private fun refineCardQuadWithMultiCueRansac(
     roiBgr: Mat,
     localGuide: DetectedCardQuad,
@@ -1069,7 +1218,6 @@ object AceOfDiamondsProcessor {
     val channels = ArrayList<Mat>(3)
     Core.split(roiBgr, channels)
 
-    // Multi-channel Canny edges (Luminance + B + G + R) to catch chroma edges even when luminance matches wall/paper
     val blurredGray = Mat()
     Imgproc.GaussianBlur(gray, blurredGray, Size(3.0, 3.0), 0.0)
     val multiEdge = Mat()
@@ -1147,19 +1295,9 @@ object AceOfDiamondsProcessor {
       }
     }
 
-    // Seed priority: coarse contour if close to preview/guide, else averaged 5-frame preview quad,
-    // else inner Ace red index anchor quad, else guide quad.
-    val innerAnchor =
-      if (coarseBest == null && localPreview == null) {
-        estimateSeedFromInnerAceIndices(roiBgr, localGuide)
-      } else {
-        null
-      }
-
     val seeds = ArrayList<DetectedCardQuad>(3)
     coarseBest?.let { seeds.add(it) }
     localPreview?.let { seeds.add(it) }
-    innerAnchor?.let { seeds.add(it) }
     if (seeds.isEmpty()) seeds.add(localGuide)
 
     var bestRansacQuad: DetectedCardQuad? = null
@@ -1189,61 +1327,6 @@ object AceOfDiamondsProcessor {
     return MultiCueDetectionResult(
       ransacQuad = bestRansacQuad ?: coarseBest?.takeIf { validateQuadGeometryAgainstGuide(it, localGuide) },
       edgeConfidence = finalConfidence,
-    )
-  }
-
-  /**
-   * Uses the red Ace top-left & bottom-right indices + center diamond as an inner reference
-   * when the white card blends into a white background and outer contours fail.
-   */
-  private fun estimateSeedFromInnerAceIndices(
-    roiBgr: Mat,
-    guide: DetectedCardQuad,
-  ): DetectedCardQuad? {
-    val gW = hypot(guide.topRight.x - guide.topLeft.x, guide.topRight.y - guide.topLeft.y)
-    val gH = hypot(guide.bottomLeft.x - guide.topLeft.x, guide.bottomLeft.y - guide.topLeft.y)
-    if (gW < 60f || gH < 84f) return null
-
-    val fw = 300
-    val fh = 420
-    val flat = warpRoiToFlat(roiBgr, guide, fw, fh)
-    val hsv = Mat(); val lab = Mat()
-    Imgproc.cvtColor(flat, hsv, Imgproc.COLOR_BGR2HSV)
-    Imgproc.cvtColor(flat, lab, Imgproc.COLOR_BGR2Lab)
-    val red = buildRedInkMask(hsv, lab, strict = true)
-    hsv.release(); lab.release(); flat.release()
-
-    fun centroidIn(rx: Int, ry: Int, rw: Int, rh: Int): PointF2D? {
-      val sub = red.submat(Rect(rx, ry, rw, rh))
-      val m = Imgproc.moments(sub, true)
-      sub.release()
-      if (m.m00 < 8.0) return null
-      return PointF2D((rx + m.m10 / m.m00).toFloat(), (ry + m.m01 / m.m00).toFloat())
-    }
-
-    val tlIdx = centroidIn(6, 12, 90, 120)
-    val brIdx = centroidIn(fw - 96, fh - 132, 90, 120)
-    val cDiam = centroidIn(85, 130, 130, 160)
-    red.release()
-
-    if (tlIdx == null || brIdx == null || cDiam == null) return null
-
-    // Standard Bicycle Ace index centers lie symmetrically around center diamond
-    val midX = (tlIdx.x + brIdx.x) * 0.5f
-    val midY = (tlIdx.y + brIdx.y) * 0.5f
-    val shiftX = ((midX + cDiam.x) * 0.5f - fw * 0.5f) / fw.toFloat()
-    val shiftY = ((midY + cDiam.y) * 0.5f - fh * 0.5f) / fh.toFloat()
-
-    val roiShiftX = shiftX * gW
-    val roiShiftY = shiftY * gH
-    if (abs(roiShiftX) > gW * 0.16f || abs(roiShiftY) > gH * 0.16f) return null
-
-    fun shift(p: PointF2D) = PointF2D(p.x + roiShiftX, p.y + roiShiftY)
-    return DetectedCardQuad(
-      topLeft = shift(guide.topLeft),
-      topRight = shift(guide.topRight),
-      bottomRight = shift(guide.bottomRight),
-      bottomLeft = shift(guide.bottomLeft),
     )
   }
 
@@ -1342,10 +1425,8 @@ object AceOfDiamondsProcessor {
           val gFarOut = gAt(gx + nx * 5f, gy + ny * 5f)
           val colorStep = bgrDiff(gx - nx * 2f, gy - ny * 2f, gx + nx * 2f, gy + ny * 2f)
           val lumaStep = abs(gIn - gOut).toFloat()
-          // Card bevel / contact shadow valley on white-on-white
           val bevelValley = max(0, min(gIn, gFarOut) - gCenter).toFloat()
           val cannyBonus = if (hasCannyAt(gx, gy)) 8f else 0f
-          // Prefer bright card interior (gIn >= 95) and outward edges
           val interiorBias = if (gIn >= 95) 1.0f else 0.45f
           val score = (max(lumaStep, colorStep * 1.35f) + bevelValley * 1.15f + cannyBonus) * interiorBias
           if (score > bestScore) {
@@ -1363,8 +1444,6 @@ object AceOfDiamondsProcessor {
       confs[edgeIdx] = fitted?.confidence ?: (samples.size / 28f * 0.4f)
     }
 
-    // If 3 edges are strong and 1 white-on-white edge lacks contrast, reconstruct the weak edge
-    // parallel to its opposite edge using the perpendicular 5:7 aspect width/height.
     val validCount = lines.count { it != null && it.inlierCount >= 7 }
     if (validCount == 3) {
       val weakIdx = lines.indexOfFirst { it == null || it.inlierCount < 7 }
@@ -1380,7 +1459,6 @@ object AceOfDiamondsProcessor {
           val targetSpan =
             if (weakIdx == 0 || weakIdx == 2) oppLen / MagicPipelineConstants.CARD_ASPECT_RATIO
             else oppLen * MagicPipelineConstants.CARD_ASPECT_RATIO
-          // Ensure normal points toward seed center
           val seedEdgeMidX = (corners[weakIdx].x + corners[(weakIdx + 1) % 4].x) * 0.5f
           val seedEdgeMidY = (corners[weakIdx].y + corners[(weakIdx + 1) % 4].y) * 0.5f
           val oppMidX = (p1.x + p2.x) * 0.5f
@@ -1408,10 +1486,6 @@ object AceOfDiamondsProcessor {
     return RansacEdgeFitOutcome(if (valid) ordered else null, avgConf)
   }
 
-  /**
-   * Pure-Kotlin deterministic 2D RANSAC line fitter with weighted total-least-squares PCA refinement
-   * on the inliers (`nx * x + ny * y + d = 0`, `||n|| == 1`).
-   */
   internal fun fitLineRansac2D(
     points: List<EdgeSamplePoint>,
     seed: Long = 0x99887766L,
@@ -1463,7 +1537,6 @@ object AceOfDiamondsProcessor {
 
     if (bestInliers < 6) return null
 
-    // Weighted PCA total least squares refit over consensus inliers
     var wSum = 0.0; var mx = 0.0; var my = 0.0
     for (p in points) {
       if (abs(bestNx * p.x + bestNy * p.y + bestD) <= inlierThresholdPx) {
@@ -1488,7 +1561,6 @@ object AceOfDiamondsProcessor {
       }
     }
 
-    // Principal eigenvector of covariance -> normal is orthogonal
     val theta = 0.5 * kotlin.math.atan2(2.0 * sxy, sxx - syy)
     val tx = kotlin.math.cos(theta)
     val ty = kotlin.math.sin(theta)
@@ -1507,19 +1579,11 @@ object AceOfDiamondsProcessor {
     return PointF2D(x, y)
   }
 
-  /**
-   * Pure-Kotlin strict quad geometry validator:
-   * - Convexity
-   * - All 4 interior corner angles in [78°, 102°]
-   * - Aspect ratio close to 5:7 (0.62 .. 0.81)
-   * - Area close to guide zone (0.72 .. 1.38) & center within guide tolerance.
-   */
   internal fun validateQuadGeometryAgainstGuide(
     quad: DetectedCardQuad,
     guide: DetectedCardQuad,
   ): Boolean {
     val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
-    // 1) Convexity
     var sign = 0
     for (i in 0 until 4) {
       val a = pts[i]
@@ -1531,7 +1595,6 @@ object AceOfDiamondsProcessor {
       if (sign == 0) sign = s else if (sign != s) return false
     }
 
-    // 2) Corner angles close to 90 degrees
     for (i in 0 until 4) {
       val prev = pts[(i + 3) % 4]
       val cur = pts[i]
@@ -1547,7 +1610,6 @@ object AceOfDiamondsProcessor {
       }
     }
 
-    // 3) 5:7 aspect ratio
     val avgW = (hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y) +
       hypot(quad.bottomRight.x - quad.bottomLeft.x, quad.bottomRight.y - quad.bottomLeft.y)) * 0.5f
     val avgH = (hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y) +
@@ -1557,7 +1619,6 @@ object AceOfDiamondsProcessor {
       return false
     }
 
-    // 4) Area & center proximity vs guide
     val qArea = avgW * avgH
     val gW = (hypot(guide.topRight.x - guide.topLeft.x, guide.topRight.y - guide.topLeft.y) +
       hypot(guide.bottomRight.x - guide.bottomLeft.x, guide.bottomRight.y - guide.bottomLeft.y)) * 0.5f
@@ -1604,158 +1665,45 @@ object AceOfDiamondsProcessor {
     return if (total > 0) hits.toFloat() / total else 0f
   }
 
-  private data class VerificationOutcome(val isValid: Boolean, val needsRotate180: Boolean)
-
-  private fun verifyAceOfDiamonds(flatBgr: Mat, fw: Int, fh: Int): VerificationOutcome {
-    val hsv = Mat()
-    val lab = Mat()
-    Imgproc.cvtColor(flatBgr, hsv, Imgproc.COLOR_BGR2HSV)
-    Imgproc.cvtColor(flatBgr, lab, Imgproc.COLOR_BGR2Lab)
-
-    val redMask = buildRedInkMask(hsv, lab, strict = true)
-
-    val ix = (fw * 0.12).roundToInt()
-    val iy = (fh * 0.105).roundToInt()
-    val interior = lab.submat(Rect(ix, iy, fw - 2 * ix, fh - 2 * iy))
-    val ch = ArrayList<Mat>(3)
-    Core.split(interior, ch)
-    val meanLuma = Core.mean(ch[0]).`val`[0]
-    ch.forEach { it.release() }
-    interior.release()
-
-    if (meanLuma < 85.0) {
-      redMask.release(); hsv.release(); lab.release()
-      return VerificationOutcome(isValid = false, needsRotate180 = false)
-    }
-
-    val sx = fw.toDouble() / 1500.0
-    val sy = fh.toDouble() / 2100.0
-    fun scaledRect(x: Int, y: Int, w: Int, h: Int) =
-      Rect(
-        (x * sx).roundToInt().coerceIn(0, fw - 2),
-        (y * sy).roundToInt().coerceIn(0, fh - 2),
-        (w * sx).roundToInt().coerceAtLeast(2),
-        (h * sy).roundToInt().coerceAtLeast(2),
-      )
-
-    val tlRect = scaledRect(20, 36, 330, 520)
-    val brRect = scaledRect(1150, 1544, 330, 520)
-    val centerRect = scaledRect(440, 650, 620, 800)
-    val centerCoreRect = scaledRect(580, 840, 340, 420)
-
-    val tlSub = redMask.submat(tlRect)
-    val brSub = redMask.submat(brRect)
-    val cSub = redMask.submat(centerRect)
-    val ccSub = redMask.submat(centerCoreRect)
-
-    val tlRatio = Core.countNonZero(tlSub).toDouble() / (tlRect.width * tlRect.height)
-    val brRatio = Core.countNonZero(brSub).toDouble() / (brRect.width * brRect.height)
-    val centerRatio = Core.countNonZero(cSub).toDouble() / (centerRect.width * centerRect.height)
-    val centerCoreRatio = Core.countNonZero(ccSub).toDouble() / (centerCoreRect.width * centerCoreRect.height)
-
-    val vividRedA = Mat(); val vividRedB = Mat(); val vHsv = Mat(); val vLab = Mat(); val vividRed = Mat()
-    Core.inRange(hsv, Scalar(0.0, 92.0, 42.0), Scalar(14.0, 255.0, 255.0), vividRedA)
-    Core.inRange(hsv, Scalar(165.0, 92.0, 42.0), Scalar(180.0, 255.0, 255.0), vividRedB)
-    Core.bitwise_or(vividRedA, vividRedB, vHsv)
-    Core.inRange(lab, Scalar(25.0, 148.0, 115.0), Scalar(250.0, 255.0, 225.0), vLab)
-    Core.bitwise_and(vHsv, vLab, vividRed)
-    vividRedA.release(); vividRedB.release(); vHsv.release(); vLab.release()
-
-    val gray = Mat()
-    Imgproc.cvtColor(flatBgr, gray, Imgproc.COLOR_BGR2GRAY)
-    var hasExtraPips = false
-    for (ez in listOf(
-      scaledRect(1160, 50, 290, 440),
-      scaledRect(50, 1610, 290, 440),
-      scaledRect(490, 140, 520, 370),
-      scaledRect(490, 1590, 520, 370),
-    )) {
-      val ezRed = vividRed.submat(ez)
-      val redR = Core.countNonZero(ezRed).toDouble() / (ez.width * ez.height)
-      ezRed.release()
-      if (redR > 0.042) { hasExtraPips = true; break }
-
-      val ezGray = gray.submat(ez)
-      val blackInk = Mat()
-      Imgproc.threshold(ezGray, blackInk, 72.0, 255.0, Imgproc.THRESH_BINARY_INV)
-      val blackR = Core.countNonZero(blackInk).toDouble() / (ez.width * ez.height)
-      blackInk.release(); ezGray.release()
-      if (blackR > 0.068) { hasExtraPips = true; break }
-    }
-    vividRed.release(); gray.release()
-
-    val valid = tlRatio >= 0.004 && brRatio >= 0.004 && centerRatio in 0.015..0.42 && centerCoreRatio >= 0.040 && !hasExtraPips
-    val rotate180 = if (valid) isAceIndexInverted180(tlSub) else false
-
-    tlSub.release(); brSub.release(); cSub.release(); ccSub.release()
-    redMask.release(); hsv.release(); lab.release()
-    return VerificationOutcome(valid, rotate180)
-  }
-
-  private fun isAceIndexInverted180(tlRedMask: Mat): Boolean {
-    val letterH = (tlRedMask.rows() * 0.58).roundToInt().coerceIn(18, tlRedMask.rows())
-    val letterRoi = tlRedMask.submat(Rect(0, 0, tlRedMask.cols(), letterH))
-    val clone = letterRoi.clone()
-    val contours = ArrayList<MatOfPoint>()
-    val hierarchy = Mat()
-    Imgproc.findContours(clone, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
-    clone.release(); hierarchy.release()
-
-    val box = contours.map { c -> val r = Imgproc.boundingRect(c); c.release(); r }
-      .filter { it.width >= 5 && it.height >= 10 }
-      .maxByOrNull { it.width * it.height }
-    if (box == null) {
-      letterRoi.release()
-      return false
-    }
-
-    val thirdH = (box.height / 3).coerceAtLeast(3)
-    val topSlice = letterRoi.submat(Rect(box.x, box.y, box.width, thirdH))
-    val botSlice = letterRoi.submat(Rect(box.x, box.y + box.height - thirdH, box.width, thirdH))
-    val topPx = Core.countNonZero(topSlice)
-    val botPx = Core.countNonZero(botSlice)
-    topSlice.release(); botSlice.release(); letterRoi.release()
-    return topPx > botPx * 1.45
-  }
-
   private data class LowResIllumResult(val illumMap: Mat, val paperBgr: DoubleArray)
 
-  private fun buildLowResIlluminationMap(smallRealBgr: Mat): LowResIllumResult {
+  /**
+   * Builds a smooth paper illumination map directly from the warped blank card:
+   * - Excludes non-paper / finger-occluder pixels (by neutral luminance & spread vs median paper)
+   * - 2-pass robust 2D quadratic polynomial fit
+   * - Clamped broad median + Gaussian smooth to preserve lighting gradients & subtle paper texture
+   *   while removing stains/dust specks.
+   */
+  private fun buildBlankPaperIlluminationMap(smallRealBgr: Mat): LowResIllumResult {
     val w = smallRealBgr.cols()
     val h = smallRealBgr.rows()
-    val hsv = Mat(); val lab = Mat()
-    Imgproc.cvtColor(smallRealBgr, hsv, Imgproc.COLOR_BGR2HSV)
-    Imgproc.cvtColor(smallRealBgr, lab, Imgproc.COLOR_BGR2Lab)
-    val redMask = buildRedInkMask(hsv, lab, strict = false)
-    hsv.release(); lab.release()
-
-    val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
-    Imgproc.dilate(redMask, redMask, k)
-    k.release()
-
-    val validMask = Mat()
-    Core.bitwise_not(redMask, validMask)
-    redMask.release()
-
     val realBytes = ByteArray(w * h * 3)
-    val validBytes = ByteArray(w * h)
     smallRealBgr.get(0, 0, realBytes)
-    validMask.get(0, 0, validBytes)
-    validMask.release()
+
+    val lumas = ArrayList<Double>(w * h)
+    for (i in 0 until w * h) {
+      val p = i * 3
+      val b = realBytes[p].toInt() and 0xFF
+      val g = realBytes[p + 1].toInt() and 0xFF
+      val r = realBytes[p + 2].toInt() and 0xFF
+      val spread = max(r, max(g, b)) - min(r, min(g, b))
+      val luma = 0.299 * r + 0.587 * g + 0.114 * b
+      if (luma >= 75.0 && spread <= 36) lumas.add(luma)
+    }
+    val medPaperLuma = if (lumas.isNotEmpty()) lumas.sorted()[lumas.size / 2] else 195.0
 
     val cleanPaper = BooleanArray(w * h)
     var sumB = 0.0; var sumG = 0.0; var sumR = 0.0; var cnt = 0
     for (y in 1 until h - 1) {
       for (x in 1 until w - 1) {
         val idx = y * w + x
-        if (validBytes[idx] == 0.toByte()) continue
         val p = idx * 3
         val b = realBytes[p].toInt() and 0xFF
         val g = realBytes[p + 1].toInt() and 0xFF
         val r = realBytes[p + 2].toInt() and 0xFF
         val spread = max(r, max(g, b)) - min(r, min(g, b))
         val luma = 0.299 * r + 0.587 * g + 0.114 * b
-        if (luma >= 75.0 && spread <= 38) {
+        if (luma >= max(75.0, medPaperLuma - 45.0) && spread <= 36) {
           cleanPaper[idx] = true
           sumB += b; sumG += g; sumR += r; cnt++
         }
@@ -1922,25 +1870,17 @@ object AceOfDiamondsProcessor {
     val noiseSigma: Double,
   )
 
-  private fun measureRoiCardSceneStats(
+  private fun measureBlankCardSceneStats(
     roiBgr: Mat,
-    localQuad: DetectedCardQuad,
+    flatBlankBgr: Mat,
     basePts: List<PointF2D>,
     paperMean: DoubleArray,
   ): RoiSceneStats {
     val pw = 240; val ph = 336
-    val patch = warpRoiToFlat(roiBgr, localQuad, pw, ph)
+    val patch = Mat()
+    Imgproc.resize(flatBlankBgr, patch, Size(pw.toDouble(), ph.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
     val gray = Mat()
     Imgproc.cvtColor(patch, gray, Imgproc.COLOR_BGR2GRAY)
-
-    val hsv = Mat(); val lab = Mat()
-    Imgproc.cvtColor(patch, hsv, Imgproc.COLOR_BGR2HSV)
-    Imgproc.cvtColor(patch, lab, Imgproc.COLOR_BGR2Lab)
-    val redMask = buildRedInkMask(hsv, lab, strict = false)
-    hsv.release(); lab.release()
-    val redK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0))
-    Imgproc.dilate(redMask, redMask, redK)
-    redK.release()
 
     val gMax = Mat(); val gMin = Mat(); val gRange = Mat(); val flatPaperMask = Mat()
     val rK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
@@ -1951,13 +1891,7 @@ object AceOfDiamondsProcessor {
     Core.inRange(gRange, Scalar(0.0), Scalar(18.0), flatPaperMask)
     gMax.release(); gMin.release(); gRange.release()
 
-    val nonRed = Mat()
-    Core.bitwise_not(redMask, nonRed)
-    redMask.release()
-    Core.bitwise_and(flatPaperMask, nonRed, flatPaperMask)
-    nonRed.release()
-
-    val marginRect = Rect(28, 36, pw - 56, ph - 72)
+    val marginRect = Rect(24, 30, pw - 48, ph - 60)
     val interiorGray = gray.submat(marginRect)
     val paperOnlySub = flatPaperMask.submat(marginRect)
 
@@ -2093,77 +2027,6 @@ object AceOfDiamondsProcessor {
     return floatArrayOf(blues[idx].toFloat(), greens[idx].toFloat(), reds[idx].toFloat())
   }
 
-  private fun buildOldAceRedMaskDilatedInRoi(roiBgr: Mat, pts: List<PointF2D>): Mat {
-    val roiW = roiBgr.cols(); val roiH = roiBgr.rows()
-    val hsv = Mat(); val lab = Mat()
-    Imgproc.cvtColor(roiBgr, hsv, Imgproc.COLOR_BGR2HSV)
-    Imgproc.cvtColor(roiBgr, lab, Imgproc.COLOR_BGR2Lab)
-    val red = buildRedInkMask(hsv, lab, strict = false)
-    hsv.release(); lab.release()
-
-    val cardPolyMask = Mat.zeros(roiH, roiW, CvType.CV_8UC1)
-    val cx = pts.map { it.x }.average().toFloat()
-    val cy = pts.map { it.y }.average().toFloat()
-    val insetPoly =
-      pts.map { p ->
-        val dx = p.x - cx; val dy = p.y - cy
-        val len = hypot(dx, dy).coerceAtLeast(1f)
-        Point((p.x - (dx / len) * 2.0).toDouble(), (p.y - (dy / len) * 2.0).toDouble())
-      }
-    Imgproc.fillConvexPoly(cardPolyMask, MatOfPoint(*insetPoly.toTypedArray()), Scalar(255.0))
-    Core.bitwise_and(red, cardPolyMask, red)
-    cardPolyMask.release()
-
-    val dilated = Mat()
-    val kSz = MagicPipelineConstants.COVERAGE_DILATE_KERNEL.toDouble()
-    val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kSz, kSz))
-    Imgproc.dilate(red, dilated, k)
-    k.release(); red.release()
-    return dilated
-  }
-
-  private fun countUncoveredOldRed(
-    oldRedDilatedRoi: Mat,
-    finalMaskRoi: Mat,
-    handMask: MediaPipeHandSegmenter.HandMaskResult?,
-  ): Int {
-    val uncoveredMask = Mat()
-    val lowAlpha = Mat()
-    Imgproc.threshold(finalMaskRoi, lowAlpha, 228.0, 255.0, Imgproc.THRESH_BINARY_INV)
-    Core.bitwise_and(oldRedDilatedRoi, lowAlpha, uncoveredMask)
-    lowAlpha.release()
-
-    val roiW = finalMaskRoi.cols()
-    val roiH = finalMaskRoi.rows()
-    if (handMask != null && handMask.width == roiW && handMask.height == roiH) {
-      val hmMat = Mat(roiH, roiW, CvType.CV_8UC1)
-      hmMat.put(0, 0, handMask.alphaMask)
-      val nonHand = Mat()
-      Imgproc.threshold(hmMat, nonHand, 96.0, 255.0, Imgproc.THRESH_BINARY_INV)
-      Core.bitwise_and(uncoveredMask, nonHand, uncoveredMask)
-      nonHand.release()
-      hmMat.release()
-    }
-
-    val count = Core.countNonZero(uncoveredMask)
-    uncoveredMask.release()
-    return count
-  }
-
-  private fun buildRedInkMask(hsv: Mat, lab: Mat, strict: Boolean): Mat {
-    val satMin = if (strict) 44.0 else 28.0
-    val valMin = if (strict) 38.0 else 34.0
-    val labAMin = if (strict) 137.0 else 132.0
-    val redA = Mat(); val redB = Mat(); val hsvRed = Mat(); val labRed = Mat(); val out = Mat()
-    Core.inRange(hsv, Scalar(0.0, satMin, valMin), Scalar(17.0, 255.0, 255.0), redA)
-    Core.inRange(hsv, Scalar(161.0, satMin, valMin), Scalar(180.0, 255.0, 255.0), redB)
-    Core.bitwise_or(redA, redB, hsvRed)
-    Core.inRange(lab, Scalar(25.0, labAMin, 105.0), Scalar(252.0, 255.0, 228.0), labRed)
-    Core.bitwise_and(hsvRed, labRed, out)
-    redA.release(); redB.release(); hsvRed.release(); labRed.release()
-    return out
-  }
-
   internal fun computeRoiBounds(imgW: Int, imgH: Int, quad: DetectedCardQuad): AndroidRect {
     val xs = floatArrayOf(quad.topLeft.x, quad.topRight.x, quad.bottomRight.x, quad.bottomLeft.x)
     val ys = floatArrayOf(quad.topLeft.y, quad.topRight.y, quad.bottomRight.y, quad.bottomLeft.y)
@@ -2201,8 +2064,6 @@ object AceOfDiamondsProcessor {
     srcMat.release(); dstMat.release(); h.release()
     return flat
   }
-
-  private fun rotateQuad180(q: DetectedCardQuad) = DetectedCardQuad(q.bottomRight, q.bottomLeft, q.topLeft, q.topRight)
 
   private fun saveBitmapPng(bmp: Bitmap, file: File) {
     runCatching { FileOutputStream(file).use { out -> bmp.compress(Bitmap.CompressFormat.PNG, 100, out) } }

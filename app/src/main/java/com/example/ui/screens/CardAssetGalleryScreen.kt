@@ -68,8 +68,8 @@ import com.example.viewmodel.All52ProgressState
 
 /**
  * Hidden "Test all 52" verification screen (long press on ARCANA title on Home):
- * Runs the complete Ace of Diamonds replacement pipeline on sample_ace_photo.jpg for all 52
- * cards, evaluates automatic SSIM against each source Bicycle asset, and displays all 52
+ * Runs the complete blank-white-card printing pipeline on sample_blank_card_photo.jpg for all
+ * 52 cards, evaluates automatic SSIM against each source Bicycle asset, and displays all 52
  * composited cards in a grid for visual + automated quality verification.
  */
 @Composable
@@ -288,7 +288,7 @@ fun CardAssetGalleryScreen(
               Text(
                 text =
                   "SSIM ${"%.4f".format(active.ssim)} (min ${MagicPipelineConstants.SSIM_PASS_THRESHOLD}) · " +
-                    "uncoveredRed=${active.uncoveredOldRedPixels}",
+                    "coverage=${if (active.coverageOk) "OK" else "FAIL"}",
                 color = if (active.passed) Color(0xFF22C55E) else Color(0xFFEF4444),
                 fontSize = 12.sp,
               )

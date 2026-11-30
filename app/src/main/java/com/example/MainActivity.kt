@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -109,6 +110,9 @@ private fun ArcanaAppRoot(
   val lastPerformancePhotoId by viewModel.lastPerformancePhotoId.collectAsStateWithLifecycle()
   val hasRequestedInitialPermissions by
     viewModel.hasRequestedInitialPermissions.collectAsStateWithLifecycle()
+  val autoCaptureEnabled by viewModel.autoCaptureEnabled.collectAsStateWithLifecycle()
+  val autoSaveToGallery by viewModel.autoSaveToGallery.collectAsStateWithLifecycle()
+  val pendingLegacySavePhoto by viewModel.pendingLegacyGallerySavePhoto.collectAsStateWithLifecycle()
   val pinDigits by viewModel.pinDigits.collectAsStateWithLifecycle()
   val wrongPinShakeTrigger by viewModel.wrongPinShakeTrigger.collectAsStateWithLifecycle()
   val showWrongPinText by viewModel.showWrongPinText.collectAsStateWithLifecycle()
@@ -120,6 +124,17 @@ private fun ArcanaAppRoot(
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
       viewModel.markInitialPermissionsRequested()
     }
+
+  val legacyStoragePermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      viewModel.onLegacyStoragePermissionResult(granted)
+    }
+
+  LaunchedEffect(pendingLegacySavePhoto) {
+    if (pendingLegacySavePhoto != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+      legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+  }
 
   LaunchedEffect(hasRequestedInitialPermissions) {
     if (!hasRequestedInitialPermissions) {
@@ -170,12 +185,16 @@ private fun ArcanaAppRoot(
           lockBackgroundPath = lockBackgroundPath,
           galleryPhotos = galleryPhotos,
           lastPerformancePhotoId = lastPerformancePhotoId,
+          autoCaptureEnabled = autoCaptureEnabled,
+          autoSaveToGallery = autoSaveToGallery,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
           onPickLockBackground = { uri -> viewModel.setLockBackground(uri) },
           onResetLockBackground = { viewModel.resetLockBackground() },
           onAddGalleryPhotos = { uris -> viewModel.addOlderGalleryPhotos(uris) },
           onOpenGallery = { viewModel.openGalleryFromOptions() },
+          onToggleAutoCapture = { enabled -> viewModel.setAutoCaptureEnabled(enabled) },
+          onToggleAutoSaveToGallery = { enabled -> viewModel.setAutoSaveToGallery(enabled) },
           onResetLastPerformancePhoto = { viewModel.resetAndDeleteLastPerformancePhoto() },
           onBack = { viewModel.navigateHome() },
         )
@@ -196,6 +215,7 @@ private fun ArcanaAppRoot(
           stage = dest.stage,
           lockBackgroundPath = lockBackgroundPath,
           galleryPhotos = galleryPhotos,
+          autoCaptureEnabled = autoCaptureEnabled,
           pinDigits = pinDigits,
           wrongPinShakeTrigger = wrongPinShakeTrigger,
           showWrongPinText = showWrongPinText,
@@ -231,6 +251,7 @@ private fun PerformanceFlowHost(
   stage: PerformanceStage,
   lockBackgroundPath: String?,
   galleryPhotos: List<GalleryPhoto>,
+  autoCaptureEnabled: Boolean,
   pinDigits: String,
   wrongPinShakeTrigger: Int,
   showWrongPinText: Boolean,
@@ -250,6 +271,7 @@ private fun PerformanceFlowHost(
     when (stage) {
       is PerformanceStage.Camera -> {
         CameraScreen(
+          autoCaptureEnabled = autoCaptureEnabled,
           onPhotoCaptured = onPhotoCaptured,
           onBack = onBackToHome,
         )

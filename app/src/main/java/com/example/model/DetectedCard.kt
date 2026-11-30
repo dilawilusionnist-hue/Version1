@@ -78,7 +78,7 @@ data class DetectedCardQuad(
 
 enum class ProcessingProgressStage(val label: String) {
   DETECTING("Detecting"),
-  REPLACING("Replacing"),
+  REPLACING("Printing"),
   FINISHING("Finishing"),
 }
 

@@ -8,7 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.MagicRepository
-import com.example.magic.AceOfDiamondsProcessor
+import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
 import com.example.magic.PipelineVerifier
@@ -53,21 +53,21 @@ sealed interface PerformanceStage {
 
   data class Armed(
     val captureBitmap: Bitmap,
-    val target: AceOfDiamondsProcessor.VerifiedAceTarget,
+    val target: BlankCardProcessor.VerifiedBlankCardTarget,
     val originalWidth: Int,
     val originalHeight: Int,
     val decodeMs: Long,
   ) : PerformanceStage
 
   data class Blackout(
-    val target: AceOfDiamondsProcessor.VerifiedAceTarget,
+    val target: BlankCardProcessor.VerifiedBlankCardTarget,
     val originalWidth: Int,
     val originalHeight: Int,
     val decodeMs: Long,
   ) : PerformanceStage
 
   data class FakeLockScreen(
-    val target: AceOfDiamondsProcessor.VerifiedAceTarget,
+    val target: BlankCardProcessor.VerifiedBlankCardTarget,
     val originalWidth: Int,
     val originalHeight: Int,
     val decodeMs: Long,
@@ -119,6 +119,20 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       initialValue = true,
     )
 
+  val autoCaptureEnabled: StateFlow<Boolean> =
+    repository.autoCaptureEnabled.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = false,
+    )
+
+  val autoSaveToGallery: StateFlow<Boolean> =
+    repository.autoSaveToGallery.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = true,
+    )
+
   private val _pinDigits = MutableStateFlow("")
   val pinDigits: StateFlow<String> = _pinDigits.asStateFlow()
 
@@ -130,6 +144,10 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   private val _statusBanner = MutableStateFlow<String?>(null)
   val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+  private val _pendingLegacyGallerySavePhoto = MutableStateFlow<GalleryPhoto?>(null)
+  val pendingLegacyGallerySavePhoto: StateFlow<GalleryPhoto?> =
+    _pendingLegacyGallerySavePhoto.asStateFlow()
 
   private val _assetValidationSummary =
     MutableStateFlow<CardAssetValidator.DeckValidationSummary?>(null)
@@ -163,6 +181,14 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun markInitialPermissionsRequested() {
     viewModelScope.launch { repository.markInitialPermissionsRequested() }
+  }
+
+  fun setAutoCaptureEnabled(enabled: Boolean) {
+    viewModelScope.launch { repository.setAutoCaptureEnabled(enabled) }
+  }
+
+  fun setAutoSaveToGallery(enabled: Boolean) {
+    viewModelScope.launch { repository.setAutoSaveToGallery(enabled) }
   }
 
   fun openPerformance() {
@@ -243,7 +269,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       val outcome =
         withContext(Dispatchers.Default) {
-          AceOfDiamondsProcessor.locateAndVerifyDetailed(
+          BlankCardProcessor.locateAndVerifyDetailed(
             source = payload.workingBitmap,
             guideQuad = payload.guideQuad,
             previewQuad = payload.previewQuad,
@@ -368,6 +394,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
                 }
               },
             )
+
+          // Auto-save ONLY the final processed photo in background without delaying ResultScreen or timings
+          val finalPhoto = commitResult.photo
+          if (finalPhoto != null && autoSaveToGallery.value) {
+            launchAutoSaveToGallery(finalPhoto)
+          }
+
           _destination.value =
             AppDestination.Performance(
               PerformanceStage.Unlocking(commitResult.photo, commitResult.timings),
@@ -388,6 +421,39 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun launchAutoSaveToGallery(photo: GalleryPhoto) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val outcome =
+        repository.savePhotoToDevicePictures(
+          photoId = photo.id,
+          filePath = photo.filePath,
+          timestampMillis = photo.timestampMillis,
+        )
+      when {
+        outcome.success -> {
+          _statusBanner.value = getApplication<Application>().getString(R.string.saved_to_gallery)
+        }
+        outcome.requiresStoragePermission -> {
+          _pendingLegacyGallerySavePhoto.value = photo
+        }
+        else -> {
+          _statusBanner.value = outcome.errorMessage ?: "Could not save to gallery"
+        }
+      }
+    }
+  }
+
+  fun onLegacyStoragePermissionResult(granted: Boolean) {
+    val pending = _pendingLegacyGallerySavePhoto.value
+    _pendingLegacyGallerySavePhoto.value = null
+    if (pending == null) return
+    if (granted) {
+      launchAutoSaveToGallery(pending)
+    } else {
+      _statusBanner.value = "Storage permission denied — photo kept inside app gallery"
+    }
+  }
+
   fun onPinBackspace() {
     if (isProcessingReveal) return
     val current = _pinDigits.value
@@ -399,14 +465,25 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun saveAndSharePhoto(photo: GalleryPhoto, onShareReady: (Uri) -> Unit) {
     viewModelScope.launch {
-      val saved = repository.savePhotoToDevicePictures(photo.filePath)
-      if (saved) {
-        _statusBanner.value = "Saved to Pictures/Arcana"
+      if (!repository.hasAlreadySavedToGallery(photo.id)) {
+        val outcome =
+          repository.savePhotoToDevicePictures(
+            photoId = photo.id,
+            filePath = photo.filePath,
+            timestampMillis = photo.timestampMillis,
+          )
+        if (outcome.success && !outcome.alreadySaved) {
+          _statusBanner.value = getApplication<Application>().getString(R.string.saved_to_gallery)
+        } else if (outcome.requiresStoragePermission) {
+          _pendingLegacyGallerySavePhoto.value = photo
+        } else if (!outcome.success && outcome.errorMessage != null) {
+          _statusBanner.value = outcome.errorMessage
+        }
       }
       val uri = runCatching { repository.getShareableUri(photo.filePath) }.getOrNull()
       if (uri != null) {
         onShareReady(uri)
-      } else if (!saved) {
+      } else {
         _statusBanner.value = "Could not share photo"
       }
     }
@@ -414,9 +491,9 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun exportDebugPipelineImages() {
     viewModelScope.launch {
-      val count = repository.saveDebugImagesToDevicePictures()
+      val (count, path) = repository.inspectDebugPipelineFiles()
       _statusBanner.value =
-        if (count > 0) "Saved $count debug images to Pictures/ArcanaDebug"
+        if (count > 0) "$count debug PNGs stored in app private folder ($path)"
         else "No debug pipeline images available"
     }
   }

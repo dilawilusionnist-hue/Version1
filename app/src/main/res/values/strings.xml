@@ -19,12 +19,17 @@
     <string name="option_reset_title">Reset &amp; Delete Last Photo</string>
     <string name="option_reset_desc">Remove the most recent performance photo from the app gallery</string>
     <string name="detecting_card_title">Detecting</string>
-    <string name="detecting_card_subtitle">Aligning corners &amp; verifying card</string>
-    <string name="detection_failed_title">Verification Failed</string>
-    <string name="detection_failed_body">Ace of Diamonds not detected, retake</string>
-    <string name="detection_failed_low_edge_confidence">Edges not clear, retake with a darker background</string>
-    <string name="stage_replacing_title">Replacing</string>
+    <string name="detecting_card_subtitle">Aligning corners &amp; verifying blank card</string>
+    <string name="detection_failed_title">Card Not Detected</string>
+    <string name="detection_failed_body">Blank white card not detected, retake</string>
+    <string name="detection_failed_low_edge_confidence">Edges not clear, use a darker background</string>
+    <string name="stage_replacing_title">Printing</string>
     <string name="stage_finishing_title">Finishing</string>
     <string name="action_save_share">Save / Share</string>
     <string name="action_retake">Retake</string>
+    <string name="option_auto_capture_title">Auto capture</string>
+    <string name="option_auto_capture_desc">Automatically capture once Ready holds for 0.5 s</string>
+    <string name="option_auto_save_title">Auto-save to gallery</string>
+    <string name="option_auto_save_desc">Save the final trick photo to Pictures/Arcana automatically</string>
+    <string name="saved_to_gallery">Saved to gallery</string>
 </resources>

@@ -2,8 +2,10 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.example.magic.AceOfDiamondsProcessor
+import com.example.data.MagicRepository
+import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
+import com.example.magic.CardAssetValidator
 import com.example.magic.LiveCardAnalyzer
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.MediaPipeHandSegmenter
@@ -16,9 +18,13 @@ import com.example.model.PointF2D
 import com.example.model.ProcessingProgressStage
 import com.example.model.Rank
 import com.example.model.Suit
+import com.example.viewmodel.MagicViewModel
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -35,7 +41,7 @@ import org.robolectric.annotation.Config
 class PipelineVerificationTest {
 
   @Test
-  fun `pipeline constants enforce 70 percent width, 3_5 percent geometric corner radius, 4x supersample, and 3s target`() {
+  fun `pipeline constants match blank card rework specs and remove Ace of Diamonds strings`() {
     assertEquals(0.70f, MagicPipelineConstants.GUIDE_WIDTH_FRACTION, 1e-4f)
     assertEquals(5f / 7f, DetectedCardQuad.CARD_ASPECT_RATIO, 1e-5f)
     assertEquals(480, MagicPipelineConstants.PREVIEW_ANALYSIS_MAX_DIM)
@@ -46,21 +52,34 @@ class PipelineVerificationTest {
     assertEquals(0.035f, MagicPipelineConstants.CARD_CORNER_RADIUS_FRACTION, 1e-4f)
     assertEquals(4, MagicPipelineConstants.MASK_SUPERSAMPLE)
     assertEquals(1.0f, MagicPipelineConstants.FINAL_MASK_INSET_PX, 1e-4f)
-    assertEquals(40f, MagicPipelineConstants.HAND_LANDMARK_RADIUS_PX, 1e-4f)
+    assertEquals(15f, MagicPipelineConstants.HAND_LANDMARK_RADIUS_PX, 1e-4f)
+    assertEquals(15f, MagicPipelineConstants.HAND_QUAD_PROXIMITY_PX, 1e-4f)
+    assertEquals(500L, MagicPipelineConstants.AUTO_CAPTURE_HOLD_MS)
     assertEquals(5, MagicPipelineConstants.PREVIEW_QUAD_SMOOTH_FRAMES)
     assertEquals(0.40f, MagicPipelineConstants.GRAIN_INK_SCALE, 1e-4f)
     assertEquals(3000L, MagicPipelineConstants.MAX_PIPELINE_MS)
+    assertEquals(
+      listOf("detected_quad.png", "flat_card.png", "illumination_map.png", "occluder_mask.png", "final_result.png"),
+      MagicPipelineConstants.DEBUG_IMAGE_NAMES,
+    )
 
     val context = ApplicationProvider.getApplicationContext<Context>()
     assertEquals(
-      "Edges not clear, retake with a darker background",
+      "Blank white card not detected, retake",
+      context.getString(R.string.detection_failed_body),
+    )
+    assertEquals(
+      "Edges not clear, use a darker background",
       context.getString(R.string.detection_failed_low_edge_confidence),
     )
+    assertEquals("Printing", context.getString(R.string.stage_replacing_title))
+    assertEquals("Saved to gallery", context.getString(R.string.saved_to_gallery))
   }
 
   @Test
-  fun `live analyzer exposes all seven red hints and ready state`() {
+  fun `live analyzer exposes all eight red hints including darker background and ready state`() {
     val hints = LiveCardAnalyzer.LiveHint.entries.map { it.text }.toSet()
+    assertTrue(hints.contains("Use a darker background"))
     assertTrue(hints.contains("Move closer"))
     assertTrue(hints.contains("Move back"))
     assertTrue(hints.contains("Hold it straight"))
@@ -73,13 +92,55 @@ class PipelineVerificationTest {
   }
 
   @Test
+  fun `blank card uniformity evaluator accepts clean blank white card and rejects printed faces or dark cards`() {
+    val fw = 120
+    val fh = 168
+    val total = fw * fh
+
+    // 1. Clean blank white card with subtle lighting gradient
+    val blankBgr = ByteArray(total * 3)
+    for (y in 0 until fh) {
+      for (x in 0 until fw) {
+        val v = (218 - (y * 16 / fh)).coerceIn(0, 255).toByte()
+        val p = (y * fw + x) * 3
+        blankBgr[p] = v
+        blankBgr[p + 1] = v
+        blankBgr[p + 2] = v
+      }
+    }
+    val blankRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(blankBgr, fw, fh)
+    assertTrue("Expected blank white card to pass", blankRes.isBlankWhiteCard)
+    assertTrue("Expected near-zero ink ratio, got ${blankRes.inkRatio}", blankRes.inkRatio <= 0.01)
+
+    // 2. Card with printed black pips/indices in interior + corners -> rejected
+    val printedBgr = blankBgr.copyOf()
+    for (y in 20 until 130) {
+      for (x in 24 until 96) {
+        if (((x / 12) + (y / 14)) % 2 == 0) {
+          val p = (y * fw + x) * 3
+          printedBgr[p] = 20
+          printedBgr[p + 1] = 20
+          printedBgr[p + 2] = 20
+        }
+      }
+    }
+    val printedRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(printedBgr, fw, fh)
+    assertFalse("Expected printed card face to be rejected", printedRes.isBlankWhiteCard)
+
+    // 3. Dark gray surface -> rejected
+    val darkBgr = ByteArray(total * 3) { 65.toByte() }
+    val darkRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(darkBgr, fw, fh)
+    assertFalse("Expected dark surface to be rejected", darkRes.isBlankWhiteCard)
+  }
+
+  @Test
   fun `buildConfig version stamp and progress stages are configured`() {
     assertTrue(BuildConfig.VERSION_NAME.startsWith("1.0."))
     assertTrue(BuildConfig.VERSION_CODE >= 1)
     assertTrue(BuildConfig.BUILD_TIME.isNotBlank())
 
     assertEquals(
-      listOf("Detecting", "Replacing", "Finishing"),
+      listOf("Detecting", "Printing", "Finishing"),
       ProcessingProgressStage.entries.map { it.label },
     )
     val formatted = PipelineTimings(24, 48, 95, 62, 229).formatCompact()
@@ -101,7 +162,7 @@ class PipelineVerificationTest {
     val cornerR = w * MagicPipelineConstants.CARD_CORNER_RADIUS_FRACTION * ss
     val inset = MagicPipelineConstants.FINAL_MASK_INSET_PX * ss
 
-    AceOfDiamondsProcessor.fillAnalyticalRoundedRectMask(
+    BlankCardProcessor.fillAnalyticalRoundedRectMask(
       out = ssBuf,
       w = ssW,
       h = ssH,
@@ -109,7 +170,6 @@ class PipelineVerificationTest {
       insetPx = inset,
     )
 
-    // Downsample 4x4 area average exactly like INTER_AREA
     val mask = ByteArray(w * h)
     for (y in 0 until h) {
       for (x in 0 until w) {
@@ -124,13 +184,11 @@ class PipelineVerificationTest {
       }
     }
 
-    // 1 px inset border must remain 0 outside; interior (>= 3px inside) must be strictly 255
     assertEquals(0, mask[0].toInt() and 0xFF)
     assertEquals(0, mask[h / 2 * w + 0].toInt() and 0xFF)
     assertEquals(0, mask[h / 2 * w + (w - 1)].toInt() and 0xFF)
     assertEquals(255, mask[(h / 2) * w + (w / 2)].toInt() and 0xFF)
 
-    // Every straight vertical side row between corner arcs must align identically with zero jagged notches
     val marginY = (w * 0.06f).roundToInt()
     val expectedLeftEdge = (1 until w / 2).first { x -> (mask[marginY * w + x].toInt() and 0xFF) > 0 }
     val expectedRightEdge = (w - 1 downTo w / 2).first { x -> (mask[marginY * w + x].toInt() and 0xFF) > 0 }
@@ -144,7 +202,6 @@ class PipelineVerificationTest {
 
   @Test
   fun `ransac 4-edge line fitter rejects outliers, averages 5 green preview quads, and validates 90 degree convex geometry`() {
-    // 5-frame preview averaging eliminates jitter
     val frames =
       listOf(-0.004f, -0.002f, 0f, 0.002f, 0.004f).map { dx ->
         DetectedCardQuad(
@@ -158,80 +215,169 @@ class PipelineVerificationTest {
     assertNotNull(avg)
     assertEquals(0.15f, avg!!.topLeft.x, 1e-5f)
 
-    // RANSAC fits exact card edges even with background outlier points
     val topSamples =
       (0 until 24).map { i ->
         val x = 120f + i * 15f
-        val y = if (i == 5 || i == 17) 85f else 100f // inject 2 outliers at 15px off
-        AceOfDiamondsProcessor.EdgeSamplePoint(x, y, 1.5f)
+        val y = if (i == 5 || i == 17) 85f else 100f
+        BlankCardProcessor.EdgeSamplePoint(x, y, 1.5f)
       }
     val rightSamples =
       (0 until 24).map { i ->
         val y = 130f + i * 20f
         val x = if (i == 9) 525f else 500f
-        AceOfDiamondsProcessor.EdgeSamplePoint(x, y, 1.5f)
+        BlankCardProcessor.EdgeSamplePoint(x, y, 1.5f)
       }
-    val lTop = AceOfDiamondsProcessor.fitLineRansac2D(topSamples, seed = 42L)
-    val lRight = AceOfDiamondsProcessor.fitLineRansac2D(rightSamples, seed = 43L)
+    val lTop = BlankCardProcessor.fitLineRansac2D(topSamples, seed = 42L)
+    val lRight = BlankCardProcessor.fitLineRansac2D(rightSamples, seed = 43L)
     assertNotNull(lTop)
     assertNotNull(lRight)
-    val tr = AceOfDiamondsProcessor.intersectLines2D(lTop!!, lRight!!)
+    val tr = BlankCardProcessor.intersectLines2D(lTop!!, lRight!!)
     assertNotNull(tr)
     assertEquals(500f, tr!!.x, 0.5f)
     assertEquals(100f, tr.y, 0.5f)
 
-    // Geometry validator accepts clean 5:7 quad and rejects heavily skewed / wrong-angle quad
     val guide = DetectedCardQuad(
       PointF2D(100f, 100f),
       PointF2D(600f, 100f),
       PointF2D(600f, 800f),
       PointF2D(100f, 800f),
     )
-    assertTrue(AceOfDiamondsProcessor.validateQuadGeometryAgainstGuide(guide, guide))
+    assertTrue(BlankCardProcessor.validateQuadGeometryAgainstGuide(guide, guide))
     val skewed = DetectedCardQuad(
       PointF2D(100f, 100f),
       PointF2D(600f, 100f),
       PointF2D(460f, 800f),
       PointF2D(100f, 800f),
     )
-    assertFalse(AceOfDiamondsProcessor.validateQuadGeometryAgainstGuide(skewed, guide))
+    assertFalse(BlankCardProcessor.validateQuadGeometryAgainstGuide(skewed, guide))
   }
 
   @Test
-  fun `hand mask stays strictly within 40px of thumb landmarks and never notches top, left, or right card borders`() {
-    val w = 240
-    val h = 320
-    // Thumb overlaps only bottom center around (120, 260) -> (120, 295)
-    val thumbSegments = listOf(PointF2D(120f, 295f) to PointF2D(120f, 255f))
-    val prox =
+  fun `combined Lab border-connected occluder and 15px quad-restricted hand mask keep fingers in front and grow 1px`() {
+    val w = 120
+    val h = 168
+
+    // MediaPipe segment proximity at 15px + quad proximity restriction
+    val segProx =
       MediaPipeHandSegmenter.buildSegmentProximityMask(
         w = w,
         h = h,
-        segments = thumbSegments,
-        tips = listOf(PointF2D(120f, 255f)),
+        segments = listOf(PointF2D(60f, 166f) to PointF2D(60f, 142f)),
+        tips = listOf(PointF2D(60f, 142f)),
         radiusPx = MagicPipelineConstants.HAND_LANDMARK_RADIUS_PX,
       )
+    val quadProx =
+      MediaPipeHandSegmenter.buildQuadProximityMask(
+        w = w,
+        h = h,
+        qTL = PointF2D(20f, 20f),
+        qTR = PointF2D(100f, 20f),
+        qBR = PointF2D(100f, 148f),
+        qBL = PointF2D(20f, 148f),
+        maxDistToQuadPx = MagicPipelineConstants.HAND_QUAD_PROXIMITY_PX,
+      )
+    assertTrue("Point on card edge must be allowed in quad proximity", quadProx[20 * w + 60])
+    assertFalse("Distant background at y=0,x=0 must be outside quad proximity", quadProx[0])
+    assertTrue("Thumb segment proximity must include thumb tip", segProx[144 * w + 60])
+    assertFalse("Far left edge must not be inside thumb 15px proximity", segProx[80 * w + 15])
 
-    // Simulated raw segmentation with background false-positives along top/left/right card edges
-    val rawHand = ByteArray(w * h)
-    for (x in 40 until 200) rawHand[30 * w + x] = 255.toByte() // false positive on top edge
-    for (y in 40 until 200) rawHand[y * w + 35] = 255.toByte() // false positive on left edge
-    for (y in 40 until 200) rawHand[y * w + 205] = 255.toByte() // false positive on right edge
-    for (y in 250..290) {
-      for (x in 105..135) rawHand[y * w + x] = 255.toByte() // genuine thumb
+    // Lab border-connected occluder: skin-tone patch entering from bottom edge, plus isolated spot in center
+    val flatLab = ByteArray(w * h * 3)
+    val illumLab = ByteArray(w * h * 3)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val p = (y * w + x) * 3
+        illumLab[p] = 210.toByte(); illumLab[p + 1] = 128.toByte(); illumLab[p + 2] = 128.toByte()
+        flatLab[p] = 210.toByte(); flatLab[p + 1] = 128.toByte(); flatLab[p + 2] = 128.toByte()
+        // Border-connected thumb from bottom (y >= 145, x in 50..70)
+        if (y >= 145 && x in 50..70) {
+          flatLab[p] = 145.toByte(); flatLab[p + 1] = 148.toByte(); flatLab[p + 2] = 152.toByte()
+        }
+        // Isolated dust speck in middle (not connected to card outer border)
+        if (y in 60..63 && x in 58..61) {
+          flatLab[p] = 130.toByte(); flatLab[p + 1] = 135.toByte(); flatLab[p + 2] = 140.toByte()
+        }
+      }
     }
 
-    val clamped = MediaPipeHandSegmenter.restrictAlphaMaskToProximity(rawHand, prox)
-    // Top, upper-left, and right borders must be strictly 0
-    for (x in 40 until 200) assertEquals(0, clamped[30 * w + x].toInt() and 0xFF)
-    for (y in 40 until 200) assertEquals(0, clamped[y * w + 35].toInt() and 0xFF)
-    for (y in 40 until 200) assertEquals(0, clamped[y * w + 205].toInt() and 0xFF)
-    // Real thumb pixels inside 40px remain intact
-    assertEquals(255, clamped[265 * w + 120].toInt() and 0xFF)
+    val labOcc = MediaPipeHandSegmenter.buildLabBorderConnectedMaskPure(flatLab, illumLab, w, h)
+    assertEquals(255, labOcc[155 * w + 60].toInt() and 0xFF)
+    assertEquals("Isolated middle speck must NOT become occluder", 0, labOcc[61 * w + 60].toInt() and 0xFF)
+
+    // Combine + grow 1 px toward card interior
+    val grown =
+      MediaPipeHandSegmenter.combineAndGrowOccluderMaskPure(
+        flatLabOccluderRoi = labOcc,
+        mediaPipeHandRoi = null,
+        w = w,
+        h = h,
+        growPx = MagicPipelineConstants.OCCLUDER_GROW_PX,
+      )
+    assertNotNull(grown)
+    assertEquals("Expected 1px upward growth from y=145 to y=144", 255, grown!![144 * w + 60].toInt() and 0xFF)
+    assertEquals("2px away from thumb must stay 0", 0, grown[142 * w + 60].toInt() and 0xFF)
   }
 
   @Test
-  fun `six white-background card cases including J, Q, K produce straight clean geometric edges with zero notches`() {
+  fun `multiply blend with deterministic grain preserves illumination map on white, prints ink, and scales grain 40 percent inside ink`() {
+    val w = 64
+    val h = 64
+    val n = w * h
+    val inkLayer = ByteArray(n * 3)
+    val illumMap = ByteArray(n * 3)
+    val out1 = ByteArray(n * 3)
+    val out2 = ByteArray(n * 3)
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val p = (y * w + x) * 3
+        illumMap[p] = 200.toByte(); illumMap[p + 1] = 200.toByte(); illumMap[p + 2] = 200.toByte()
+        if (x < w / 2) {
+          // Pure white background -> multiplies with illumMap cleanly
+          inkLayer[p] = 255.toByte(); inkLayer[p + 1] = 255.toByte(); inkLayer[p + 2] = 255.toByte()
+        } else {
+          // Red ink -> B=50, G=50, R=210
+          inkLayer[p] = 50.toByte(); inkLayer[p + 1] = 50.toByte(); inkLayer[p + 2] = 210.toByte()
+        }
+      }
+    }
+
+    BlankCardProcessor.multiplyBlendWithDeterministicGrain(inkLayer, illumMap, out1, w, h, noiseSigma = 4.0)
+    BlankCardProcessor.multiplyBlendWithDeterministicGrain(inkLayer, illumMap, out2, w, h, noiseSigma = 4.0)
+    assertArrayEquals(out1, out2)
+
+    val paperDiffs = ArrayList<Double>()
+    val inkDiffs = ArrayList<Double>()
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val p = (y * w + x) * 3
+        val b = out1[p].toInt() and 0xFF
+        val g = out1[p + 1].toInt() and 0xFF
+        val r = out1[p + 2].toInt() and 0xFF
+        if (x < w / 2) {
+          assertEquals(b, g)
+          assertEquals(g, r)
+          paperDiffs.add((b - 200).toDouble())
+        } else {
+          // Verify multiply baseline on red ink: (50*200/255 ≈ 39, 210*200/255 ≈ 165) + luminance-only grain
+          val dB = b - ((50 * 200 + 127) / 255)
+          val dG = g - ((50 * 200 + 127) / 255)
+          val dR = r - ((210 * 200 + 127) / 255)
+          assertEquals("Luminance-only grain must shift B and G equally", dB, dG)
+          assertEquals("Luminance-only grain must shift G and R equally", dG, dR)
+          inkDiffs.add(dB.toDouble())
+        }
+      }
+    }
+
+    val paperStd = sqrt(paperDiffs.map { it * it }.average())
+    val inkStd = sqrt(inkDiffs.map { it * it }.average())
+    val ratio = inkStd / paperStd
+    assertTrue("Expected ink/paper noise ratio ~0.40, got $ratio", ratio in 0.30..0.52)
+  }
+
+  @Test
+  fun `six white-background card cases including J, Q, K produce straight clean edges, finger shadow, and pixel-exact fingers`() {
     data class WhiteBgScenario(val label: String, val bgB: Int, val bgG: Int, val bgR: Int, val card: PlayingCard)
 
     val scenarios =
@@ -255,7 +401,7 @@ class PipelineVerificationTest {
 
     val ss = MagicPipelineConstants.MASK_SUPERSAMPLE
     val flatMask1Px = ByteArray(cardW * ss * cardH * ss)
-    AceOfDiamondsProcessor.fillAnalyticalRoundedRectMask(
+    BlankCardProcessor.fillAnalyticalRoundedRectMask(
       flatMask1Px,
       cardW * ss,
       cardH * ss,
@@ -263,7 +409,7 @@ class PipelineVerificationTest {
       MagicPipelineConstants.FINAL_MASK_INSET_PX * ss,
     )
     val flatMaskOuter = ByteArray(cardW * ss * cardH * ss)
-    AceOfDiamondsProcessor.fillAnalyticalRoundedRectMask(
+    BlankCardProcessor.fillAnalyticalRoundedRectMask(
       flatMaskOuter,
       cardW * ss,
       cardH * ss,
@@ -289,54 +435,42 @@ class PipelineVerificationTest {
     val roiMask = downsampleToRoi(flatMask1Px)
     val roiOuterMask = downsampleToRoi(flatMaskOuter)
 
-    // Thumb only on bottom center [105..135, 225..265], restricted within 40px of thumb landmark
-    val prox =
-      MediaPipeHandSegmenter.buildSegmentProximityMask(
-        w = w,
-        h = h,
-        segments = listOf(PointF2D(120f, 270f) to PointF2D(120f, 232f)),
-        tips = listOf(PointF2D(120f, 232f)),
-        radiusPx = MagicPipelineConstants.HAND_LANDMARK_RADIUS_PX,
-      )
-    val rawHand = ByteArray(w * h)
-    for (y in 225..265) for (x in 106..134) rawHand[y * w + x] = 255.toByte()
-    val handMask = MediaPipeHandSegmenter.restrictAlphaMaskToProximity(rawHand, prox)
+    // Thumb overlapping bottom center [106..134, 225..265]
+    val occluderMask = ByteArray(w * h)
+    val fingerShadow = ByteArray(w * h)
+    for (y in 225..265) for (x in 106..134) occluderMask[y * w + x] = 255.toByte()
+    // Soft shadow cast right beside thumb on the printed card face
+    for (y in 222..244) for (x in 135..140) fingerShadow[y * w + x] = 180.toByte()
 
-    val reportLines = ArrayList<String>(scenarios.size)
     for (sc in scenarios) {
       val orig = ByteArray(w * h * 3)
-      val unshaded = ByteArray(w * h * 3)
-      val shaded = ByteArray(w * h * 3)
+      val printed = ByteArray(w * h * 3)
       val out = ByteArray(w * h * 3)
 
       for (y in 0 until h) {
         for (x in 0 until w) {
           val p = (y * w + x) * 3
           val inOrigCard = x in cardLeft until cardRight && y in cardTop until cardBottom
-          val isThumb = (handMask[y * w + x].toInt() and 0xFF) > 0
+          val isThumb = (occluderMask[y * w + x].toInt() and 0xFF) > 0
           if (isThumb) {
             orig[p] = 110.toByte(); orig[p + 1] = 135.toByte(); orig[p + 2] = 185.toByte()
           } else if (inOrigCard) {
-            // Original white card slightly different from white background
             orig[p] = 208.toByte(); orig[p + 1] = 210.toByte(); orig[p + 2] = 212.toByte()
           } else {
             orig[p] = sc.bgB.toByte(); orig[p + 1] = sc.bgG.toByte(); orig[p + 2] = sc.bgR.toByte()
           }
-          // Replacement dark-bordered card interior (distinct from white background for crisp edge test)
           val inArt = x in (cardLeft + 14) until (cardRight - 14) && y in (cardTop + 18) until (cardBottom - 18)
-          val v = if (inArt) 90.toByte() else 214.toByte()
-          unshaded[p] = v; unshaded[p + 1] = v; unshaded[p + 2] = v
           val sv = if (inArt) 80.toByte() else 196.toByte()
-          shaded[p] = sv; shaded[p + 1] = sv; shaded[p + 2] = sv
+          printed[p] = sv; printed[p + 1] = sv; printed[p + 2] = sv
         }
       }
       System.arraycopy(orig, 0, out, 0, orig.size)
       val workingMask = roiMask.copyOf()
-      AceOfDiamondsProcessor.applyWhiteOnWhite1PxExtension(
+      BlankCardProcessor.applyWhiteOnWhite1PxExtension(
         origBgr = orig,
         cardMask = workingMask,
         outerMask = roiOuterMask,
-        handMask = handMask,
+        handMask = occluderMask,
         strideW = w,
         x0 = cardLeft - 2,
         y0 = cardTop - 2,
@@ -344,22 +478,22 @@ class PipelineVerificationTest {
         y1 = cardBottom + 2,
         paperAvgLuma = 210,
       )
-      AceOfDiamondsProcessor.compositeBboxDeterministicLuminanceGrain(
+      BlankCardProcessor.compositeRoiWithMasksPure(
         origBgr = orig,
-        unshadedCardBgr = unshaded,
-        shadedCardBgr = shaded,
+        warpedPrintedBgr = printed,
         cardMask = workingMask,
-        handMask = handMask,
+        outerMask = roiOuterMask,
+        contactShadow = null,
+        fingerShadow = fingerShadow,
+        occluderMask = occluderMask,
         outBgr = out,
         strideW = w,
         x0 = cardLeft - 2,
         y0 = cardTop - 2,
         x1 = cardRight + 2,
         y1 = cardBottom + 2,
-        noiseSigma = 1.5,
       )
 
-      // Verify analytical mask + composited RGB boundary are completely straight with 0 notches
       val yBandStart = cardTop + 12
       val yBandEnd = cardBottom - 12
       fun rgbDiffAt(x: Int, y: Int): Int {
@@ -370,96 +504,30 @@ class PipelineVerificationTest {
         return abs(b - sc.bgB) + abs(g - sc.bgG) + abs(r - sc.bgR)
       }
 
-      val firstMaskLeft = (cardLeft - 1..cardLeft + 4).first { x -> (workingMask[yBandStart * w + x].toInt() and 0xFF) > 0 }
-      val firstMaskRight = (cardRight + 1 downTo cardRight - 4).first { x -> (workingMask[yBandStart * w + x].toInt() and 0xFF) > 0 }
       val firstLeft = (cardLeft - 1..cardLeft + 4).first { x -> rgbDiffAt(x, yBandStart) > 6 }
       val firstRight = (cardRight + 1 downTo cardRight - 4).first { x -> rgbDiffAt(x, yBandStart) > 6 }
 
       for (y in yBandStart..yBandEnd) {
-        val mlx = (cardLeft - 1..cardLeft + 4).first { x -> (workingMask[y * w + x].toInt() and 0xFF) > 0 }
-        val mrx = (cardRight + 1 downTo cardRight - 4).first { x -> (workingMask[y * w + x].toInt() and 0xFF) > 0 }
-        assertEquals("${sc.label} mask left edge jagged at y=$y", firstMaskLeft, mlx)
-        assertEquals("${sc.label} mask right edge jagged at y=$y", firstMaskRight, mrx)
-
         val lx = (cardLeft - 1..cardLeft + 4).first { x -> rgbDiffAt(x, y) > 6 }
         val rx = (cardRight + 1 downTo cardRight - 4).first { x -> rgbDiffAt(x, y) > 6 }
         assertEquals("${sc.label} left edge jagged at y=$y", firstLeft, lx)
         assertEquals("${sc.label} right edge jagged at y=$y", firstRight, rx)
       }
 
-      // Verify straight bottom edge next to the thumb (x in [cardLeft+12 .. 95])
+      // Straight bottom edge continues cleanly next to the thumb
       val expectedBottomY = (cardBottom + 1 downTo cardBottom - 4).first { y -> rgbDiffAt(cardLeft + 20, y) > 6 }
       for (x in (cardLeft + 12)..95) {
         val by = (cardBottom + 1 downTo cardBottom - 4).first { y -> rgbDiffAt(x, y) > 6 }
         assertEquals("${sc.label} bottom edge next to thumb jagged at x=$x", expectedBottomY, by)
       }
-      // Verify thumb stays intact where overlapping bottom center
+
+      // Thumb stays pixel-exact in front
       assertEquals(110, out[((cardBottom - 10) * w + 120) * 3].toInt() and 0xFF)
-      reportLines.add("${sc.label}: PASS")
+      // Soft finger shadow slightly darkens card face beside thumb (both points on same white margin y=230)
+      val unshadowedPx = out[(230 * w + 165) * 3].toInt() and 0xFF
+      val shadowedPx = out[(230 * w + 137) * 3].toInt() and 0xFF
+      assertTrue("Expected soft finger shadow next to thumb ($shadowedPx < $unshadowedPx)", shadowedPx < unshadowedPx)
     }
-    assertEquals(6, reportLines.size)
-  }
-
-  @Test
-  fun `deterministic luminance grain is repeatable, luminance-only, and 40 percent inside ink`() {
-    val w = 64
-    val h = 64
-    val n = w * h
-    val orig = ByteArray(n * 3) { 20 }
-    val unshaded = ByteArray(n * 3)
-    val shaded = ByteArray(n * 3)
-    val cardMask = ByteArray(n) { 255.toByte() }
-    val handMask = ByteArray(n) { 0 }
-
-    for (y in 0 until h) {
-      for (x in 0 until w) {
-        val idx = y * w + x
-        val p = idx * 3
-        val isPaper = x < w / 2
-        val v = if (isPaper) 250.toByte() else 40.toByte()
-        unshaded[p] = v; unshaded[p + 1] = v; unshaded[p + 2] = v
-        val sv = if (isPaper) 200.toByte() else 90.toByte()
-        shaded[p] = sv; shaded[p + 1] = sv; shaded[p + 2] = sv
-        if (y >= 56 && x < 16) {
-          handMask[idx] = 255.toByte()
-        }
-      }
-    }
-
-    val out1 = ByteArray(n * 3)
-    val out2 = ByteArray(n * 3)
-    AceOfDiamondsProcessor.compositeBboxDeterministicLuminanceGrain(
-      orig, unshaded, shaded, cardMask, handMask, out1, w, 0, 0, w - 1, h - 1, noiseSigma = 4.0,
-    )
-    AceOfDiamondsProcessor.compositeBboxDeterministicLuminanceGrain(
-      orig, unshaded, shaded, cardMask, handMask, out2, w, 0, 0, w - 1, h - 1, noiseSigma = 4.0,
-    )
-    assertArrayEquals(out1, out2)
-
-    val paperDiffs = ArrayList<Double>()
-    val inkDiffs = ArrayList<Double>()
-    for (y in 0 until 50) {
-      for (x in 0 until w) {
-        val idx = y * w + x
-        val p = idx * 3
-        val b = out1[p].toInt() and 0xFF
-        val g = out1[p + 1].toInt() and 0xFF
-        val r = out1[p + 2].toInt() and 0xFF
-        assertEquals(b, g)
-        assertEquals(g, r)
-        val base = shaded[p].toInt() and 0xFF
-        val diff = (b - base).toDouble()
-        assertTrue("Grain outlier too large: $diff", abs(diff) <= 12.0)
-        if (x < w / 2) paperDiffs.add(diff) else inkDiffs.add(diff)
-      }
-    }
-    val paperStd = sqrt(paperDiffs.map { it * it }.average())
-    val inkStd = sqrt(inkDiffs.map { it * it }.average())
-    val ratio = inkStd / paperStd
-    assertTrue("Expected ink/paper noise ratio ~0.40, got $ratio", ratio in 0.30..0.52)
-
-    val handIdx = (58 * w + 4) * 3
-    assertEquals(20, out1[handIdx].toInt() and 0xFF)
   }
 
   @Test
@@ -486,7 +554,7 @@ class PipelineVerificationTest {
       }
     }
 
-    val fitted = AceOfDiamondsProcessor.fitRobustQuadraticIllum2D(
+    val fitted = BlankCardProcessor.fitRobustQuadraticIllum2D(
       real, mask, w, h, doubleArrayOf(200.0, 200.0, 200.0),
     )
     val u = 50 * 2.0 / (w - 1) - 1.0
@@ -495,27 +563,71 @@ class PipelineVerificationTest {
     val recovered = fitted[(62 * w + 50) * 3].toInt() and 0xFF
     assertTrue("Stain leaked into illumination surface: recovered=$recovered vs true=$truePaper", abs(recovered - truePaper) <= 3)
 
-    val sharpSigma = AceOfDiamondsProcessor.computeAdaptiveBlurSigma(edgeSharpness = 0.42, lapNormStd = 0.20)
-    val midSigma = AceOfDiamondsProcessor.computeAdaptiveBlurSigma(edgeSharpness = 0.24, lapNormStd = 0.10)
-    val blurrySigma = AceOfDiamondsProcessor.computeAdaptiveBlurSigma(edgeSharpness = 0.11, lapNormStd = 0.05)
+    val sharpSigma = BlankCardProcessor.computeAdaptiveBlurSigma(edgeSharpness = 0.42, lapNormStd = 0.20)
+    val midSigma = BlankCardProcessor.computeAdaptiveBlurSigma(edgeSharpness = 0.24, lapNormStd = 0.10)
+    val blurrySigma = BlankCardProcessor.computeAdaptiveBlurSigma(edgeSharpness = 0.11, lapNormStd = 0.05)
     assertTrue(sharpSigma < midSigma && midSigma < blurrySigma)
   }
 
   @Test
-  fun `target cards 8D 10H QS load cleanly and pipeline verifies all 52 when OpenCV native is available`() =
+  fun `auto capture defaults OFF, auto save defaults ON, gallery filename format is photo_YYYYMMDD_HHMMSS, and dedup prevents duplicates`(): Unit =
     runBlocking {
       val context = ApplicationProvider.getApplicationContext<Context>()
+      val repo = MagicRepository(context)
+      val vm = MagicViewModel(ApplicationProvider.getApplicationContext())
+
+      assertFalse("Auto capture must default to OFF", repo.autoCaptureEnabled.first())
+      assertTrue("Auto-save to gallery must default to ON", repo.autoSaveToGallery.first())
+      assertFalse(vm.autoCaptureEnabled.value)
+      assertTrue(vm.autoSaveToGallery.value)
+
+      val formatted = MagicRepository.formatGalleryFileName(1_764_500_000_000L)
+      assertTrue("Unexpected gallery filename: $formatted", Regex("^photo_\\d{8}_\\d{6}\\.jpg$").matches(formatted))
+
+      // Verify debug files inspect strictly inside app filesDir/debug_pipeline, never cacheDir or MediaStore
+      val (_, debugPath) = repo.inspectDebugPipelineFiles()
+      assertTrue("Debug path must live in app filesDir: $debugPath", debugPath.startsWith(context.filesDir.absolutePath))
+
+      // Verify deduplicated gallery save on API 28+ or MediaStore insert fallback handling
+      val dummyFile = File(context.filesDir, "gallery/perf_1764500000000_test.jpg").apply {
+        parentFile?.mkdirs()
+        FileOutputStream(this).use { it.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())) }
+      }
+      val outcome = repo.savePhotoToDevicePictures(dummyFile.name, dummyFile.absolutePath, 1_764_500_000_000L)
+      assertTrue("Robolectric SDK 36 MediaStore gallery save should succeed without permissions", outcome.success)
+      assertFalse("First save must not report alreadySaved", outcome.alreadySaved)
+      assertTrue("Has already saved flag must be set", repo.hasAlreadySavedToGallery(dummyFile.name))
+
+      // Calling save a second time (e.g. Save / Share after Auto-save) must NOT duplicate the MediaStore entry
+      val second = repo.savePhotoToDevicePictures(dummyFile.name, dummyFile.absolutePath, 1_764_500_000_000L)
+      assertTrue(second.success)
+      assertTrue("Second save for same photoId must deduplicate", second.alreadySaved)
+      assertEquals(outcome.savedUri, second.savedUri)
+
+      dummyFile.delete()
+    }
+
+  @Test
+  fun `all 52 Bicycle card assets validate at least 1500x2100 uniform 5_7 clean borders and blank sample photo decodes`(): Unit =
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val deckSummary = CardAssetValidator.validateAll(context)
+      assertEquals(52, deckSummary.totalCount)
+      assertEquals(52, deckSummary.validCount)
+      assertTrue(deckSummary.expectedWidth >= 1500)
+      assertTrue(deckSummary.expectedHeight >= 2100)
+
       listOf(
         PlayingCard(Suit.DIAMONDS, Rank.EIGHT),
         PlayingCard(Suit.HEARTS, Rank.TEN),
         PlayingCard(Suit.SPADES, Rank.QUEEN),
       ).forEach { card ->
         val bmp = CardAssetLoader.getCachedCardBitmap(context, card)
-        assertTrue("${card.assetFileName} width invalid", bmp.width >= 1000)
-        assertTrue("${card.assetFileName} height invalid", bmp.height >= 1400)
+        assertTrue("${card.assetFileName} width invalid", bmp.width >= 1500)
+        assertTrue("${card.assetFileName} height invalid", bmp.height >= 2100)
       }
 
-      val (sampleBmp, decodeMs) = PipelineVerifier.loadSampleAcePhoto(context)
+      val (sampleBmp, decodeMs) = PipelineVerifier.loadSampleBlankCardPhoto(context)
       try {
         assertTrue(sampleBmp.width > 0 && sampleBmp.height > 0)
         assertTrue(decodeMs >= 1L)
@@ -527,7 +639,7 @@ class PipelineVerificationTest {
             report.results
               .filter { !it.passed }
               .joinToString("; ") {
-                "${it.card.assetFileName}:ssim=${"%.3f".format(it.ssim)},red=${it.uncoveredOldRedPixels},ms=${it.timings.totalMs}"
+                "${it.card.assetFileName}:ssim=${"%.3f".format(it.ssim)},cov=${it.coverageOk},ms=${it.timings.totalMs}"
               }
           assertEquals("Failed cards: $failures", 52, report.passedCount)
           assertTrue("Max card time ${report.maxCardMs}ms exceeded 3000ms", report.maxCardMs <= 3000L)

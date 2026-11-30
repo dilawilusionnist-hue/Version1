@@ -32,14 +32,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -47,6 +50,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,12 +89,16 @@ fun OptionsScreen(
   lockBackgroundPath: String?,
   galleryPhotos: List<GalleryPhoto>,
   lastPerformancePhotoId: String?,
+  autoCaptureEnabled: Boolean,
+  autoSaveToGallery: Boolean,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
   onPickLockBackground: (android.net.Uri) -> Unit,
   onResetLockBackground: () -> Unit,
   onAddGalleryPhotos: (List<android.net.Uri>) -> Unit,
   onOpenGallery: () -> Unit,
+  onToggleAutoCapture: (Boolean) -> Unit,
+  onToggleAutoSaveToGallery: (Boolean) -> Unit,
   onResetLastPerformancePhoto: () -> Unit,
   onBack: () -> Unit,
 ) {
@@ -362,6 +371,109 @@ fun OptionsScreen(
             }
           }
 
+          // 2b. Auto Capture & Auto-Save to Gallery toggles
+          Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = ObsidianCard,
+            border = BorderStroke(1.dp, ObsidianBorder),
+          ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = ChampagneGold,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Column {
+                    Text(
+                      text = stringResource(R.string.option_auto_capture_title),
+                      style = MaterialTheme.typography.titleMedium,
+                      color = SilverText,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = stringResource(R.string.option_auto_capture_desc),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MutedText,
+                    )
+                  }
+                }
+                Switch(
+                  checked = autoCaptureEnabled,
+                  onCheckedChange = onToggleAutoCapture,
+                  colors =
+                    SwitchDefaults.colors(
+                      checkedThumbColor = ObsidianBg,
+                      checkedTrackColor = ChampagneGold,
+                      uncheckedThumbColor = SilverText,
+                      uncheckedTrackColor = ObsidianCardElevated,
+                      uncheckedBorderColor = ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_auto_capture_switch"),
+                )
+              }
+
+              Spacer(modifier = Modifier.height(14.dp))
+              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.6f))
+              Spacer(modifier = Modifier.height(14.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.SaveAlt,
+                    contentDescription = null,
+                    tint = ChampagneGold,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Column {
+                    Text(
+                      text = stringResource(R.string.option_auto_save_title),
+                      style = MaterialTheme.typography.titleMedium,
+                      color = SilverText,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = stringResource(R.string.option_auto_save_desc),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MutedText,
+                    )
+                  }
+                }
+                Switch(
+                  checked = autoSaveToGallery,
+                  onCheckedChange = onToggleAutoSaveToGallery,
+                  colors =
+                    SwitchDefaults.colors(
+                      checkedThumbColor = ObsidianBg,
+                      checkedTrackColor = ChampagneGold,
+                      uncheckedThumbColor = SilverText,
+                      uncheckedTrackColor = ObsidianCardElevated,
+                      uncheckedBorderColor = ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_auto_save_switch"),
+                )
+              }
+            }
+          }
+
           // 3. Reset & Delete Last Performance Photo
           Surface(
             shape = RoundedCornerShape(22.dp),
@@ -477,7 +589,7 @@ fun OptionsScreen(
                   Spacer(modifier = Modifier.height(4.dp))
                   Text(
                     text =
-                      "Align Ace of Diamonds inside the green zone & capture → press Volume Down to black out screen → tap black screen for lock screen → enter 4-digit card PIN.",
+                      "Align the blank white card inside the green zone & capture → press Volume Down to black out screen → tap black screen for lock screen → enter 4-digit card PIN.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MutedText,
                   )

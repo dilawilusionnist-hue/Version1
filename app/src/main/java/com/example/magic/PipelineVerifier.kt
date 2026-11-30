@@ -24,21 +24,22 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
 /**
- * Runs the full Ace of Diamonds replacement pipeline across all 52 Bicycle cards on the
- * bundled sample Ace of Diamonds photo, computes structural similarity (SSIM) comparing each
- * composited output card face against the original card asset, and logs any failures.
+ * Runs the full blank-white-card printing pipeline across all 52 Bicycle cards on the
+ * bundled sample blank card photo (`sample_blank_card_photo.jpg`), computes structural similarity
+ * (SSIM) comparing each composited output card face against the source card asset, and verifies
+ * full border coverage and < 3s speed.
  */
 object PipelineVerifier {
 
   private const val TAG = "PipelineVerifier"
-  const val SAMPLE_ASSET_NAME = "sample_ace_photo.jpg"
+  const val SAMPLE_ASSET_NAME = "sample_blank_card_photo.jpg"
 
   data class CardPipelineTestResult(
     val card: PlayingCard,
     val outputFaceThumb: Bitmap,
     val ssim: Double,
     val timings: PipelineTimings,
-    val uncoveredOldRedPixels: Int,
+    val coverageOk: Boolean,
     val passed: Boolean,
   )
 
@@ -80,7 +81,7 @@ object PipelineVerifier {
         bottomRight = PointF2D(quad.bottomRight.x * compositedPhoto.width, quad.bottomRight.y * compositedPhoto.height),
         bottomLeft = PointF2D(quad.bottomLeft.x * compositedPhoto.width, quad.bottomLeft.y * compositedPhoto.height),
       )
-    val outFlatBgr = AceOfDiamondsProcessor.warpRoiToFlat(outBgr, pxQuad, ew, eh)
+    val outFlatBgr = BlankCardProcessor.warpRoiToFlat(outBgr, pxQuad, ew, eh)
     outBgr.release()
 
     val refRgba = Mat(); val refBgr = Mat(); val refResized = Mat()
@@ -148,13 +149,11 @@ object PipelineVerifier {
     Core.subtract(sigma2Sq, mu2Sq, sigma2Sq)
     Core.subtract(sigma12, mu1Mu2, sigma12)
 
-    // t1 = 2 * mu1Mu2 + c1; t2 = 2 * sigma12 + c2
     val t1 = Mat(); val t2 = Mat(); val num = Mat()
     Core.addWeighted(mu1Mu2, 2.0, mu1Mu2, 0.0, c1, t1)
     Core.addWeighted(sigma12, 2.0, sigma12, 0.0, c2, t2)
     Core.multiply(t1, t2, num)
 
-    // t3 = mu1Sq + mu2Sq + c1; t4 = sigma1Sq + sigma2Sq + c2
     val t3 = Mat(); val t4 = Mat(); val den = Mat()
     Core.add(mu1Sq, mu2Sq, t3)
     Core.add(t3, Scalar(c1), t3)
@@ -175,9 +174,9 @@ object PipelineVerifier {
   }
 
   /**
-   * Decodes bundled sample_ace_photo.jpg cleanly at working resolution (~1600px).
+   * Decodes bundled `sample_blank_card_photo.jpg` cleanly at working resolution (~1600px).
    */
-  fun loadSampleAcePhoto(context: Context): Pair<Bitmap, Long> {
+  fun loadSampleBlankCardPhoto(context: Context): Pair<Bitmap, Long> {
     val t0 = System.nanoTime()
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.assets.open(SAMPLE_ASSET_NAME).use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -198,7 +197,7 @@ object PipelineVerifier {
   }
 
   /**
-   * Runs the full replacement pipeline for all 52 cards on sample_ace_photo.jpg.
+   * Runs the full blank-card printing pipeline for all 52 cards on `sample_blank_card_photo.jpg`.
    */
   suspend fun runAll52Verification(
     context: Context,
@@ -207,18 +206,18 @@ object PipelineVerifier {
     val suiteStartNs = System.nanoTime()
     OpenCvInitializer.ensureLoaded()
 
-    val (sampleBmp, decodeMs) = loadSampleAcePhoto(context)
+    val (sampleBmp, decodeMs) = loadSampleBlankCardPhoto(context)
     val guideQuad =
       DetectedCardQuad(
-        topLeft = PointF2D(0.18f, 0.17f),
-        topRight = PointF2D(0.82f, 0.17f),
-        bottomRight = PointF2D(0.82f, 0.84f),
-        bottomLeft = PointF2D(0.18f, 0.84f),
+        topLeft = PointF2D(0.15f, 0.21f),
+        topRight = PointF2D(0.85f, 0.21f),
+        bottomRight = PointF2D(0.85f, 0.79f),
+        bottomLeft = PointF2D(0.15f, 0.79f),
       )
 
     val verifiedTarget =
-      AceOfDiamondsProcessor.locateAndVerify(sampleBmp, guideQuad)
-        ?: AceOfDiamondsProcessor.VerifiedAceTarget(guideQuad, refinedFromContour = false, detectMs = 1L)
+      BlankCardProcessor.locateAndVerify(sampleBmp, guideQuad)
+        ?: BlankCardProcessor.VerifiedBlankCardTarget(guideQuad, refinedFromContour = false, detectMs = 1L)
 
     val cards = Suit.entries.flatMap { suit -> Rank.entries.map { rank -> PlayingCard(suit, rank) } }
     val results = ArrayList<CardPipelineTestResult>(52)
@@ -226,7 +225,7 @@ object PipelineVerifier {
     try {
       cards.forEachIndexed { idx, card ->
         val output =
-          AceOfDiamondsProcessor.renderReplacement(
+          BlankCardProcessor.renderPrintedCard(
             context = context,
             source = sampleBmp,
             target = verifiedTarget,
@@ -241,7 +240,7 @@ object PipelineVerifier {
 
         val passed =
           ssim >= MagicPipelineConstants.SSIM_PASS_THRESHOLD &&
-            output.uncoveredOldRedPixels == 0 &&
+            output.coverageOk &&
             output.timings.totalMs <= MagicPipelineConstants.MAX_PIPELINE_MS
 
         if (!passed) {
@@ -249,7 +248,7 @@ object PipelineVerifier {
             TAG,
             "Card FAILED [${card.assetFileName}]: SSIM=${"%.4f".format(ssim)} " +
               "(min ${MagicPipelineConstants.SSIM_PASS_THRESHOLD}), " +
-              "uncoveredRed=${output.uncoveredOldRedPixels}, totalMs=${output.timings.totalMs}",
+              "coverageOk=${output.coverageOk}, totalMs=${output.timings.totalMs}",
           )
         } else {
           Log.d(
@@ -265,7 +264,7 @@ object PipelineVerifier {
             outputFaceThumb = thumb,
             ssim = ssim,
             timings = output.timings,
-            uncoveredOldRedPixels = output.uncoveredOldRedPixels,
+            coverageOk = output.coverageOk,
             passed = passed,
           ),
         )
@@ -316,7 +315,7 @@ object PipelineVerifier {
         bottomRight = PointF2D(quad.bottomRight.x * compositedPhoto.width, quad.bottomRight.y * compositedPhoto.height),
         bottomLeft = PointF2D(quad.bottomLeft.x * compositedPhoto.width, quad.bottomLeft.y * compositedPhoto.height),
       )
-    val flatBgr = AceOfDiamondsProcessor.warpRoiToFlat(bgr, pxQuad, tw, th)
+    val flatBgr = BlankCardProcessor.warpRoiToFlat(bgr, pxQuad, tw, th)
     bgr.release()
     val flatRgba = Mat()
     Imgproc.cvtColor(flatBgr, flatRgba, Imgproc.COLOR_BGR2RGBA)

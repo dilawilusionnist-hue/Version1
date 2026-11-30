@@ -100,7 +100,8 @@ object CardAssetValidator {
               }
             }
 
-          RawCheck(card, true, w, h, ratioOk, borderOk, borderIssue)
+          val minResOk = w >= MagicPipelineConstants.FLAT_CARD_W && h >= MagicPipelineConstants.FLAT_CARD_H
+          RawCheck(card, true, w, h, ratioOk && minResOk, borderOk, borderIssue)
         } catch (_: Exception) {
           RawCheck(card, false, 0, 0, false, false, "Missing asset $path")
         }
@@ -112,14 +113,16 @@ object CardAssetValidator {
         .groupingBy { it.width to it.height }
         .eachCount()
         .maxByOrNull { it.value }
-        ?.key ?: (1500 to 2100)
+        ?.key ?: (MagicPipelineConstants.FLAT_CARD_W to MagicPipelineConstants.FLAT_CARD_H)
 
     val reports =
       rawChecks.map { raw ->
         val sameSize = raw.exists && raw.width == expectedSize.first && raw.height == expectedSize.second
+        val minResOk = raw.width >= MagicPipelineConstants.FLAT_CARD_W && raw.height >= MagicPipelineConstants.FLAT_CARD_H
         val reason =
           when {
             !raw.exists -> raw.borderIssue ?: "Missing asset"
+            !minResOk -> "Resolution ${raw.width}x${raw.height} below ${MagicPipelineConstants.FLAT_CARD_W}x${MagicPipelineConstants.FLAT_CARD_H}"
             !sameSize -> "Size ${raw.width}x${raw.height} != ${expectedSize.first}x${expectedSize.second}"
             !raw.ratioOk -> "Aspect ratio ${raw.width}x${raw.height} is not 5:7"
             !raw.borderOk -> raw.borderIssue ?: "Ink touches card edge"

@@ -1,15 +1,19 @@
 package com.example.data
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -17,7 +21,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.magic.AceOfDiamondsProcessor
+import com.example.magic.BlankCardProcessor
 import com.example.magic.MagicPipelineConstants
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
@@ -25,7 +29,11 @@ import com.example.model.PlayingCard
 import com.example.model.ProcessingProgressStage
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -47,10 +55,21 @@ class MagicRepository(private val context: Context) {
     val timings: PipelineTimings?,
   )
 
+  data class GallerySaveOutcome(
+    val success: Boolean,
+    val alreadySaved: Boolean = false,
+    val requiresStoragePermission: Boolean = false,
+    val savedDisplayName: String? = null,
+    val savedUri: Uri? = null,
+    val errorMessage: String? = null,
+  )
+
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
   private val pendingCaptureFile: File = File(context.filesDir, "pending_capture.jpg")
-  private val debugPipelineDir: File = File(context.cacheDir, "debug_pipeline").apply { mkdirs() }
+  // Debug pipeline PNGs stay strictly in app-private storage (NEVER public MediaStore gallery)
+  private val debugPipelineDir: File = File(context.filesDir, "debug_pipeline").apply { mkdirs() }
+  private val savedGalleryRecords = ConcurrentHashMap<String, Uri>()
 
   private val _galleryPhotos = MutableStateFlow<List<GalleryPhoto>>(emptyList())
   val galleryPhotos: StateFlow<List<GalleryPhoto>> = _galleryPhotos.asStateFlow()
@@ -67,12 +86,26 @@ class MagicRepository(private val context: Context) {
   val hasRequestedInitialPermissions: Flow<Boolean> =
     context.dataStore.data.map { prefs -> prefs[KEY_INITIAL_PERMS_REQUESTED] ?: false }
 
+  val autoCaptureEnabled: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_AUTO_CAPTURE_ENABLED] ?: false }
+
+  val autoSaveToGallery: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_AUTO_SAVE_TO_GALLERY] ?: true }
+
   init {
     refreshGallerySync()
   }
 
   suspend fun markInitialPermissionsRequested() {
     context.dataStore.edit { prefs -> prefs[KEY_INITIAL_PERMS_REQUESTED] = true }
+  }
+
+  suspend fun setAutoCaptureEnabled(enabled: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_AUTO_CAPTURE_ENABLED] = enabled }
+  }
+
+  suspend fun setAutoSaveToGallery(enabled: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_AUTO_SAVE_TO_GALLERY] = enabled }
   }
 
   suspend fun refreshGallery() = withContext(Dispatchers.IO) { refreshGallerySync() }
@@ -162,7 +195,7 @@ class MagicRepository(private val context: Context) {
     }
 
   suspend fun commitPerformanceReveal(
-    target: AceOfDiamondsProcessor.VerifiedAceTarget,
+    target: BlankCardProcessor.VerifiedBlankCardTarget,
     card: PlayingCard,
     origWidth: Int,
     origHeight: Int,
@@ -186,7 +219,7 @@ class MagicRepository(private val context: Context) {
 
       val output =
         try {
-          AceOfDiamondsProcessor.renderReplacement(
+          BlankCardProcessor.renderPrintedCard(
             context = context,
             source = source,
             target = target,
@@ -221,7 +254,7 @@ class MagicRepository(private val context: Context) {
           val outFile = File(galleryDir, "perf_${now}_$shortId.jpg")
           try {
             FileOutputStream(outFile).use { out ->
-              saveBitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+              saveBitmap.compress(Bitmap.CompressFormat.JPEG, GALLERY_JPEG_QUALITY, out)
             }
           } finally {
             saveBitmap.recycle()
@@ -254,75 +287,137 @@ class MagicRepository(private val context: Context) {
     return BitmapFactory.decodeFile(path, opts)
   }
 
-  suspend fun saveDebugImagesToDevicePictures(): Int =
+  /**
+   * Returns count and app-private path of generated pipeline debug PNGs.
+   * Debug images are NEVER exported to public MediaStore gallery.
+   */
+  suspend fun inspectDebugPipelineFiles(): Pair<Int, String> =
     withContext(Dispatchers.IO) {
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext 0
-      val names =
-        listOf(
-          "detected_quad.png",
-          "geometric_mask.png",
-          "final_result.png",
-        )
-      val stamp = System.currentTimeMillis()
-      val resolver = context.contentResolver
-      var savedCount = 0
-      for (name in names) {
-        val src = File(debugPipelineDir, name)
-        if (!src.exists()) continue
-        val values =
-          ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "debug_${stamp}_$name")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ArcanaDebug")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-          }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: continue
-        try {
-          resolver.openOutputStream(uri)?.use { out ->
-            src.inputStream().use { input -> input.copyTo(out) }
-          }
-          values.clear()
-          values.put(MediaStore.Images.Media.IS_PENDING, 0)
-          resolver.update(uri, values, null, null)
-          savedCount++
-        } catch (_: Exception) {
-          runCatching { resolver.delete(uri, null, null) }
+      val count =
+        MagicPipelineConstants.DEBUG_IMAGE_NAMES.count { name ->
+          File(debugPipelineDir, name).exists()
         }
-      }
-      savedCount
+      count to debugPipelineDir.absolutePath
     }
 
-  suspend fun savePhotoToDevicePictures(filePath: String): Boolean =
+  /**
+   * Saves ONLY the final processed photo into `Pictures/Arcana` as `photo_YYYYMMDD_HHMMSS.jpg`
+   * (JPEG quality 95, full resolution, upright orientation).
+   *
+   * - Android 10+ (API 29+): uses MediaStore + RELATIVE_PATH + IS_PENDING (zero storage permissions).
+   * - Android <= 9 (API <= 28): requires WRITE_EXTERNAL_STORAGE and writes to Pictures/Arcana + MediaScanner.
+   * - Deduplicates by [photoId] so calling Share after Auto-save never creates duplicate gallery entries.
+   */
+  suspend fun savePhotoToDevicePictures(
+    photoId: String,
+    filePath: String,
+    timestampMillis: Long = System.currentTimeMillis(),
+  ): GallerySaveOutcome =
     withContext(Dispatchers.IO) {
+      val existingUri = savedGalleryRecords[photoId]
+      if (existingUri != null) {
+        return@withContext GallerySaveOutcome(
+          success = true,
+          alreadySaved = true,
+          savedUri = existingUri,
+        )
+      }
+
       val sourceFile = File(filePath)
-      if (!sourceFile.exists()) return@withContext false
+      if (!sourceFile.exists()) {
+        return@withContext GallerySaveOutcome(
+          success = false,
+          errorMessage = "Processed photo file not found",
+        )
+      }
+
+      val displayName = formatGalleryFileName(timestampMillis)
+
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val values =
           ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Arcana")
+            put(MediaStore.Images.Media.DATE_TAKEN, timestampMillis)
             put(MediaStore.Images.Media.IS_PENDING, 1)
           }
         val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-          ?: return@withContext false
+        val uri =
+          resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return@withContext GallerySaveOutcome(
+              success = false,
+              errorMessage = "Could not create gallery entry",
+            )
         return@withContext try {
           resolver.openOutputStream(uri)?.use { out ->
             sourceFile.inputStream().use { input -> input.copyTo(out) }
-          }
+          } ?: error("Null output stream from MediaStore")
           values.clear()
           values.put(MediaStore.Images.Media.IS_PENDING, 0)
           resolver.update(uri, values, null, null)
-          true
-        } catch (_: Exception) {
+          savedGalleryRecords[photoId] = uri
+          GallerySaveOutcome(
+            success = true,
+            alreadySaved = false,
+            savedDisplayName = displayName,
+            savedUri = uri,
+          )
+        } catch (e: Exception) {
           runCatching { resolver.delete(uri, null, null) }
-          false
+          GallerySaveOutcome(
+            success = false,
+            errorMessage = "Could not save to gallery: ${e.message ?: "write error"}",
+          )
         }
       } else {
-        false
+        val hasPerm =
+          ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+          return@withContext GallerySaveOutcome(
+            success = false,
+            requiresStoragePermission = true,
+            errorMessage = "Storage permission required to save to gallery",
+          )
+        }
+
+        return@withContext try {
+          @Suppress("DEPRECATION")
+          val picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+          val arcanaDir = File(picturesRoot, "Arcana").apply { mkdirs() }
+          var destFile = File(arcanaDir, displayName)
+          if (destFile.exists()) {
+            val base = displayName.removeSuffix(".jpg")
+            destFile = File(arcanaDir, "${base}_${UUID.randomUUID().toString().take(4)}.jpg")
+          }
+          sourceFile.inputStream().use { input ->
+            FileOutputStream(destFile).use { out -> input.copyTo(out) }
+          }
+          MediaScannerConnection.scanFile(
+            context,
+            arrayOf(destFile.absolutePath),
+            arrayOf("image/jpeg"),
+            null,
+          )
+          val uri = Uri.fromFile(destFile)
+          savedGalleryRecords[photoId] = uri
+          GallerySaveOutcome(
+            success = true,
+            alreadySaved = false,
+            savedDisplayName = destFile.name,
+            savedUri = uri,
+          )
+        } catch (e: Exception) {
+          GallerySaveOutcome(
+            success = false,
+            errorMessage = "Could not save to gallery: ${e.message ?: "write error"}",
+          )
+        }
       }
     }
+
+  fun hasAlreadySavedToGallery(photoId: String): Boolean = savedGalleryRecords.containsKey(photoId)
 
   fun getShareableUri(filePath: String): Uri =
     FileProvider.getUriForFile(
@@ -341,14 +436,18 @@ class MagicRepository(private val context: Context) {
 
       val lastId = lastPerformancePhotoId.first()
       if (lastId != null) {
+        savedGalleryRecords.remove(lastId)
         val target = File(galleryDir, lastId)
         if (target.exists() && target.delete()) {
           deleted = true
         }
       } else {
         val newestPerf = _galleryPhotos.value.firstOrNull { it.isPerformancePhoto }
-        if (newestPerf != null && File(newestPerf.filePath).delete()) {
-          deleted = true
+        if (newestPerf != null) {
+          savedGalleryRecords.remove(newestPerf.id)
+          if (File(newestPerf.filePath).delete()) {
+            deleted = true
+          }
         }
       }
 
@@ -415,10 +514,18 @@ class MagicRepository(private val context: Context) {
   }
 
   companion object {
+    const val GALLERY_JPEG_QUALITY = 95
     private const val ONE_DAY_MS = 86_400_000L
     private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp")
     private val KEY_LOCK_BG_PATH = stringPreferencesKey("lock_bg_path")
     private val KEY_LAST_PERF_ID = stringPreferencesKey("last_performance_photo_id")
     private val KEY_INITIAL_PERMS_REQUESTED = booleanPreferencesKey("initial_perms_requested")
+    private val KEY_AUTO_CAPTURE_ENABLED = booleanPreferencesKey("auto_capture_enabled")
+    private val KEY_AUTO_SAVE_TO_GALLERY = booleanPreferencesKey("auto_save_to_gallery")
+
+    internal fun formatGalleryFileName(timestampMillis: Long): String {
+      val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+      return "photo_${sdf.format(Date(timestampMillis))}.jpg"
+    }
   }
 }

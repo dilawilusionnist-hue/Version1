@@ -1,15 +1,15 @@
 package com.example.magic
 
 /**
- * Single source of truth for all framing guide dimensions, real-time preview thresholds,
- * ROI cropping, illumination map resolution, hand segmentation size, and pipeline tolerances.
+ * Single source of truth for all framing guide dimensions, real-time blank-card preview
+ * thresholds, ROI cropping, illumination map resolution, hand/occluder masking, and tolerances.
  */
 object MagicPipelineConstants {
 
   // Poker card physical ratio (2.5 x 3.5 inches = 5:7)
   const val CARD_ASPECT_RATIO = 5f / 7f
 
-  // Camera guide zone (~70% screen width, exact 5:7 ratio)
+  // Camera guide zone (70% screen width, exact 5:7 ratio)
   const val GUIDE_WIDTH_FRACTION = 0.70f
   const val GUIDE_HEIGHT_MAX_FRACTION = 0.78f
 
@@ -17,10 +17,11 @@ object MagicPipelineConstants {
   const val PREVIEW_ANALYSIS_MAX_DIM = 480
   const val PREVIEW_ANALYSIS_INTERVAL_MS = 105L // ~9.5 fps
   const val READY_HOLD_MS = 300L
+  const val AUTO_CAPTURE_HOLD_MS = 500L
   const val PREVIEW_FLAT_W = 140
   const val PREVIEW_FLAT_H = 196
 
-  // Live preview geometric & optical readiness thresholds
+  // Live preview geometric, uniform blank-white & optical readiness thresholds
   const val MIN_CARD_SIZE_RATIO = 0.90f
   const val MAX_CARD_SIZE_RATIO = 1.05f
   const val MAX_CENTER_OFFSET_X_FRAC = 0.11f
@@ -29,9 +30,16 @@ object MagicPipelineConstants {
   const val MAX_SKEW_DEGREES = 8f
   const val MIN_ASPECT_RATIO = 0.62f
   const val MAX_ASPECT_RATIO = 0.81f
-  const val MIN_LAPLACIAN_STD = 8.5
+  const val MIN_EDGE_SHARPNESS = 0.14
+  const val MIN_LAPLACIAN_STD = 5.5
   const val MIN_SCENE_LUMA = 56.0
   const val MIN_CARD_WHITE_LUMA = 104.0
+  const val MIN_PREVIEW_EDGE_CONTRAST_SUPPORT = 0.28f
+
+  // Blank-card uniformity thresholds (rejects printed faces & textured surfaces)
+  const val BLANK_CARD_MAX_INK_RATIO = 0.032
+  const val BLANK_CARD_MAX_LUMA_STD = 21.0
+  const val BLANK_CARD_MAX_CHROMA_SPREAD = 32.0
 
   // Capture decoding & ROI processing
   const val WORKING_PHOTO_MAX_DIM = 1600
@@ -40,23 +48,36 @@ object MagicPipelineConstants {
   const val VERIFY_FLAT_W = 450
   const val VERIFY_FLAT_H = 630
 
-  // Replacement assets & lighting maps
+  // Printed card ink layer & lighting maps
   const val FLAT_CARD_W = 1500
   const val FLAT_CARD_H = 2100
   const val ILLUMINATION_MAP_W = 64
   const val ILLUMINATION_MAP_H = 90
+  const val ASSET_BORDER_CROP_FRAC = 0.026f
 
-  // Hand segmentation
+  // Hand & occluder segmentation
   const val HAND_SEGMENTER_MAX_DIM = 256
+  const val HAND_LANDMARK_RADIUS_PX = 15f
+  const val HAND_QUAD_PROXIMITY_PX = 15f
+  const val OCCLUDER_LAB_DIST_THRESHOLD = 21.0
+  const val OCCLUDER_GROW_PX = 1
+  const val HAND_MASK_FEATHER_SIGMA = 0.65
 
-  // Final card edge mask, hand proximity, grain & sharpness matching
+  // Finger shadow & card depth realism
+  const val FINGER_SHADOW_BLUR_SIGMA = 7.5
+  const val FINGER_SHADOW_OPACITY = 0.25f
+  const val FINGER_SHADOW_OFFSET_X = 4
+  const val FINGER_SHADOW_OFFSET_Y = 5
+  const val CONTACT_SHADOW_OPACITY = 0.14f
+  const val CONTACT_SHADOW_BLUR_SIGMA = 5.0
+  const val CARD_THICKNESS_EDGE_ALPHA = 0.15f
+
+  // Final card edge mask, grain & sharpness matching
   const val CARD_CORNER_RADIUS_FRACTION = 0.035f
   const val MASK_SUPERSAMPLE = 4
   const val FINAL_MASK_INSET_PX = 1.0f
   const val MASK_FEATHER_SIGMA = 0.65
   const val WHITE_EDGE_EXTEND_PX = 1.0f
-  const val HAND_LANDMARK_RADIUS_PX = 40f
-  const val HAND_MASK_FEATHER_SIGMA = 0.65
   const val PREVIEW_QUAD_SMOOTH_FRAMES = 5
   const val MIN_CORNER_ANGLE_DEG = 78f
   const val MAX_CORNER_ANGLE_DEG = 102f
@@ -64,12 +85,20 @@ object MagicPipelineConstants {
   const val GRAIN_INK_SCALE = 0.40f
   const val GRAIN_MAX_SIGMA = 4.2
   const val UNSHARP_AMOUNT = 0.18
-  const val COVERAGE_DILATE_KERNEL = 7 // radius 3 px around old Ace red ink
-  const val COVERAGE_EXPAND_PX = 2.0f
+  const val INK_EDGE_SOFTNESS_SIGMA = 0.35
 
   // Verification & hard performance targets
   const val SSIM_EVAL_W = 250
   const val SSIM_EVAL_H = 350
   const val SSIM_PASS_THRESHOLD = 0.82
   const val MAX_PIPELINE_MS = 3000L
+
+  // Debug image file names (saved ONLY in app private storage, never MediaStore)
+  val DEBUG_IMAGE_NAMES = listOf(
+    "detected_quad.png",
+    "flat_card.png",
+    "illumination_map.png",
+    "occluder_mask.png",
+    "final_result.png",
+  )
 }

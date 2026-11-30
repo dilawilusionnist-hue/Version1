@@ -126,6 +126,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private val ZoneRed = Color(0xFFEF4444)
@@ -141,12 +142,14 @@ data class CapturedCameraPayload(
 )
 
 /**
- * Manual-capture camera screen with a centered 5:7 RED -> GREEN live feedback zone
- * (70% of screen width), corner brackets, and center diamond circle target.
- * Photos are taken strictly when the user presses the shutter button.
+ * Camera screen with a centered 5:7 RED -> GREEN live feedback zone (70% of screen width),
+ * corner brackets, and small center target circle for aligning the blank white card.
+ * Manual shutter is always usable; when [autoCaptureEnabled] is ON, staying GREEN for 0.5 s
+ * automatically triggers the exact same full-resolution capture path.
  */
 @Composable
 fun CameraScreen(
+  autoCaptureEnabled: Boolean = false,
   onPhotoCaptured: (CapturedCameraPayload) -> Unit,
   onBack: () -> Unit,
 ) {
@@ -225,11 +228,15 @@ fun CameraScreen(
   val readyQuadHistory = remember { ArrayDeque<DetectedCardQuad>(MagicPipelineConstants.PREVIEW_QUAD_SMOOTH_FRAMES + 1) }
   val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
 
-  // Fire ONE subtle haptic click when transitioning from RED -> GREEN
+  // Fire ONE subtle haptic click when transitioning from RED -> GREEN, and handle optional auto-capture (0.5 s)
   var previousGreen by remember { mutableStateOf(false) }
+  var autoCaptureFiredForHold by remember { mutableStateOf(false) }
   LaunchedEffect(isZoneGreen) {
     if (isZoneGreen && !previousGreen) {
       triggerReadyHaptic(context, haptic)
+    }
+    if (!isZoneGreen) {
+      autoCaptureFiredForHold = false
     }
     previousGreen = isZoneGreen
   }
@@ -269,6 +276,79 @@ fun CameraScreen(
   }
 
   LaunchedEffect(flashMode) { imageCapture.flashMode = flashMode }
+
+  val performCapture: () -> Unit = {
+    if (!isCapturing && !isDisposed.get()) {
+      isCapturing = true
+      captureError = null
+      imageCapture.takePicture(
+        cameraExecutor,
+        object : ImageCapture.OnImageCapturedCallback() {
+          override fun onCaptureSuccess(image: ImageProxy) {
+            val decoded =
+              decodeCapturedWorkingBitmap(
+                image = image,
+                mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
+              )
+            image.close()
+
+            val guideQuad =
+              decoded?.let { d ->
+                computeGuideQuadOnBitmap(
+                  bitmapWidth = d.bitmap.width,
+                  bitmapHeight = d.bitmap.height,
+                  viewWidth = viewWidthPxState,
+                  viewHeight = viewHeightPxState,
+                  frameWidth = frameWidthPxState,
+                  frameHeight = frameHeightPxState,
+                )
+              } ?: DetectedCardQuad(
+                topLeft = PointF2D(0.15f, 0.22f),
+                topRight = PointF2D(0.85f, 0.22f),
+                bottomRight = PointF2D(0.85f, 0.78f),
+                bottomLeft = PointF2D(0.15f, 0.78f),
+              )
+
+            mainExecutor.execute {
+              isCapturing = false
+              if (decoded != null) {
+                val averagedPreview = LiveCardAnalyzer.averageQuads(readyQuadHistory.toList())
+                onPhotoCaptured(
+                  CapturedCameraPayload(
+                    workingBitmap = decoded.bitmap,
+                    originalWidth = decoded.originalWidth,
+                    originalHeight = decoded.originalHeight,
+                    decodeMs = decoded.decodeMs,
+                    guideQuad = guideQuad,
+                    previewQuad = averagedPreview,
+                  ),
+                )
+              } else {
+                captureError = "Failed to decode captured photo"
+              }
+            }
+          }
+
+          override fun onError(exception: ImageCaptureException) {
+            mainExecutor.execute {
+              isCapturing = false
+              captureError = "Capture failed, please try again"
+            }
+          }
+        },
+      )
+    }
+  }
+
+  LaunchedEffect(isZoneGreen, autoCaptureEnabled, isCapturing) {
+    if (autoCaptureEnabled && isZoneGreen && !isCapturing && !autoCaptureFiredForHold) {
+      delay(MagicPipelineConstants.AUTO_CAPTURE_HOLD_MS)
+      if (autoCaptureEnabled && isZoneGreen && !isCapturing && !autoCaptureFiredForHold) {
+        autoCaptureFiredForHold = true
+        performCapture()
+      }
+    }
+  }
 
   LaunchedEffect(lensFacing) {
     liveHint = LiveHint.CARD_NOT_DETECTED
@@ -438,7 +518,7 @@ fun CameraScreen(
       drawLine(bracketColor, Offset(left + markLen, bottom), Offset(left, bottom), markStroke, StrokeCap.Round)
       drawLine(bracketColor, Offset(left, bottom), Offset(left, bottom - markLen), markStroke, StrokeCap.Round)
 
-      // Small center target circle where the Ace central diamond goes
+      // Small center target circle for card alignment
       val cx = size.width * 0.5f
       val cy = size.height * 0.5f
       val targetR = frameW * 0.090f
@@ -592,64 +672,7 @@ fun CameraScreen(
             .clip(CircleShape)
             .background(if (isCapturing) ChampagneGold.copy(alpha = 0.7f) else Color.White)
             .clickable(enabled = !isCapturing) {
-              isCapturing = true
-              captureError = null
-              imageCapture.takePicture(
-                cameraExecutor,
-                object : ImageCapture.OnImageCapturedCallback() {
-                  override fun onCaptureSuccess(image: ImageProxy) {
-                    val decoded =
-                      decodeCapturedWorkingBitmap(
-                        image = image,
-                        mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
-                      )
-                    image.close()
-
-                    val guideQuad =
-                      decoded?.let { d ->
-                        computeGuideQuadOnBitmap(
-                          bitmapWidth = d.bitmap.width,
-                          bitmapHeight = d.bitmap.height,
-                          viewWidth = viewWidthPxState,
-                          viewHeight = viewHeightPxState,
-                          frameWidth = frameWidthPxState,
-                          frameHeight = frameHeightPxState,
-                        )
-                      } ?: DetectedCardQuad(
-                        topLeft = PointF2D(0.15f, 0.22f),
-                        topRight = PointF2D(0.85f, 0.22f),
-                        bottomRight = PointF2D(0.85f, 0.78f),
-                        bottomLeft = PointF2D(0.15f, 0.78f),
-                      )
-
-                    mainExecutor.execute {
-                      isCapturing = false
-                      if (decoded != null) {
-                        val averagedPreview = LiveCardAnalyzer.averageQuads(readyQuadHistory.toList())
-                        onPhotoCaptured(
-                          CapturedCameraPayload(
-                            workingBitmap = decoded.bitmap,
-                            originalWidth = decoded.originalWidth,
-                            originalHeight = decoded.originalHeight,
-                            decodeMs = decoded.decodeMs,
-                            guideQuad = guideQuad,
-                            previewQuad = averagedPreview,
-                          ),
-                        )
-                      } else {
-                        captureError = "Failed to decode captured photo"
-                      }
-                    }
-                  }
-
-                  override fun onError(exception: ImageCaptureException) {
-                    mainExecutor.execute {
-                      isCapturing = false
-                      captureError = "Capture failed, please try again"
-                    }
-                  }
-                },
-              )
+              performCapture()
             }
             .testTag("camera_shutter_button"),
         contentAlignment = Alignment.Center,
