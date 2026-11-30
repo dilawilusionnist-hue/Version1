@@ -1,4 +1,7 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 plugins {
   alias(libs.plugins.android.application)
@@ -15,11 +18,17 @@ android {
   defaultConfig {
     val ciVersionCode =
       providers.gradleProperty("appVersionCode").map { it.toIntOrNull() ?: 1 }.getOrElse(1)
+    val ciBuildTime =
+      providers.gradleProperty("appBuildTime").getOrElse(
+        ZonedDateTime.now(ZoneOffset.UTC)
+          .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'")),
+      )
     applicationId = "com.aistudio.arcanatrick.xkmqvr"
     minSdk = 24
     targetSdk = 36
     versionCode = ciVersionCode
     versionName = "1.0.$ciVersionCode"
+    buildConfigField("String", "BUILD_TIME", "\"${ciBuildTime.replace("\"", "")}\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

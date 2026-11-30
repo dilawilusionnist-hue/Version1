@@ -18,11 +18,17 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.AceOfDiamondsProcessor
+import com.example.magic.MagicPipelineConstants
 import com.example.model.GalleryPhoto
+import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
+import com.example.model.ProcessingProgressStage
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +41,11 @@ import kotlinx.coroutines.withContext
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "arcana_prefs")
 
 class MagicRepository(private val context: Context) {
+
+  data class PerformanceCommitResult(
+    val photo: GalleryPhoto?,
+    val timings: PipelineTimings?,
+  )
 
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
@@ -153,47 +164,95 @@ class MagicRepository(private val context: Context) {
   suspend fun commitPerformanceReveal(
     target: AceOfDiamondsProcessor.VerifiedAceTarget,
     card: PlayingCard,
-  ): GalleryPhoto? =
+    origWidth: Int,
+    origHeight: Int,
+    decodeMs: Long,
+    onStageChanged: (ProcessingProgressStage) -> Unit,
+  ): PerformanceCommitResult =
     withContext(Dispatchers.Default) {
-      val source =
+      val (source, actualDecodeMs) =
         if (pendingCaptureFile.exists()) {
-          BitmapFactory.decodeFile(pendingCaptureFile.absolutePath)
+          val t0 = System.nanoTime()
+          val bmp = decodeWorkingFileWithInSample(pendingCaptureFile.absolutePath)
+          val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+          bmp to max(decodeMs, dt)
         } else {
-          null
-        } ?: return@withContext null
+          null to decodeMs
+        }
 
-      val composited =
+      if (source == null) {
+        return@withContext PerformanceCommitResult(photo = null, timings = null)
+      }
+
+      val output =
         try {
           AceOfDiamondsProcessor.renderReplacement(
             context = context,
             source = source,
             target = target,
             chosenCard = card,
+            decodeMs = actualDecodeMs,
+            detectMs = target.detectMs,
+            onStageChanged = onStageChanged,
             debugOutputDir = debugPipelineDir,
           )
         } finally {
           source.recycle()
         }
 
-      withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val shortId = UUID.randomUUID().toString().take(6)
-        val outFile = File(galleryDir, "perf_${now}_$shortId.jpg")
-        try {
-          FileOutputStream(outFile).use { out ->
-            composited.compress(Bitmap.CompressFormat.JPEG, 94, out)
+      val saveTargetMax = min(max(origWidth, origHeight), MagicPipelineConstants.MAX_SAVE_PHOTO_DIM)
+      val workingMax = max(output.resultBitmap.width, output.resultBitmap.height)
+      val saveBitmap =
+        if (saveTargetMax > workingMax + 120) {
+          val scale = saveTargetMax.toFloat() / workingMax.toFloat()
+          val sw = (output.resultBitmap.width * scale).roundToInt().coerceAtLeast(1)
+          val sh = (output.resultBitmap.height * scale).roundToInt().coerceAtLeast(1)
+          Bitmap.createScaledBitmap(output.resultBitmap, sw, sh, true).also {
+            output.resultBitmap.recycle()
           }
-        } finally {
-          composited.recycle()
+        } else {
+          output.resultBitmap
         }
-        if (pendingCaptureFile.exists()) {
-          pendingCaptureFile.delete()
+
+      val savedPhoto =
+        withContext(Dispatchers.IO) {
+          val now = System.currentTimeMillis()
+          val shortId = UUID.randomUUID().toString().take(6)
+          val outFile = File(galleryDir, "perf_${now}_$shortId.jpg")
+          try {
+            FileOutputStream(outFile).use { out ->
+              saveBitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+            }
+          } finally {
+            saveBitmap.recycle()
+          }
+          if (pendingCaptureFile.exists()) {
+            pendingCaptureFile.delete()
+          }
+          context.dataStore.edit { prefs -> prefs[KEY_LAST_PERF_ID] = outFile.name }
+          refreshGallerySync()
+          _galleryPhotos.value.firstOrNull { it.id == outFile.name }
         }
-        context.dataStore.edit { prefs -> prefs[KEY_LAST_PERF_ID] = outFile.name }
-        refreshGallerySync()
-        _galleryPhotos.value.firstOrNull { it.id == outFile.name }
-      }
+
+      PerformanceCommitResult(photo = savedPhoto, timings = output.timings)
     }
+
+  private fun decodeWorkingFileWithInSample(path: String): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sampleSize = 1
+    while (max(bounds.outWidth, bounds.outHeight) / sampleSize >= MagicPipelineConstants.WORKING_PHOTO_MAX_DIM * 2) {
+      sampleSize *= 2
+    }
+    val opts =
+      BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inScaled = false
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+    return BitmapFactory.decodeFile(path, opts)
+  }
 
   suspend fun saveDebugImagesToDevicePictures(): Int =
     withContext(Dispatchers.IO) {
@@ -201,7 +260,6 @@ class MagicRepository(private val context: Context) {
       val names =
         listOf(
           "flat_real_card.png",
-          "ink_mask.png",
           "new_face_warped.png",
           "final_result.png",
         )
@@ -288,7 +346,6 @@ class MagicRepository(private val context: Context) {
           deleted = true
         }
       } else {
-        // Fallback: delete newest performance photo if any exists
         val newestPerf = _galleryPhotos.value.firstOrNull { it.isPerformancePhoto }
         if (newestPerf != null && File(newestPerf.filePath).delete()) {
           deleted = true
@@ -298,26 +355,6 @@ class MagicRepository(private val context: Context) {
       context.dataStore.edit { prefs -> prefs.remove(KEY_LAST_PERF_ID) }
       refreshGallerySync()
       deleted
-    }
-
-  suspend fun deleteGalleryPhoto(photoId: String): Boolean =
-    withContext(Dispatchers.IO) {
-      val target = File(galleryDir, photoId)
-      val deleted = target.exists() && target.delete()
-      val lastId = lastPerformancePhotoId.first()
-      if (lastId == photoId) {
-        context.dataStore.edit { prefs -> prefs.remove(KEY_LAST_PERF_ID) }
-      }
-      refreshGallerySync()
-      deleted
-    }
-
-  suspend fun clearAllGalleryPhotos() =
-    withContext(Dispatchers.IO) {
-      galleryDir.listFiles()?.forEach { it.delete() }
-      if (pendingCaptureFile.exists()) pendingCaptureFile.delete()
-      context.dataStore.edit { prefs -> prefs.remove(KEY_LAST_PERF_ID) }
-      refreshGallerySync()
     }
 
   private fun decodeScaledBitmapFromUri(uri: Uri, maxDim: Int): Bitmap? {

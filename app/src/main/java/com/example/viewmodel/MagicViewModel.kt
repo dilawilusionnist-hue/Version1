@@ -9,10 +9,15 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.data.MagicRepository
 import com.example.magic.AceOfDiamondsProcessor
+import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
-import com.example.model.DetectedCardQuad
+import com.example.magic.PipelineVerifier
 import com.example.model.GalleryPhoto
 import com.example.model.PasscodeParser
+import com.example.model.PipelineTimings
+import com.example.model.PlayingCard
+import com.example.model.ProcessingProgressStage
+import com.example.ui.screens.CapturedCameraPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,25 +46,48 @@ sealed interface AppDestination {
 sealed interface PerformanceStage {
   data object Camera : PerformanceStage
 
-  data object Detecting : PerformanceStage
+  data class Detecting(val progressStage: ProcessingProgressStage = ProcessingProgressStage.DETECTING) :
+    PerformanceStage
 
   data class DetectionFailed(val message: String) : PerformanceStage
 
   data class Armed(
     val captureBitmap: Bitmap,
     val target: AceOfDiamondsProcessor.VerifiedAceTarget,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val decodeMs: Long,
   ) : PerformanceStage
 
-  data class Blackout(val target: AceOfDiamondsProcessor.VerifiedAceTarget) : PerformanceStage
+  data class Blackout(
+    val target: AceOfDiamondsProcessor.VerifiedAceTarget,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val decodeMs: Long,
+  ) : PerformanceStage
 
-  data class FakeLockScreen(val target: AceOfDiamondsProcessor.VerifiedAceTarget) : PerformanceStage
+  data class FakeLockScreen(
+    val target: AceOfDiamondsProcessor.VerifiedAceTarget,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val decodeMs: Long,
+  ) : PerformanceStage
 
-  data object ProcessingReveal : PerformanceStage
+  data class ProcessingReveal(
+    val progressStage: ProcessingProgressStage = ProcessingProgressStage.REPLACING,
+  ) : PerformanceStage
 
-  data class Unlocking(val photo: GalleryPhoto?) : PerformanceStage
+  data class Unlocking(val photo: GalleryPhoto?, val timings: PipelineTimings? = null) : PerformanceStage
 
-  data class Result(val photo: GalleryPhoto) : PerformanceStage
+  data class Result(val photo: GalleryPhoto, val timings: PipelineTimings? = null) : PerformanceStage
 }
+
+data class All52ProgressState(
+  val isRunning: Boolean = false,
+  val completedCount: Int = 0,
+  val currentCard: PlayingCard? = null,
+  val report: PipelineVerifier.All52VerificationReport? = null,
+)
 
 class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -108,8 +136,11 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   val assetValidationSummary: StateFlow<CardAssetValidator.DeckValidationSummary?> =
     _assetValidationSummary.asStateFlow()
 
+  private val _all52TestState = MutableStateFlow(All52ProgressState())
+  val all52TestState: StateFlow<All52ProgressState> = _all52TestState.asStateFlow()
+
   private var isProcessingReveal = false
-  private var didStartupAssetValidation = false
+  private var didStartupPreload = false
 
   val shouldInterceptVolumeDown: Boolean
     get() {
@@ -118,6 +149,17 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         perf.stage is PerformanceStage.Blackout ||
         perf.stage is PerformanceStage.FakeLockScreen
     }
+
+  fun onAppStart() {
+    if (didStartupPreload) return
+    didStartupPreload = true
+    CardAssetLoader.preloadAllInBackground(getApplication())
+    if (BuildConfig.DEBUG) {
+      viewModelScope.launch(Dispatchers.IO) {
+        _assetValidationSummary.value = CardAssetValidator.validateAllInDebug(getApplication())
+      }
+    }
+  }
 
   fun markInitialPermissionsRequested() {
     viewModelScope.launch { repository.markInitialPermissionsRequested() }
@@ -131,15 +173,6 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _destination.value = AppDestination.Performance(PerformanceStage.Camera)
   }
 
-  fun validateCardAssetsOnStartup() {
-    if (!BuildConfig.DEBUG || didStartupAssetValidation) return
-    didStartupAssetValidation = true
-    viewModelScope.launch(Dispatchers.IO) {
-      val summary = CardAssetValidator.validateAllInDebug(getApplication())
-      _assetValidationSummary.value = summary
-    }
-  }
-
   fun openAssetGallery() {
     _statusBanner.value = null
     _destination.value = AppDestination.AssetGallery
@@ -147,6 +180,32 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       viewModelScope.launch(Dispatchers.IO) {
         _assetValidationSummary.value = CardAssetValidator.validateAll(getApplication())
       }
+    }
+    if (_all52TestState.value.report == null && !_all52TestState.value.isRunning) {
+      runAll52PipelineTest()
+    }
+  }
+
+  fun runAll52PipelineTest() {
+    if (_all52TestState.value.isRunning) return
+    _all52TestState.value = All52ProgressState(isRunning = true, completedCount = 0)
+    viewModelScope.launch {
+      val report =
+        PipelineVerifier.runAll52Verification(getApplication()) { completed, card ->
+          _all52TestState.value =
+            _all52TestState.value.copy(
+              isRunning = true,
+              completedCount = completed,
+              currentCard = card,
+            )
+        }
+      _all52TestState.value =
+        All52ProgressState(
+          isRunning = false,
+          completedCount = 52,
+          currentCard = null,
+          report = report,
+        )
     }
   }
 
@@ -178,20 +237,30 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _destination.value = AppDestination.Home
   }
 
-  fun onPhotoCaptured(bitmap: Bitmap, guideQuad: DetectedCardQuad) {
-    _destination.value = AppDestination.Performance(PerformanceStage.Detecting)
+  fun onPhotoCaptured(payload: CapturedCameraPayload) {
+    _destination.value =
+      AppDestination.Performance(PerformanceStage.Detecting(ProcessingProgressStage.DETECTING))
     viewModelScope.launch {
       val verified =
         withContext(Dispatchers.Default) {
-          AceOfDiamondsProcessor.locateAndVerify(bitmap, guideQuad)
+          AceOfDiamondsProcessor.locateAndVerify(payload.workingBitmap, payload.guideQuad)
         }
       if (verified == null) {
-        bitmap.recycle()
+        payload.workingBitmap.recycle()
         val msg = getApplication<Application>().getString(R.string.detection_failed_body)
         _destination.value = AppDestination.Performance(PerformanceStage.DetectionFailed(msg))
       } else {
-        repository.savePendingCapture(bitmap)
-        _destination.value = AppDestination.Performance(PerformanceStage.Armed(bitmap, verified))
+        repository.savePendingCapture(payload.workingBitmap)
+        _destination.value =
+          AppDestination.Performance(
+            PerformanceStage.Armed(
+              captureBitmap = payload.workingBitmap,
+              target = verified,
+              originalWidth = payload.originalWidth,
+              originalHeight = payload.originalHeight,
+              decodeMs = payload.decodeMs,
+            ),
+          )
       }
     }
   }
@@ -209,7 +278,15 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       is PerformanceStage.Armed -> {
         _pinDigits.value = ""
         _showWrongPinText.value = false
-        _destination.value = AppDestination.Performance(PerformanceStage.Blackout(stage.target))
+        _destination.value =
+          AppDestination.Performance(
+            PerformanceStage.Blackout(
+              target = stage.target,
+              originalWidth = stage.originalWidth,
+              originalHeight = stage.originalHeight,
+              decodeMs = stage.decodeMs,
+            ),
+          )
         true
       }
       is PerformanceStage.Blackout,
@@ -224,7 +301,14 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _pinDigits.value = ""
     _showWrongPinText.value = false
     _destination.value =
-      AppDestination.Performance(PerformanceStage.FakeLockScreen(blackout.target))
+      AppDestination.Performance(
+        PerformanceStage.FakeLockScreen(
+          target = blackout.target,
+          originalWidth = blackout.originalWidth,
+          originalHeight = blackout.originalHeight,
+          decodeMs = blackout.decodeMs,
+        ),
+      )
   }
 
   fun onPinDigitPressed(digit: Char) {
@@ -242,7 +326,6 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     if (updated.length == 4) {
       val parsedCard = PasscodeParser.parse(updated)
       if (parsedCard == null) {
-        // Invalid code: behaves identically to a normal wrong PIN
         viewModelScope.launch {
           isProcessingReveal = true
           delay(90)
@@ -253,18 +336,41 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           isProcessingReveal = false
         }
       } else {
-        // Valid card code: composite card & unlock to Result screen
+        // Immediately pre-decode the chosen card on background thread as soon as selected
+        CardAssetLoader.preDecodeCardAsync(getApplication(), parsedCard)
         viewModelScope.launch {
           isProcessingReveal = true
-          delay(90)
-          _destination.value = AppDestination.Performance(PerformanceStage.ProcessingReveal)
-          val createdPhoto = repository.commitPerformanceReveal(lockStage.target, parsedCard)
-          _destination.value = AppDestination.Performance(PerformanceStage.Unlocking(createdPhoto))
-          delay(290)
+          delay(70)
+          _destination.value =
+            AppDestination.Performance(
+              PerformanceStage.ProcessingReveal(ProcessingProgressStage.REPLACING),
+            )
+          val commitResult =
+            repository.commitPerformanceReveal(
+              target = lockStage.target,
+              card = parsedCard,
+              origWidth = lockStage.originalWidth,
+              origHeight = lockStage.originalHeight,
+              decodeMs = lockStage.decodeMs,
+              onStageChanged = { stage ->
+                val cur = _destination.value as? AppDestination.Performance
+                if (cur?.stage is PerformanceStage.ProcessingReveal) {
+                  _destination.value =
+                    AppDestination.Performance(PerformanceStage.ProcessingReveal(stage))
+                }
+              },
+            )
+          _destination.value =
+            AppDestination.Performance(
+              PerformanceStage.Unlocking(commitResult.photo, commitResult.timings),
+            )
+          delay(270)
           _pinDigits.value = ""
           _destination.value =
-            if (createdPhoto != null) {
-              AppDestination.Performance(PerformanceStage.Result(createdPhoto))
+            if (commitResult.photo != null) {
+              AppDestination.Performance(
+                PerformanceStage.Result(commitResult.photo, commitResult.timings),
+              )
             } else {
               AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
             }

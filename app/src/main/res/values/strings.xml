@@ -8,8 +8,6 @@
     <string name="camera_permission_title">Camera Access Required</string>
     <string name="camera_permission_body">Arcana needs camera access to capture photos during your performance.</string>
     <string name="grant_permission">Grant Camera Access</string>
-    <string name="confirm_frame">Confirm</string>
-    <string name="retake_photo">Retake</string>
     <string name="enter_pin">Enter PIN</string>
     <string name="wrong_pin">Wrong PIN</string>
     <string name="gallery_title">Photos</string>
@@ -20,12 +18,12 @@
     <string name="option_add_gallery_desc">Seed older photos so the gallery looks completely natural</string>
     <string name="option_reset_title">Reset &amp; Delete Last Photo</string>
     <string name="option_reset_desc">Remove the most recent performance photo from the app gallery</string>
-    <string name="camera_frame_hint">Place Ace of Diamonds inside the frame</string>
-    <string name="detecting_card_title">Verifying Ace of Diamonds…</string>
-    <string name="detecting_card_subtitle">Aligning corners &amp; analyzing card</string>
+    <string name="detecting_card_title">Detecting</string>
+    <string name="detecting_card_subtitle">Aligning corners &amp; verifying card</string>
     <string name="detection_failed_title">Verification Failed</string>
     <string name="detection_failed_body">Ace of Diamonds not detected, retake</string>
-    <string name="processing_reveal_title">Preparing photo…</string>
+    <string name="stage_replacing_title">Replacing</string>
+    <string name="stage_finishing_title">Finishing</string>
     <string name="action_save_share">Save / Share</string>
     <string name="action_retake">Retake</string>
 </resources>

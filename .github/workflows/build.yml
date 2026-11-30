@@ -52,7 +52,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug -PappVersionCode=${{ github.run_number }} --stacktrace
+        run: ./gradlew assembleDebug -PappVersionCode=${{ github.run_number }} -PappBuildTime="$(date -u +'%Y-%m-%d %H:%M UTC')" --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

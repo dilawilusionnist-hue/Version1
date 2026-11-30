@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,10 +28,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.magic.CardAssetValidator
+import com.example.magic.MagicPipelineConstants
+import com.example.magic.PipelineVerifier
 import com.example.model.DetectedCardQuad
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.MutedText
@@ -58,21 +64,26 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.SilverText
+import com.example.viewmodel.All52ProgressState
 
 /**
- * Hidden 52-card Asset Gallery (triggered via long press on the Home title)
- * so the performer can visually confirm every Bicycle asset is clean, 5:7, and uncut.
+ * Hidden "Test all 52" verification screen (long press on ARCANA title on Home):
+ * Runs the complete Ace of Diamonds replacement pipeline on sample_ace_photo.jpg for all 52
+ * cards, evaluates automatic SSIM against each source Bicycle asset, and displays all 52
+ * composited cards in a grid for visual + automated quality verification.
  */
 @Composable
 fun CardAssetGalleryScreen(
   summary: CardAssetValidator.DeckValidationSummary?,
+  all52State: All52ProgressState,
+  onRerunAll52Test: () -> Unit,
   onBack: () -> Unit,
 ) {
-  var previewReport by remember { mutableStateOf<CardAssetValidator.CardAssetReport?>(null) }
+  var previewItem by remember { mutableStateOf<PipelineVerifier.CardPipelineTestResult?>(null) }
 
   BackHandler {
-    if (previewReport != null) {
-      previewReport = null
+    if (previewItem != null) {
+      previewItem = null
     } else {
       onBack()
     }
@@ -89,10 +100,7 @@ fun CardAssetGalleryScreen(
   ) {
     Column(modifier = Modifier.fillMaxSize()) {
       Row(
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
         IconButton(
@@ -108,40 +116,85 @@ fun CardAssetGalleryScreen(
         Spacer(modifier = Modifier.width(6.dp))
         Column(modifier = Modifier.weight(1f)) {
           Text(
-            text = "Bicycle Deck Assets (52)",
+            text = "Test all 52",
             style = MaterialTheme.typography.titleLarge,
             color = SilverText,
             fontWeight = FontWeight.SemiBold,
           )
-          if (summary != null) {
-            val statusColor = if (summary.allValid) Color(0xFF22C55E) else Color(0xFFF59E0B)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              Icon(
-                imageVector = if (summary.allValid) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
-                contentDescription = null,
-                tint = statusColor,
-                modifier = Modifier.size(14.dp),
-              )
-              Spacer(modifier = Modifier.width(5.dp))
+          val report = all52State.report
+          when {
+            all52State.isRunning -> {
               Text(
-                text =
-                  "${summary.validCount}/${summary.totalCount} verified · " +
-                    "${summary.expectedWidth}×${summary.expectedHeight} (5:7)",
+                text = "Running full pipeline ${all52State.completedCount}/52 (${all52State.currentCard?.assetFileName ?: "…"})",
                 fontSize = 12.sp,
-                color = statusColor,
+                color = ChampagneGold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
             }
+            report != null -> {
+              val statusColor = if (report.allPassed) Color(0xFF22C55E) else Color(0xFFEF4444)
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                  imageVector = if (report.allPassed) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+                  contentDescription = null,
+                  tint = statusColor,
+                  modifier = Modifier.size(14.dp),
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                  text =
+                    "${report.passedCount}/52 passed · min SSIM ${"%.3f".format(report.minSsim)} · " +
+                      "avg ${report.avgCardMs}ms",
+                  fontSize = 12.sp,
+                  color = statusColor,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            summary != null -> {
+              Text(
+                text = "Assets: ${summary.validCount}/${summary.totalCount} (${summary.expectedWidth}×${summary.expectedHeight})",
+                fontSize = 12.sp,
+                color = MutedText,
+              )
+            }
           }
+        }
+        IconButton(
+          onClick = onRerunAll52Test,
+          enabled = !all52State.isRunning,
+          modifier = Modifier.size(48.dp).testTag("test_all_52_rerun_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Refresh,
+            contentDescription = "Rerun Test all 52",
+            tint = if (all52State.isRunning) MutedText else ChampagneGold,
+          )
         }
       }
 
-      if (summary == null) {
+      if (all52State.isRunning) {
+        LinearProgressIndicator(
+          progress = { (all52State.completedCount / 52f).coerceIn(0f, 1f) },
+          color = ChampagneGold,
+          trackColor = ObsidianBorder,
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        )
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          CircularProgressIndicator(color = ChampagneGold)
+          Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator(color = ChampagneGold)
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+              text = "Testing card ${all52State.completedCount}/52…",
+              color = SilverText,
+              fontSize = 14.sp,
+            )
+          }
         }
-      } else {
+      } else if (all52State.report != null) {
+        val report = all52State.report
         LazyVerticalGrid(
           columns = GridCells.Fixed(3),
           contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp, top = 4.dp),
@@ -149,9 +202,12 @@ fun CardAssetGalleryScreen(
           verticalArrangement = Arrangement.spacedBy(12.dp),
           modifier = Modifier.fillMaxSize().testTag("asset_gallery_grid"),
         ) {
-          items(summary.reports, key = { it.card.assetFileName }) { report ->
+          items(report.results, key = { it.card.assetFileName }) { item ->
             val borderColor =
-              if (report.isValid) ObsidianBorder else Color(0xFFEF4444).copy(alpha = 0.85f)
+              if (item.passed) Color(0xFF22C55E).copy(alpha = 0.55f)
+              else Color(0xFFEF4444).copy(alpha = 0.90f)
+            val thumbBitmap = remember(item.card.assetFileName) { item.outputFaceThumb.asImageBitmap() }
+
             Surface(
               shape = RoundedCornerShape(12.dp),
               color = ObsidianCard,
@@ -160,16 +216,16 @@ fun CardAssetGalleryScreen(
                 Modifier
                   .fillMaxWidth()
                   .clip(RoundedCornerShape(12.dp))
-                  .clickable { previewReport = report }
-                  .testTag("asset_card_${report.card.assetFileName}"),
+                  .clickable { previewItem = item }
+                  .testTag("test52_card_${item.card.assetFileName}"),
             ) {
               Column(
                 modifier = Modifier.padding(6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
               ) {
-                AsyncImage(
-                  model = "file:///android_asset/cards/${report.card.assetFileName}",
-                  contentDescription = report.card.label,
+                Image(
+                  bitmap = thumbBitmap,
+                  contentDescription = item.card.label,
                   contentScale = ContentScale.Fit,
                   modifier =
                     Modifier
@@ -185,15 +241,16 @@ fun CardAssetGalleryScreen(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Text(
-                    text = "${report.card.rank.cornerLabel}${report.card.suit.symbol}",
-                    color = if (report.card.suit.isRed) Color(0xFFF87171) else SilverText,
+                    text = "${item.card.rank.cornerLabel}${item.card.suit.symbol}",
+                    color = if (item.card.suit.isRed) Color(0xFFF87171) else SilverText,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                   )
                   Text(
-                    text = if (report.isValid) "${report.width}×${report.height}" else "CUT/ERR",
-                    color = if (report.isValid) MutedText else Color(0xFFEF4444),
+                    text = "S:${"%.2f".format(item.ssim)}",
+                    color = if (item.passed) Color(0xFF22C55E) else Color(0xFFEF4444),
                     fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
                   )
                 }
               }
@@ -203,14 +260,15 @@ fun CardAssetGalleryScreen(
       }
     }
 
-    val activePreview = previewReport
-    if (activePreview != null) {
+    val active = previewItem
+    if (active != null) {
+      val activeImg = remember(active.card.assetFileName) { active.outputFaceThumb.asImageBitmap() }
       Box(
         modifier =
           Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.92f))
-            .clickable { previewReport = null }
+            .clickable { previewItem = null }
             .padding(24.dp),
         contentAlignment = Alignment.Center,
       ) {
@@ -220,23 +278,28 @@ fun CardAssetGalleryScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "${activePreview.card.label} (${activePreview.card.assetFileName})",
+                text = "${active.card.label} (${active.card.assetFileName})",
                 color = SilverText,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 16.sp,
               )
               Text(
                 text =
-                  activePreview.issueReason
-                    ?: "Verified ${activePreview.width}×${activePreview.height} (5:7)",
-                color = if (activePreview.isValid) Color(0xFF22C55E) else Color(0xFFEF4444),
-                fontSize = 13.sp,
+                  "SSIM ${"%.4f".format(active.ssim)} (min ${MagicPipelineConstants.SSIM_PASS_THRESHOLD}) · " +
+                    "uncoveredRed=${active.uncoveredOldRedPixels}",
+                color = if (active.passed) Color(0xFF22C55E) else Color(0xFFEF4444),
+                fontSize = 12.sp,
+              )
+              Text(
+                text = active.timings.formatCompact(),
+                color = MutedText,
+                fontSize = 11.sp,
               )
             }
             IconButton(
-              onClick = { previewReport = null },
+              onClick = { previewItem = null },
               modifier = Modifier.size(48.dp),
             ) {
               Icon(
@@ -246,17 +309,46 @@ fun CardAssetGalleryScreen(
               )
             }
           }
-          Spacer(modifier = Modifier.height(16.dp))
-          AsyncImage(
-            model = "file:///android_asset/cards/${activePreview.card.assetFileName}",
-            contentDescription = activePreview.card.label,
-            contentScale = ContentScale.Fit,
-            modifier =
-              Modifier
-                .fillMaxWidth(0.82f)
-                .aspectRatio(DetectedCardQuad.CARD_ASPECT_RATIO)
-                .clip(RoundedCornerShape(10.dp)),
-          )
+          Spacer(modifier = Modifier.height(14.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Column(
+              modifier = Modifier.weight(1f),
+              horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+              Text("Composited Output", color = MutedText, fontSize = 11.sp)
+              Spacer(modifier = Modifier.height(6.dp))
+              Image(
+                bitmap = activeImg,
+                contentDescription = "Composited ${active.card.label}",
+                contentScale = ContentScale.Fit,
+                modifier =
+                  Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(DetectedCardQuad.CARD_ASPECT_RATIO)
+                    .clip(RoundedCornerShape(8.dp)),
+              )
+            }
+            Column(
+              modifier = Modifier.weight(1f),
+              horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+              Text("Source Asset", color = MutedText, fontSize = 11.sp)
+              Spacer(modifier = Modifier.height(6.dp))
+              AsyncImage(
+                model = "file:///android_asset/cards/${active.card.assetFileName}",
+                contentDescription = "Original ${active.card.label}",
+                contentScale = ContentScale.Fit,
+                modifier =
+                  Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(DetectedCardQuad.CARD_ASPECT_RATIO)
+                    .clip(RoundedCornerShape(8.dp)),
+              )
+            }
+          }
         }
       }
     }

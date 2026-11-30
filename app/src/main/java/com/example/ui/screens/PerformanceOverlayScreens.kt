@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.GalleryPhoto
+import com.example.model.PipelineTimings
+import com.example.model.ProcessingProgressStage
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.ObsidianBg
@@ -73,11 +75,18 @@ import kotlinx.coroutines.delay
 
 @Composable
 fun DetectingCardScreen(
-  title: String = stringResource(R.string.detecting_card_title),
-  subtitle: String = stringResource(R.string.detecting_card_subtitle),
+  progressStage: ProcessingProgressStage,
+  subtitle: String = "",
   onCancel: () -> Unit,
 ) {
   BackHandler { onCancel() }
+
+  val title =
+    when (progressStage) {
+      ProcessingProgressStage.DETECTING -> stringResource(R.string.detecting_card_title)
+      ProcessingProgressStage.REPLACING -> stringResource(R.string.stage_replacing_title)
+      ProcessingProgressStage.FINISHING -> stringResource(R.string.stage_finishing_title)
+    }
 
   Box(
     modifier = Modifier.fillMaxSize().background(ObsidianBg).testTag("detecting_card_screen"),
@@ -98,6 +107,7 @@ fun DetectingCardScreen(
         style = MaterialTheme.typography.titleMedium,
         color = SilverText,
         fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.testTag("processing_stage_label"),
       )
       if (subtitle.isNotBlank()) {
         Spacer(modifier = Modifier.height(6.dp))
@@ -107,6 +117,48 @@ fun DetectingCardScreen(
           color = MutedText,
           textAlign = TextAlign.Center,
         )
+      }
+      Spacer(modifier = Modifier.height(14.dp))
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        for (step in ProcessingProgressStage.entries) {
+          val active = step == progressStage
+          val completed = step.ordinal < progressStage.ordinal
+          Surface(
+            shape = RoundedCornerShape(50),
+            color =
+              when {
+                active -> ChampagneGold.copy(alpha = 0.22f)
+                completed -> Color(0xFF22C55E).copy(alpha = 0.16f)
+                else -> ObsidianCard
+              },
+            border =
+              BorderStroke(
+                width = 1.dp,
+                color =
+                  when {
+                    active -> ChampagneGold
+                    completed -> Color(0xFF22C55E).copy(alpha = 0.65f)
+                    else -> ObsidianBorder
+                  },
+              ),
+          ) {
+            Text(
+              text = step.label,
+              fontSize = 11.sp,
+              fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+              color =
+                when {
+                  active -> ChampagneGold
+                  completed -> Color(0xFF22C55E)
+                  else -> MutedText
+                },
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+          }
+        }
       }
     }
   }
@@ -223,6 +275,7 @@ fun ArmedPhotoScreen(
 @Composable
 fun ResultScreen(
   photo: GalleryPhoto,
+  timings: PipelineTimings?,
   statusMessage: String?,
   onClearStatus: () -> Unit,
   onSaveAndShare: (GalleryPhoto) -> Unit,
@@ -255,7 +308,7 @@ fun ResultScreen(
       modifier =
         Modifier
           .fillMaxSize()
-          .padding(bottom = 84.dp)
+          .padding(bottom = 104.dp)
           .pointerInput(photo.id) {
             detectTapGestures(
               onDoubleTap = {
@@ -332,7 +385,6 @@ fun ResultScreen(
       }
     }
 
-    // Optional feedback toast banner when saved to Pictures
     if (statusMessage != null) {
       Surface(
         shape = RoundedCornerShape(50),
@@ -342,7 +394,7 @@ fun ResultScreen(
           Modifier
             .align(Alignment.BottomCenter)
             .navigationBarsPadding()
-            .padding(bottom = 96.dp),
+            .padding(bottom = 114.dp),
       ) {
         Text(
           text = statusMessage,
@@ -353,69 +405,75 @@ fun ResultScreen(
       }
     }
 
-    // Bottom Result Bar: strictly two clear buttons (Retake and Save / Share)
+    // Bottom Result Bar: timings strip + two clear action buttons (Retake and Save / Share)
     Surface(
       color = Color(0xFF0E0F14).copy(alpha = 0.94f),
       border = BorderStroke(1.dp, ObsidianBorder),
       modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
     ) {
-      Row(
+      Column(
         modifier =
           Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        OutlinedButton(
-          onClick = onRetake,
-          border = BorderStroke(1.dp, ObsidianBorder),
-          shape = RoundedCornerShape(14.dp),
-          modifier =
-            Modifier
-              .weight(1f)
-              .height(52.dp)
-              .testTag("result_retake_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.CameraAlt,
-            contentDescription = null,
-            tint = SilverText,
-            modifier = Modifier.size(19.dp),
-          )
-          Spacer(modifier = Modifier.width(8.dp))
+        if (timings != null) {
           Text(
-            text = stringResource(R.string.action_retake),
-            color = SilverText,
-            fontWeight = FontWeight.Medium,
+            text = timings.formatCompact(),
+            color = MutedText.copy(alpha = 0.78f),
+            fontSize = 10.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(bottom = 8.dp).testTag("result_timings_text"),
           )
         }
-
-        Button(
-          onClick = { onSaveAndShare(photo) },
-          colors =
-            ButtonDefaults.buttonColors(
-              containerColor = ChampagneGold,
-              contentColor = ObsidianBg,
-            ),
-          shape = RoundedCornerShape(14.dp),
-          modifier =
-            Modifier
-              .weight(1.25f)
-              .height(52.dp)
-              .testTag("result_save_share_button"),
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          Icon(
-            imageVector = Icons.Rounded.Share,
-            contentDescription = null,
-            modifier = Modifier.size(19.dp),
-          )
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(
-            text = stringResource(R.string.action_save_share),
-            fontWeight = FontWeight.SemiBold,
-          )
+          OutlinedButton(
+            onClick = onRetake,
+            border = BorderStroke(1.dp, ObsidianBorder),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f).height(52.dp).testTag("result_retake_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.CameraAlt,
+              contentDescription = null,
+              tint = SilverText,
+              modifier = Modifier.size(19.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = stringResource(R.string.action_retake),
+              color = SilverText,
+              fontWeight = FontWeight.Medium,
+            )
+          }
+
+          Button(
+            onClick = { onSaveAndShare(photo) },
+            colors =
+              ButtonDefaults.buttonColors(
+                containerColor = ChampagneGold,
+                contentColor = ObsidianBg,
+              ),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1.25f).height(52.dp).testTag("result_save_share_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Share,
+              contentDescription = null,
+              modifier = Modifier.size(19.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = stringResource(R.string.action_save_share),
+              fontWeight = FontWeight.SemiBold,
+            )
+          }
         }
       }
     }

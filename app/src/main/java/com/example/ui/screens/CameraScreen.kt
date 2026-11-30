@@ -1,14 +1,20 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
+import android.util.Size as AndroidSize
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +24,9 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
@@ -36,8 +45,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -78,9 +89,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -90,9 +104,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.BuildConfig
 import com.example.R
+import com.example.magic.CardAssetLoader
 import com.example.magic.LiveCardAnalyzer
 import com.example.magic.LiveCardAnalyzer.LiveHint
+import com.example.magic.MagicPipelineConstants
+import com.example.magic.MediaPipeHandSegmenter
+import com.example.magic.OpenCvInitializer
 import com.example.model.DetectedCardQuad
 import com.example.model.PointF2D
 import com.example.ui.theme.ChampagneGold
@@ -106,23 +125,35 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val ZoneRed = Color(0xFFEF4444)
 private val ZoneGreen = Color(0xFF22C55E)
 
+data class CapturedCameraPayload(
+  val workingBitmap: Bitmap,
+  val originalWidth: Int,
+  val originalHeight: Int,
+  val decodeMs: Long,
+  val guideQuad: DetectedCardQuad,
+)
+
 /**
- * Manual-capture camera screen with a centered 5:7 RED -> GREEN live feedback zone (~40% width)
- * and a center circle target for the Ace of Diamonds.
- * Photos are taken strictly when the user presses the shutter button (full-resolution capture).
+ * Manual-capture camera screen with a centered 5:7 RED -> GREEN live feedback zone
+ * (70% of screen width), corner brackets, and center diamond circle target.
+ * Photos are taken strictly when the user presses the shutter button.
  */
 @Composable
 fun CameraScreen(
-  onPhotoCaptured: (Bitmap, DetectedCardQuad) -> Unit,
+  onPhotoCaptured: (CapturedCameraPayload) -> Unit,
   onBack: () -> Unit,
 ) {
   BackHandler { onBack() }
 
   val context = LocalContext.current
+  val haptic = LocalHapticFeedback.current
+
   var hasCameraPermission by remember {
     mutableStateOf(
       ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -138,6 +169,12 @@ fun CameraScreen(
   LaunchedEffect(Unit) {
     if (!hasCameraPermission) {
       permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+    // Pre-warm OpenCV, MediaPipe models, and 52 Bicycle assets in background when camera opens
+    withContext(Dispatchers.Default) {
+      OpenCvInitializer.ensureLoaded()
+      CardAssetLoader.preloadAllInBackground(context)
+      MediaPipeHandSegmenter.warmUp(context)
     }
   }
 
@@ -186,19 +223,45 @@ fun CameraScreen(
   val lastAnalyzedMs = remember { AtomicLong(0L) }
   val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
 
+  // Fire ONE subtle haptic click when transitioning from RED -> GREEN
+  var previousGreen by remember { mutableStateOf(false) }
+  LaunchedEffect(isZoneGreen) {
+    if (isZoneGreen && !previousGreen) {
+      triggerReadyHaptic(context, haptic)
+    }
+    previousGreen = isZoneGreen
+  }
+
   val previewView = remember {
     PreviewView(context).apply {
       scaleType = PreviewView.ScaleType.FILL_CENTER
       implementationMode = PreviewView.ImplementationMode.COMPATIBLE
     }
   }
+  val sharedAspectSelector = remember {
+    ResolutionSelector.Builder()
+      .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+      .build()
+  }
   val imageCapture = remember {
     ImageCapture.Builder()
-      .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+      .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+      .setResolutionSelector(sharedAspectSelector)
       .build()
   }
   val imageAnalysis = remember {
+    val analysisRes =
+      ResolutionSelector.Builder()
+        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+        .setResolutionStrategy(
+          ResolutionStrategy(
+            AndroidSize(MagicPipelineConstants.PREVIEW_ANALYSIS_MAX_DIM, MagicPipelineConstants.PREVIEW_ANALYSIS_MAX_DIM),
+            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+          ),
+        )
+        .build()
     ImageAnalysis.Builder()
+      .setResolutionSelector(analysisRes)
       .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
       .build()
   }
@@ -215,7 +278,10 @@ fun CameraScreen(
       {
         val cameraProvider = providerFuture.get()
         val preview =
-          Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+          Preview.Builder()
+            .setResolutionSelector(sharedAspectSelector)
+            .build()
+            .also { it.surfaceProvider = previewView.surfaceProvider }
         val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
 
         imageAnalysis.setAnalyzer(analysisExecutor) { image ->
@@ -225,8 +291,8 @@ fun CameraScreen(
           }
           val now = SystemClock.elapsedRealtime()
           val prev = lastAnalyzedMs.get()
-          // Run ImageAnalysis at ~7 fps (within 5-10 fps)
-          if (now - prev < 135L) {
+          // 8-10 fps real-time preview analysis
+          if (now - prev < MagicPipelineConstants.PREVIEW_ANALYSIS_INTERVAL_MS) {
             image.close()
             return@setAnalyzer
           }
@@ -256,7 +322,7 @@ fun CameraScreen(
               if (readySinceMs == 0L) {
                 readySinceMs = ts
               }
-              isZoneGreen = (ts - readySinceMs) >= 300L
+              isZoneGreen = (ts - readySinceMs) >= MagicPipelineConstants.READY_HOLD_MS
             } else {
               readySinceMs = 0L
               isZoneGreen = false
@@ -292,11 +358,11 @@ fun CameraScreen(
     val viewW = with(density) { maxWidth.toPx() }
     val viewH = with(density) { maxHeight.toPx() }
 
-    // Centered 5:7 guide zone (~40% of screen width)
-    val maxFrameW = viewW * 0.40f
-    val maxFrameH = viewH * 0.48f
-    val frameW = min(maxFrameW, maxFrameH * DetectedCardQuad.CARD_ASPECT_RATIO)
-    val frameH = frameW / DetectedCardQuad.CARD_ASPECT_RATIO
+    // Centered 5:7 guide zone (~70% of screen width)
+    val maxFrameW = viewW * MagicPipelineConstants.GUIDE_WIDTH_FRACTION
+    val maxFrameH = viewH * MagicPipelineConstants.GUIDE_HEIGHT_MAX_FRACTION
+    val frameW = min(maxFrameW, maxFrameH * MagicPipelineConstants.CARD_ASPECT_RATIO)
+    val frameH = frameW / MagicPipelineConstants.CARD_ASPECT_RATIO
 
     viewWidthPxState = viewW
     viewHeightPxState = viewH
@@ -308,29 +374,26 @@ fun CameraScreen(
       modifier = Modifier.fillMaxSize(),
     )
 
-    // Semi-transparent RED -> GREEN card zone + outside scrim + center diamond circle target
+    // Semi-transparent RED -> GREEN card zone + outside scrim + corner marks + center target circle
     Canvas(modifier = Modifier.fillMaxSize().testTag("camera_framing_overlay")) {
       val left = (size.width - frameW) / 2f
       val top = (size.height - frameH) / 2f
-      val cornerRadiusPx = frameW * 0.068f
+      val right = left + frameW
+      val bottom = top + frameH
+      val cornerRadiusPx = frameW * 0.056f
       val cr = CornerRadius(cornerRadiusPx, cornerRadiusPx)
 
       val scrimPath =
         Path().apply {
           fillType = PathFillType.EvenOdd
           addRect(Rect(Offset.Zero, size))
-          addRoundRect(
-            RoundRect(
-              rect = Rect(left, top, left + frameW, top + frameH),
-              cornerRadius = cr,
-            ),
-          )
+          addRoundRect(RoundRect(rect = Rect(left, top, right, bottom), cornerRadius = cr))
         }
       drawPath(path = scrimPath, color = Color.Black.copy(alpha = 0.42f))
 
       // Semi-transparent card zone fill
       drawRoundRect(
-        color = zoneColor.copy(alpha = if (isZoneGreen) 0.14f else 0.16f),
+        color = zoneColor.copy(alpha = if (isZoneGreen) 0.14f else 0.15f),
         topLeft = Offset(left, top),
         size = Size(frameW, frameH),
         cornerRadius = cr,
@@ -338,49 +401,63 @@ fun CameraScreen(
 
       // Thin rounded border
       drawRoundRect(
-        color = zoneColor.copy(alpha = 0.92f),
+        color = zoneColor.copy(alpha = 0.90f),
         topLeft = Offset(left, top),
         size = Size(frameW, frameH),
         cornerRadius = cr,
-        style = Stroke(width = 2.dp.toPx()),
+        style = Stroke(width = 1.8.dp.toPx()),
       )
 
-      // Small circle target on zone center (align with central diamond of Ace of Diamonds)
+      // 4 crisp corner bracket marks
+      val markLen = frameW * 0.09f
+      val markStroke = 3.2.dp.toPx()
+      val bracketColor = zoneColor
+      // Top-Left
+      drawLine(bracketColor, Offset(left, top + markLen), Offset(left, top), markStroke, StrokeCap.Round)
+      drawLine(bracketColor, Offset(left, top), Offset(left + markLen, top), markStroke, StrokeCap.Round)
+      // Top-Right
+      drawLine(bracketColor, Offset(right - markLen, top), Offset(right, top), markStroke, StrokeCap.Round)
+      drawLine(bracketColor, Offset(right, top), Offset(right, top + markLen), markStroke, StrokeCap.Round)
+      // Bottom-Right
+      drawLine(bracketColor, Offset(right, bottom - markLen), Offset(right, bottom), markStroke, StrokeCap.Round)
+      drawLine(bracketColor, Offset(right, bottom), Offset(right - markLen, bottom), markStroke, StrokeCap.Round)
+      // Bottom-Left
+      drawLine(bracketColor, Offset(left + markLen, bottom), Offset(left, bottom), markStroke, StrokeCap.Round)
+      drawLine(bracketColor, Offset(left, bottom), Offset(left, bottom - markLen), markStroke, StrokeCap.Round)
+
+      // Small center target circle where the Ace central diamond goes
       val cx = size.width * 0.5f
       val cy = size.height * 0.5f
-      val targetR = frameW * 0.105f
+      val targetR = frameW * 0.090f
+      drawCircle(color = zoneColor.copy(alpha = 0.18f), radius = targetR, center = Offset(cx, cy))
       drawCircle(
-        color = zoneColor.copy(alpha = 0.22f),
-        radius = targetR,
-        center = Offset(cx, cy),
-      )
-      drawCircle(
-        color = zoneColor.copy(alpha = 0.90f),
+        color = zoneColor.copy(alpha = 0.92f),
         radius = targetR,
         center = Offset(cx, cy),
         style = Stroke(width = 1.6.dp.toPx()),
       )
-      drawCircle(
-        color = zoneColor.copy(alpha = 0.90f),
-        radius = 2.5.dp.toPx(),
-        center = Offset(cx, cy),
-      )
+      drawCircle(color = zoneColor.copy(alpha = 0.92f), radius = 2.5.dp.toPx(), center = Offset(cx, cy))
     }
 
     // Live hint pill above the centered 5:7 zone
-    val hintText = if (isZoneGreen) "Ready" else if (liveHint == LiveHint.READY) "Hold steady..." else liveHint.text
+    val hintText =
+      when {
+        isZoneGreen -> "Ready"
+        liveHint == LiveHint.READY -> "Hold steady..."
+        else -> liveHint.text
+      }
     val hintOffsetTopDp = with(density) { ((viewH - frameH) / 2f).toDp() } - 48.dp
     Box(
       modifier =
         Modifier
           .fillMaxWidth()
-          .padding(top = hintOffsetTopDp.coerceAtLeast(80.dp)),
+          .padding(top = hintOffsetTopDp.coerceAtLeast(72.dp)),
       contentAlignment = Alignment.Center,
     ) {
       Surface(
         shape = RoundedCornerShape(50),
         color = Color.Black.copy(alpha = 0.68f),
-        border = BorderStroke(width = 1.dp, color = zoneColor.copy(alpha = 0.78f)),
+        border = BorderStroke(1.dp, zoneColor.copy(alpha = 0.78f)),
       ) {
         Text(
           text = hintText,
@@ -400,15 +477,13 @@ fun CameraScreen(
       modifier =
         Modifier
           .fillMaxWidth()
+          .statusBarsPadding()
           .align(Alignment.TopCenter)
-          .padding(horizontal = 20.dp, vertical = 24.dp),
+          .padding(horizontal = 20.dp, vertical = 14.dp),
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Surface(
-        shape = CircleShape,
-        color = Color.Black.copy(alpha = 0.55f),
-      ) {
+      Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.55f)) {
         IconButton(
           onClick = onBack,
           modifier = Modifier.size(48.dp).testTag("camera_back_button"),
@@ -422,10 +497,7 @@ fun CameraScreen(
       }
 
       Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Surface(
-          shape = CircleShape,
-          color = Color.Black.copy(alpha = 0.55f),
-        ) {
+        Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.55f)) {
           IconButton(
             onClick = {
               flashMode =
@@ -450,10 +522,7 @@ fun CameraScreen(
           }
         }
 
-        Surface(
-          shape = CircleShape,
-          color = Color.Black.copy(alpha = 0.55f),
-        ) {
+        Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.55f)) {
           IconButton(
             onClick = {
               lensFacing =
@@ -490,14 +559,15 @@ fun CameraScreen(
       }
     }
 
-    // Bottom shutter button (always usable, manual capture ONLY, full-res processing)
-    Box(
+    // Bottom shutter button + subtle build/version stamp
+    Column(
       modifier =
         Modifier
           .fillMaxWidth()
+          .navigationBarsPadding()
           .align(Alignment.BottomCenter)
-          .padding(bottom = 36.dp),
-      contentAlignment = Alignment.Center,
+          .padding(bottom = 12.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
     ) {
       Box(
         modifier =
@@ -515,34 +585,42 @@ fun CameraScreen(
                 cameraExecutor,
                 object : ImageCapture.OnImageCapturedCallback() {
                   override fun onCaptureSuccess(image: ImageProxy) {
-                    val bitmap =
-                      imageProxyToBitmap(
-                        image,
+                    val decoded =
+                      decodeCapturedWorkingBitmap(
+                        image = image,
                         mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
                       )
                     image.close()
 
                     val guideQuad =
-                      bitmap?.let { bmp ->
+                      decoded?.let { d ->
                         computeGuideQuadOnBitmap(
-                          bitmapWidth = bmp.width,
-                          bitmapHeight = bmp.height,
+                          bitmapWidth = d.bitmap.width,
+                          bitmapHeight = d.bitmap.height,
                           viewWidth = viewWidthPxState,
                           viewHeight = viewHeightPxState,
                           frameWidth = frameWidthPxState,
                           frameHeight = frameHeightPxState,
                         )
                       } ?: DetectedCardQuad(
-                        topLeft = PointF2D(0.30f, 0.25f),
-                        topRight = PointF2D(0.70f, 0.25f),
-                        bottomRight = PointF2D(0.70f, 0.75f),
-                        bottomLeft = PointF2D(0.30f, 0.75f),
+                        topLeft = PointF2D(0.15f, 0.22f),
+                        topRight = PointF2D(0.85f, 0.22f),
+                        bottomRight = PointF2D(0.85f, 0.78f),
+                        bottomLeft = PointF2D(0.15f, 0.78f),
                       )
 
                     mainExecutor.execute {
                       isCapturing = false
-                      if (bitmap != null) {
-                        onPhotoCaptured(bitmap, guideQuad)
+                      if (decoded != null) {
+                        onPhotoCaptured(
+                          CapturedCameraPayload(
+                            workingBitmap = decoded.bitmap,
+                            originalWidth = decoded.originalWidth,
+                            originalHeight = decoded.originalHeight,
+                            decodeMs = decoded.decodeMs,
+                            guideQuad = guideQuad,
+                          ),
+                        )
                       } else {
                         captureError = "Failed to decode captured photo"
                       }
@@ -569,14 +647,53 @@ fun CameraScreen(
           )
         }
       }
+
+      Spacer(modifier = Modifier.height(10.dp))
+
+      // Subtle version stamp at the bottom of the camera screen
+      Text(
+        text = "v${BuildConfig.VERSION_NAME} build ${BuildConfig.VERSION_CODE} ${BuildConfig.BUILD_TIME}",
+        color = Color.White.copy(alpha = 0.58f),
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Normal,
+        modifier = Modifier.testTag("camera_version_stamp"),
+      )
     }
   }
 }
 
-/**
- * Maps the centered 5:7 screen guide rectangle into exact normalized [0..1] bitmap coordinates
- * under PreviewView.ScaleType.FILL_CENTER.
- */
+private fun triggerReadyHaptic(
+  context: Context,
+  haptic: androidx.compose.ui.hapticfeedback.HapticFeedback,
+) {
+  val performed =
+    runCatching {
+      val vibrator =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+          vm?.defaultVibrator
+        } else {
+          @Suppress("DEPRECATION")
+          context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+      if (vibrator != null && vibrator.hasVibrator()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          vibrator.vibrate(VibrationEffect.createOneShot(28L, VibrationEffect.DEFAULT_AMPLITUDE))
+        } else {
+          @Suppress("DEPRECATION")
+          vibrator.vibrate(28L)
+        }
+        true
+      } else {
+        false
+      }
+    }.getOrDefault(false)
+
+  if (!performed) {
+    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+  }
+}
+
 private fun computeGuideQuadOnBitmap(
   bitmapWidth: Int,
   bitmapHeight: Int,
@@ -590,8 +707,8 @@ private fun computeGuideQuadOnBitmap(
   val vw = viewWidth.coerceAtLeast(1f)
   val vh = viewHeight.coerceAtLeast(1f)
   val fillScale = max(vw / bmpW, vh / bmpH)
-  val normW = ((frameWidth / fillScale) / bmpW).coerceIn(0.15f, 0.90f)
-  val normH = ((frameHeight / fillScale) / bmpH).coerceIn(0.15f, 0.90f)
+  val normW = ((frameWidth / fillScale) / bmpW).coerceIn(0.15f, 0.94f)
+  val normH = ((frameHeight / fillScale) / bmpH).coerceIn(0.15f, 0.94f)
   val left = (0.5f - normW * 0.5f).coerceIn(0f, 1f)
   val right = (0.5f + normW * 0.5f).coerceIn(0f, 1f)
   val top = (0.5f - normH * 0.5f).coerceIn(0f, 1f)
@@ -673,24 +790,54 @@ private fun CameraPermissionFallback(
   }
 }
 
+private data class DecodedWorkingPhoto(
+  val bitmap: Bitmap,
+  val originalWidth: Int,
+  val originalHeight: Int,
+  val decodeMs: Long,
+)
+
 /**
- * Decodes full-resolution ImageCapture JPEG (capped at 4096px longest side only to prevent OOM
- * on extreme 50MP+ binned sensors while preserving native camera sharpness).
+ * Decodes the captured JPEG using BitmapFactory.Options.inSampleSize to ~1600 px on the long
+ * side for sub-second processing, while preserving oriented original pixel bounds for save-time
+ * upscaling if needed.
  */
-private fun imageProxyToBitmap(image: ImageProxy, mirror: Boolean): Bitmap? {
+private fun decodeCapturedWorkingBitmap(image: ImageProxy, mirror: Boolean): DecodedWorkingPhoto? {
+  val t0 = System.nanoTime()
   val buffer = image.planes[0].buffer
   val bytes = ByteArray(buffer.remaining())
   buffer.get(bytes)
-  val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
 
-  val rotation = image.imageInfo.rotationDegrees.toFloat()
+  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+  BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+  if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+  val rotation = image.imageInfo.rotationDegrees
+  val swapDims = rotation == 90 || rotation == 270
+  val origW = if (swapDims) bounds.outHeight else bounds.outWidth
+  val origH = if (swapDims) bounds.outWidth else bounds.outHeight
+
+  val targetMax = MagicPipelineConstants.WORKING_PHOTO_MAX_DIM
+  var sampleSize = 1
+  while (max(bounds.outWidth, bounds.outHeight) / sampleSize >= targetMax * 2) {
+    sampleSize *= 2
+  }
+
+  val decodeOpts =
+    BitmapFactory.Options().apply {
+      inSampleSize = sampleSize
+      inScaled = false
+      inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+  val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+
   val matrix = Matrix().apply {
-    if (rotation != 0f) postRotate(rotation)
+    if (rotation != 0) postRotate(rotation.toFloat())
     if (mirror) postScale(-1f, 1f)
   }
 
   val oriented =
-    if (rotation != 0f || mirror) {
+    if (rotation != 0 || mirror) {
       val transformed = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
       if (transformed != raw) raw.recycle()
       transformed
@@ -698,16 +845,19 @@ private fun imageProxyToBitmap(image: ImageProxy, mirror: Boolean): Bitmap? {
       raw
     }
 
-  val maxDim = 4096
-  val longest = maxOf(oriented.width, oriented.height)
-  return if (longest > maxDim) {
-    val scale = maxDim.toFloat() / longest.toFloat()
-    val w = (oriented.width * scale).toInt().coerceAtLeast(1)
-    val h = (oriented.height * scale).toInt().coerceAtLeast(1)
-    val scaled = Bitmap.createScaledBitmap(oriented, w, h, true)
-    if (scaled != oriented) oriented.recycle()
-    scaled
-  } else {
-    oriented
-  }
+  val longest = max(oriented.width, oriented.height)
+  val working =
+    if (longest > targetMax + 120) {
+      val scale = targetMax.toFloat() / longest.toFloat()
+      val w = (oriented.width * scale).toInt().coerceAtLeast(1)
+      val h = (oriented.height * scale).toInt().coerceAtLeast(1)
+      val scaled = Bitmap.createScaledBitmap(oriented, w, h, true)
+      if (scaled != oriented) oriented.recycle()
+      scaled
+    } else {
+      oriented
+    }
+
+  val decodeMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+  return DecodedWorkingPhoto(working, origW, origH, decodeMs)
 }

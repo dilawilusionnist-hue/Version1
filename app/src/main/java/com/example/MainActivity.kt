@@ -3,7 +3,6 @@ package com.example
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.view.KeyEvent
@@ -25,17 +24,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.ui.screens.ArmedPhotoScreen
 import com.example.ui.screens.BlackoutScreen
 import com.example.ui.screens.CameraScreen
+import com.example.ui.screens.CapturedCameraPayload
 import com.example.ui.screens.CardAssetGalleryScreen
 import com.example.ui.screens.DetectingCardScreen
 import com.example.ui.screens.DetectionFailedScreen
@@ -61,7 +59,7 @@ class MainActivity : ComponentActivity() {
       navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
     )
     WindowCompat.setDecorFitsSystemWindows(window, false)
-    viewModel.validateCardAssetsOnStartup()
+    viewModel.onAppStart()
 
     setContent {
       ArcanaTheme {
@@ -80,7 +78,6 @@ class MainActivity : ComponentActivity() {
       if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
         viewModel.onVolumeDownPressed()
       }
-      // Consume both ACTION_DOWN and ACTION_UP so the system volume UI never appears
       return true
     }
     return super.dispatchKeyEvent(event)
@@ -117,8 +114,8 @@ private fun ArcanaAppRoot(
   val showWrongPinText by viewModel.showWrongPinText.collectAsStateWithLifecycle()
   val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
   val assetValidationSummary by viewModel.assetValidationSummary.collectAsStateWithLifecycle()
+  val all52State by viewModel.all52TestState.collectAsStateWithLifecycle()
 
-  // Request camera permission cleanly on first launch
   val cameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
       viewModel.markInitialPermissionsRequested()
@@ -162,6 +159,8 @@ private fun ArcanaAppRoot(
       is AppDestination.AssetGallery -> {
         CardAssetGalleryScreen(
           summary = assetValidationSummary,
+          all52State = all52State,
+          onRerunAll52Test = { viewModel.runAll52PipelineTest() },
           onBack = { viewModel.navigateHome() },
         )
       }
@@ -202,7 +201,7 @@ private fun ArcanaAppRoot(
           showWrongPinText = showWrongPinText,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
-          onPhotoCaptured = { bmp, guideQuad -> viewModel.onPhotoCaptured(bmp, guideQuad) },
+          onPhotoCaptured = { payload -> viewModel.onPhotoCaptured(payload) },
           onRetake = { viewModel.retakePhoto() },
           onBlackScreenTap = { viewModel.onBlackScreenTapped() },
           onPinDigitPress = { digit -> viewModel.onPinDigitPressed(digit) },
@@ -237,7 +236,7 @@ private fun PerformanceFlowHost(
   showWrongPinText: Boolean,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
-  onPhotoCaptured: (Bitmap, DetectedCardQuad) -> Unit,
+  onPhotoCaptured: (CapturedCameraPayload) -> Unit,
   onRetake: () -> Unit,
   onBlackScreenTap: () -> Unit,
   onPinDigitPress: (Char) -> Unit,
@@ -257,7 +256,10 @@ private fun PerformanceFlowHost(
       }
 
       is PerformanceStage.Detecting -> {
-        DetectingCardScreen(onCancel = onRetake)
+        DetectingCardScreen(
+          progressStage = stage.progressStage,
+          onCancel = onRetake,
+        )
       }
 
       is PerformanceStage.DetectionFailed -> {
@@ -283,12 +285,13 @@ private fun PerformanceFlowHost(
       is PerformanceStage.ProcessingReveal,
       is PerformanceStage.Unlocking -> {
         val unlocking = stage is PerformanceStage.Unlocking
-        val processing = stage is PerformanceStage.ProcessingReveal
+        val processing = stage as? PerformanceStage.ProcessingReveal
         if (unlocking) {
           val unlockPhoto = stage.photo
           if (unlockPhoto != null) {
             ResultScreen(
               photo = unlockPhoto,
+              timings = stage.timings,
               statusMessage = statusBanner,
               onClearStatus = onClearStatusBanner,
               onSaveAndShare = onSaveAndShare,
@@ -316,10 +319,9 @@ private fun PerformanceFlowHost(
           onDigitPress = onPinDigitPress,
           onBackspace = onPinBackspace,
         )
-        if (processing) {
+        if (processing != null) {
           DetectingCardScreen(
-            title = stringResource(R.string.processing_reveal_title),
-            subtitle = "",
+            progressStage = processing.progressStage,
             onCancel = {},
           )
         }
@@ -328,6 +330,7 @@ private fun PerformanceFlowHost(
       is PerformanceStage.Result -> {
         ResultScreen(
           photo = stage.photo,
+          timings = stage.timings,
           statusMessage = statusBanner,
           onClearStatus = onClearStatusBanner,
           onSaveAndShare = onSaveAndShare,
