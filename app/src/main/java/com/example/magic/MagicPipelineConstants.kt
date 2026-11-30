@@ -49,9 +49,13 @@ object MagicPipelineConstants {
   // Hand segmentation
   const val HAND_SEGMENTER_MAX_DIM = 256
 
-  // Final card edge mask & coverage verification
-  const val FINAL_MASK_INSET_PX = 1.5f
-  const val FINAL_MASK_FEATHER_SIGMA = 0.85
+  // Final card edge mask, border cleanup, hand feather, grain & sharpness matching
+  const val FINAL_MASK_INSET_PX = 1.0f
+  const val BORDER_INPAINT_RING_PX = 2
+  const val HAND_MASK_FEATHER_SIGMA = 0.65
+  const val GRAIN_INK_SCALE = 0.40f
+  const val GRAIN_MAX_SIGMA = 4.2
+  const val UNSHARP_AMOUNT = 0.18
   const val COVERAGE_DILATE_KERNEL = 7 // radius 3 px around old Ace red ink
   const val COVERAGE_EXPAND_PX = 2.0f
 
@@ -59,5 +63,5 @@ object MagicPipelineConstants {
   const val SSIM_EVAL_W = 250
   const val SSIM_EVAL_H = 350
   const val SSIM_PASS_THRESHOLD = 0.82
-  const val MAX_PIPELINE_MS = 5000L
+  const val MAX_PIPELINE_MS = 3000L
 }

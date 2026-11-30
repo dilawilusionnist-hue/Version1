@@ -2,7 +2,9 @@ package com.example.magic
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
 import com.example.model.DetectedCardQuad
@@ -13,14 +15,17 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
+import java.util.concurrent.CompletableFuture
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
-import org.opencv.android.Utils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
 import org.opencv.core.Point
 import org.opencv.core.Scalar
 import org.opencv.core.Size
@@ -28,8 +33,9 @@ import org.opencv.imgproc.Imgproc
 
 /**
  * Segments fingers and thumb overlapping the playing card using pre-warmed cached MediaPipe
- * HandLandmarker + ImageSegmenter singletons at ~256 px inside the card ROI, refined with local
- * adaptive skin segmentation so fingers stay crisply on top while finger shadows stay on paper.
+ * HandLandmarker + ImageSegmenter singletons run in parallel at ~256 px inside the card ROI.
+ * Produces a near-binary full-ROI alpha byte mask with a tight 1 px edge feather and hole-filled
+ * fingernail tips so no semi-transparent pale strip appears near the thumb.
  */
 object MediaPipeHandSegmenter {
 
@@ -38,9 +44,27 @@ object MediaPipeHandSegmenter {
   private const val MODEL_SEGMENTER = "models/selfie_multiclass_256x256.tflite"
 
   data class HandMaskResult(
-    val maskBitmap: Bitmap,
+    val alphaMask: ByteArray,
+    val width: Int,
+    val height: Int,
     val cropRect: Rect,
-  )
+  ) {
+    override fun equals(other: Any?): Boolean =
+      this === other ||
+        (other is HandMaskResult &&
+          width == other.width &&
+          height == other.height &&
+          cropRect == other.cropRect &&
+          alphaMask.contentEquals(other.alphaMask))
+
+    override fun hashCode(): Int {
+      var result = alphaMask.contentHashCode()
+      result = 31 * result + width
+      result = 31 * result + height
+      result = 31 * result + cropRect.hashCode()
+      return result
+    }
+  }
 
   private val HAND_BONES =
     arrayOf(
@@ -147,14 +171,22 @@ object MediaPipeHandSegmenter {
     val mw = (roiW * scale).roundToInt().coerceAtLeast(48)
     val mh = (roiH * scale).roundToInt().coerceAtLeast(48)
 
-    val roiBitmap = Bitmap.createBitmap(photo, cropRect.left, cropRect.top, roiW, roiH)
-    val workBitmap = Bitmap.createScaledBitmap(roiBitmap, mw, mh, true)
-    roiBitmap.recycle()
+    // Draw ROI directly into compact 256px workBitmap (avoids allocating an intermediate full-ROI Bitmap)
+    val workBitmap = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888)
+    Canvas(workBitmap).drawBitmap(
+      photo,
+      cropRect,
+      Rect(0, 0, mw, mh),
+      Paint(Paint.FILTER_BITMAP_FLAG),
+    )
 
     try {
       val mpImage = BitmapImageBuilder(workBitmap).build()
-      val segSkinMap = runMediaPipeSkinSegmenter(context, mpImage, mw, mh)
-      val landmarkMask = runMediaPipeHandLandmarker(context, mpImage, mw, mh)
+      val bgExecutor = Dispatchers.Default.asExecutor()
+      val segFuture = CompletableFuture.supplyAsync({ runMediaPipeSkinSegmenter(context, mpImage, mw, mh) }, bgExecutor)
+      val lmFuture = CompletableFuture.supplyAsync({ runMediaPipeHandLandmarker(context, mpImage, mw, mh) }, bgExecutor)
+      val segSkinMap = segFuture.join()
+      val landmarkMask = lmFuture.join()
 
       fun toWork(p: PointF2D): PointF2D =
         PointF2D(
@@ -240,23 +272,25 @@ object MediaPipeHandSegmenter {
         val g = Color.green(c)
         val b = Color.blue(c)
 
-        val neutralWhiteCard = abs(r - g) < 13 && abs(g - b) < 13 && yArr[idx] > 158f
+        val segProb = segSkinMap?.get(idx) ?: 0f
+        val inSkeleton = landmarkMask?.get(idx) == true
+
+        // Do not reject bright fingernail tips inside hand skeleton / high-confidence hand mask
+        val neutralWhiteCard = abs(r - g) < 12 && abs(g - b) < 12 && yArr[idx] > 162f
         val vividCardRedInk = (r - g) > 58 && (r - b) > 58 && g < 110 && b < 110
-        if (neutralWhiteCard || vividCardRedInk) continue
+        if (vividCardRedInk) continue
+        if (neutralWhiteCard && !inSkeleton && segProb < 0.56f) continue
 
         val dCb = cbArr[idx] - meanCb
         val dCr = crArr[idx] - meanCr
         val dY = abs(yArr[idx] - meanY)
         val chromaDist = sqrt(dCb * dCb + dCr * dCr)
 
-        val segProb = segSkinMap?.get(idx) ?: 0f
-        val inSkeleton = landmarkMask?.get(idx) == true
-
         val mpSupport =
-          (segProb >= 0.42f && (broadSkin[idx] || chromaDist < 22f)) ||
-            (inSkeleton && (broadSkin[idx] || (hasLocalStats && chromaDist < 19f && dY < 68f && r > b)))
+          (segProb >= 0.45f && (broadSkin[idx] || chromaDist < 20f)) ||
+            (inSkeleton && (broadSkin[idx] || (hasLocalStats && chromaDist < 19f && dY < 68f && r >= b)))
         val fallbackSkin =
-          broadSkin[idx] || (hasLocalStats && chromaDist < 16f && dY < 62f && r > b)
+          broadSkin[idx] || (hasLocalStats && chromaDist < 15f && dY < 60f && r > b)
 
         skinCandidate[idx] = mpSupport || (landmarkMask == null && fallbackSkin) || (!insideCard[idx] && fallbackSkin)
       }
@@ -304,28 +338,43 @@ object MediaPipeHandSegmenter {
       val maskMat = Mat(mh, mw, CvType.CV_8UC1)
       maskMat.put(0, 0, fingerMask)
 
+      // Close small edge gaps and fill interior fingernail/highlight holes completely
       val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
       Imgproc.morphologyEx(maskMat, maskMat, Imgproc.MORPH_CLOSE, closeKernel)
       closeKernel.release()
 
+      val contours = ArrayList<MatOfPoint>()
+      val hierarchy = Mat()
+      Imgproc.findContours(maskMat.clone(), contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+      hierarchy.release()
+      if (contours.isNotEmpty()) {
+        Imgproc.drawContours(maskMat, contours, -1, Scalar(255.0), -1)
+        contours.forEach { it.release() }
+      }
+
+      // Upscale to full ROI, threshold to near-binary, and apply strictly a 1 px feather
       val fullMask = Mat()
       Imgproc.resize(maskMat, fullMask, Size(roiW.toDouble(), roiH.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
       maskMat.release()
 
-      // Soft feather for natural finger edge over card
-      Imgproc.GaussianBlur(fullMask, fullMask, Size(5.0, 5.0), 1.5)
+      Imgproc.threshold(fullMask, fullMask, 128.0, 255.0, Imgproc.THRESH_BINARY)
+      Imgproc.GaussianBlur(
+        fullMask,
+        fullMask,
+        Size(3.0, 3.0),
+        MagicPipelineConstants.HAND_MASK_FEATHER_SIGMA,
+      )
 
-      val merged = Mat()
-      val whiteR = Mat(roiH, roiW, CvType.CV_8UC1, Scalar(255.0))
-      org.opencv.core.Core.merge(listOf(whiteR, whiteR, whiteR, fullMask), merged)
-      whiteR.release()
+      val alphaMask = ByteArray(roiW * roiH)
+      fullMask.get(0, 0, alphaMask)
       fullMask.release()
 
-      val outMaskBitmap = Bitmap.createBitmap(roiW, roiH, Bitmap.Config.ARGB_8888)
-      Utils.matToBitmap(merged, outMaskBitmap)
-      merged.release()
-
-      return HandMaskResult(maskBitmap = outMaskBitmap, cropRect = cropRect)
+      return HandMaskResult(
+        alphaMask = alphaMask,
+        width = roiW,
+        height = roiH,
+        cropRect = cropRect,
+      )
     } finally {
       workBitmap.recycle()
     }

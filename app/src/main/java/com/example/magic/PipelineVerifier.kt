@@ -236,7 +236,7 @@ object PipelineVerifier {
           )
         val origCard = CardAssetLoader.getCachedCardBitmap(context, card)
         val ssim = computeCardFaceSsim(output.resultBitmap, verifiedTarget.quad, origCard)
-        val thumb = extractCompositedCardThumb(output.resultBitmap, verifiedTarget.quad, 200, 280)
+        val thumb = extractCompositedCardThumb(output.resultBitmap, verifiedTarget.quad, 250, 350)
         output.resultBitmap.recycle()
 
         val passed =

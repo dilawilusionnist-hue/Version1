@@ -349,6 +349,62 @@ fun CardAssetGalleryScreen(
               )
             }
           }
+          Spacer(modifier = Modifier.height(14.dp))
+          val indexCrop = remember(active.card.assetFileName) {
+            android.graphics.Bitmap.createBitmap(
+              active.outputFaceThumb,
+              0,
+              0,
+              (active.outputFaceThumb.width * 0.28f).toInt().coerceAtLeast(16),
+              (active.outputFaceThumb.height * 0.28f).toInt().coerceAtLeast(16),
+            ).asImageBitmap()
+          }
+          val pipCrop = remember(active.card.assetFileName) {
+            android.graphics.Bitmap.createBitmap(
+              active.outputFaceThumb,
+              (active.outputFaceThumb.width * 0.34f).toInt(),
+              (active.outputFaceThumb.height * 0.34f).toInt(),
+              (active.outputFaceThumb.width * 0.32f).toInt().coerceAtLeast(16),
+              (active.outputFaceThumb.height * 0.32f).toInt().coerceAtLeast(16),
+            ).asImageBitmap()
+          }
+          val edgeCrop = remember(active.card.assetFileName) {
+            android.graphics.Bitmap.createBitmap(
+              active.outputFaceThumb,
+              0,
+              (active.outputFaceThumb.height * 0.42f).toInt(),
+              (active.outputFaceThumb.width * 0.26f).toInt().coerceAtLeast(16),
+              (active.outputFaceThumb.height * 0.34f).toInt().coerceAtLeast(16),
+            ).asImageBitmap()
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            listOf(
+              "Index Corner" to indexCrop,
+              "Pip / Art" to pipCrop,
+              "Card Edge" to edgeCrop,
+            ).forEach { (cropTitle, cropImg) ->
+              Column(
+                modifier = Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+              ) {
+                Text(cropTitle, color = MutedText, fontSize = 10.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Image(
+                  bitmap = cropImg,
+                  contentDescription = cropTitle,
+                  contentScale = ContentScale.Crop,
+                  modifier =
+                    Modifier
+                      .fillMaxWidth()
+                      .height(74.dp)
+                      .clip(RoundedCornerShape(8.dp)),
+                )
+              }
+            }
+          }
         }
       }
     }
