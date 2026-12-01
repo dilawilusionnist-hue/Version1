@@ -9,9 +9,9 @@ private val ArcanaDarkColorScheme =
   darkColorScheme(
     primary = ChampagneGold,
     onPrimary = ObsidianBg,
-    primaryContainer = Color(0xFF2C2516),
-    onPrimaryContainer = ChampagneGold,
-    secondary = Color(0xFF8C97B3),
+    primaryContainer = Color(0xFF322710),
+    onPrimaryContainer = ChampagneGoldBright,
+    secondary = Color(0xFFC2AD7C),
     onSecondary = ObsidianBg,
     secondaryContainer = ObsidianCardElevated,
     onSecondaryContainer = SilverText,

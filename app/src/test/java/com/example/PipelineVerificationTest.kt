@@ -19,7 +19,9 @@ import com.example.model.PointF2D
 import com.example.model.ProcessingProgressStage
 import com.example.model.Rank
 import com.example.model.Suit
+import com.example.viewmodel.AppDestination
 import com.example.viewmodel.MagicViewModel
+import com.example.viewmodel.PerformanceStage
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
@@ -581,16 +583,35 @@ class PipelineVerificationTest {
       assertTrue("Auto-save to gallery must default to ON", repo.autoSaveToGallery.first())
       assertFalse("Online mode must default to Offline (false)", repo.onlineModeEnabled.first())
       assertEquals(InstagramShareTarget.FEED, repo.instagramShareTarget.first())
+      assertEquals("", repo.instagramProfileLink.first())
       assertFalse(vm.autoCaptureEnabled.value)
       assertTrue(vm.autoSaveToGallery.value)
       assertFalse(vm.onlineModeEnabled.value)
 
       repo.setOnlineModeEnabled(true)
       repo.setInstagramShareTarget(InstagramShareTarget.STORY)
+      repo.setInstagramProfileLink("@the_dw_magic")
       assertTrue(repo.onlineModeEnabled.first())
       assertEquals(InstagramShareTarget.STORY, repo.instagramShareTarget.first())
+      assertEquals("@the_dw_magic", repo.instagramProfileLink.first())
+      assertEquals(
+        "https://www.instagram.com/the_dw_magic/",
+        MagicRepository.normalizeInstagramUrl("@the_dw_magic"),
+      )
+      assertEquals(
+        "https://instagram.com/artist",
+        MagicRepository.normalizeInstagramUrl("https://instagram.com/artist"),
+      )
+      assertEquals(null, MagicRepository.normalizeInstagramUrl("   "))
+
+      vm.openPerformance()
+      assertEquals(AppDestination.Performance(PerformanceStage.SourceChoice), vm.destination.value)
+      vm.openCameraFromChoice()
+      assertEquals(AppDestination.Performance(PerformanceStage.Camera), vm.destination.value)
+
       repo.setOnlineModeEnabled(false)
       repo.setInstagramShareTarget(InstagramShareTarget.FEED)
+      repo.setInstagramProfileLink("")
 
       val formatted = MagicRepository.formatGalleryFileName(1_764_500_000_000L)
       assertTrue("Unexpected gallery filename: $formatted", Regex("^photo_\\d{8}_\\d{6}\\.jpg$").matches(formatted))

@@ -134,16 +134,54 @@ object BlankCardProcessor {
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad? = null,
-  ): VerifiedBlankCardTarget? = locateAndVerifyDetailed(source, guideQuad, previewQuad).target
+    allowFullFrameSearch: Boolean = false,
+  ): VerifiedBlankCardTarget? =
+    locateAndVerifyDetailed(source, guideQuad, previewQuad, allowFullFrameSearch).target
 
   fun locateAndVerifyDetailed(
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad? = null,
+    allowFullFrameSearch: Boolean = false,
   ): LocateOutcome {
     val t0Ns = System.nanoTime()
+    if (source.width < 64 || source.height < 64) return LocateOutcome()
     if (!OpenCvInitializer.ensureLoaded()) return LocateOutcome()
 
+    val primaryOutcome =
+      locateInsideGuideRoi(
+        source = source,
+        guideQuad = guideQuad,
+        previewQuad = previewQuad,
+        t0Ns = t0Ns,
+      )
+    if (primaryOutcome.target != null) return primaryOutcome
+
+    if (allowFullFrameSearch) {
+      val discoveredGuides = findFullFrameCandidateQuads(source)
+      for (candGuide in discoveredGuides) {
+        val fullOutcome =
+          locateInsideGuideRoi(
+            source = source,
+            guideQuad = candGuide,
+            previewQuad = candGuide,
+            t0Ns = t0Ns,
+          )
+        if (fullOutcome.target != null) {
+          return fullOutcome
+        }
+      }
+    }
+
+    return primaryOutcome
+  }
+
+  private fun locateInsideGuideRoi(
+    source: Bitmap,
+    guideQuad: DetectedCardQuad,
+    previewQuad: DetectedCardQuad?,
+    t0Ns: Long,
+  ): LocateOutcome {
     val roiBounds = computeRoiBounds(source.width, source.height, guideQuad)
     val roiBitmap = Bitmap.createBitmap(source, roiBounds.left, roiBounds.top, roiBounds.width(), roiBounds.height())
     val roiRgba = Mat()
@@ -215,6 +253,136 @@ object BlankCardProcessor {
     } finally {
       roiBgr.release()
     }
+  }
+
+  /**
+   * Scans the entire downscaled frame for any bright 5:7 blank card quad when a user picks a photo
+   * from the gallery (where the card may not be centered inside the 70% camera overlay).
+   */
+  private fun findFullFrameCandidateQuads(source: Bitmap): List<DetectedCardQuad> {
+    val maxDim = max(source.width, source.height)
+    val scale = if (maxDim > 640) 640f / maxDim.toFloat() else 1f
+    val sw = (source.width * scale).roundToInt().coerceAtLeast(64)
+    val sh = (source.height * scale).roundToInt().coerceAtLeast(64)
+
+    val smallBmp =
+      if (scale < 1f) Bitmap.createScaledBitmap(source, sw, sh, true) else source
+    val rgba = Mat()
+    val bgr = Mat()
+    Utils.bitmapToMat(smallBmp, rgba)
+    if (smallBmp !== source) smallBmp.recycle()
+    Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+    rgba.release()
+
+    val gray = Mat()
+    Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
+    val blurred = Mat()
+    Imgproc.GaussianBlur(gray, blurred, Size(5.0, 5.0), 0.0)
+
+    val canny = Mat()
+    Imgproc.Canny(blurred, canny, 24.0, 76.0)
+    val k = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+    val closedCanny = Mat()
+    Imgproc.dilate(canny, closedCanny, k)
+
+    val otsu = Mat()
+    Imgproc.threshold(blurred, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+    Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_CLOSE, k)
+
+    val bright165 = Mat()
+    Imgproc.threshold(blurred, bright165, 165.0, 255.0, Imgproc.THRESH_BINARY)
+    Imgproc.morphologyEx(bright165, bright165, Imgproc.MORPH_CLOSE, k)
+
+    val imgArea = (sw * sh).toDouble()
+    val scored = ArrayList<Pair<Double, DetectedCardQuad>>()
+
+    for (binMat in listOf(otsu, bright165, closedCanny)) {
+      val contours = ArrayList<MatOfPoint>()
+      val hierarchy = Mat()
+      Imgproc.findContours(binMat, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+      hierarchy.release()
+
+      for (cnt in contours) {
+        val area = Imgproc.contourArea(cnt)
+        if (area < imgArea * 0.05 || area > imgArea * 0.85) {
+          cnt.release()
+          continue
+        }
+        val cnt2f = MatOfPoint2f(*cnt.toArray())
+        cnt.release()
+        val peri = Imgproc.arcLength(cnt2f, true)
+        for (eps in doubleArrayOf(0.018, 0.032)) {
+          val approx = MatOfPoint2f()
+          Imgproc.approxPolyDP(cnt2f, approx, eps * peri, true)
+          if (approx.total() == 4L) {
+            val pts = approx.toArray()
+            val intMat = MatOfPoint(*pts)
+            val convex = Imgproc.isContourConvex(intMat)
+            intMat.release()
+            if (convex) {
+              val ordered =
+                DetectedCardQuad.orderPortraitQuad(pts.map { PointF2D(it.x.toFloat(), it.y.toFloat()) })
+              val avgW =
+                (hypot(ordered.topRight.x - ordered.topLeft.x, ordered.topRight.y - ordered.topLeft.y) +
+                  hypot(ordered.bottomRight.x - ordered.bottomLeft.x, ordered.bottomRight.y - ordered.bottomLeft.y)) * 0.5f
+              val avgH =
+                (hypot(ordered.bottomLeft.x - ordered.topLeft.x, ordered.bottomLeft.y - ordered.topLeft.y) +
+                  hypot(ordered.bottomRight.x - ordered.topRight.x, ordered.bottomRight.y - ordered.topRight.y)) * 0.5f
+              val ratio = avgW / avgH.coerceAtLeast(1f)
+              if (ratio in MagicPipelineConstants.MIN_ASPECT_RATIO..MagicPipelineConstants.MAX_ASPECT_RATIO &&
+                hasReasonableCornerAngles(ordered)
+              ) {
+                val normQuad =
+                  DetectedCardQuad(
+                    topLeft = PointF2D((ordered.topLeft.x / sw).coerceIn(0f, 1f), (ordered.topLeft.y / sh).coerceIn(0f, 1f)),
+                    topRight = PointF2D((ordered.topRight.x / sw).coerceIn(0f, 1f), (ordered.topRight.y / sh).coerceIn(0f, 1f)),
+                    bottomRight = PointF2D((ordered.bottomRight.x / sw).coerceIn(0f, 1f), (ordered.bottomRight.y / sh).coerceIn(0f, 1f)),
+                    bottomLeft = PointF2D((ordered.bottomLeft.x / sw).coerceIn(0f, 1f), (ordered.bottomLeft.y / sh).coerceIn(0f, 1f)),
+                  )
+                val ratioErr = abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO)
+                val score = 10.0 - ratioErr * 6.0 + (area / imgArea) * 2.0
+                scored.add(score to normQuad)
+              }
+            }
+          }
+          approx.release()
+        }
+        cnt2f.release()
+      }
+    }
+
+    k.release()
+    canny.release()
+    closedCanny.release()
+    otsu.release()
+    bright165.release()
+    blurred.release()
+    gray.release()
+    bgr.release()
+
+    return scored
+      .sortedByDescending { it.first }
+      .map { it.second }
+      .take(4)
+  }
+
+  private fun hasReasonableCornerAngles(quad: DetectedCardQuad): Boolean {
+    val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+    for (i in 0 until 4) {
+      val prev = pts[(i + 3) % 4]
+      val cur = pts[i]
+      val next = pts[(i + 1) % 4]
+      val v1x = prev.x - cur.x; val v1y = prev.y - cur.y
+      val v2x = next.x - cur.x; val v2y = next.y - cur.y
+      val l1 = hypot(v1x, v1y); val l2 = hypot(v2x, v2y)
+      if (l1 < 16f || l2 < 16f) return false
+      val cosA = ((v1x * v2x + v1y * v2y) / (l1 * l2)).coerceIn(-1f, 1f)
+      val deg = Math.toDegrees(acos(cosA.toDouble())).toFloat()
+      if (deg < MagicPipelineConstants.MIN_CORNER_ANGLE_DEG || deg > MagicPipelineConstants.MAX_CORNER_ANGLE_DEG) {
+        return false
+      }
+    }
+    return true
   }
 
   suspend fun renderPrintedCard(
@@ -306,7 +474,10 @@ object BlankCardProcessor {
 
     // Await unified hand mask M BEFORE illumination estimation so M (dilated safely) is excluded
     // and illumination smoothly extrapolates across the masked hand hole.
-    val handMask = handDeferred.await()
+    val handMask =
+      runCatching { handDeferred.await() }
+        .onFailure { Log.w(TAG, "Hand segmentation skipped safely: ${it.message}") }
+        .getOrNull()
     val unifiedHandMask =
       if (handMask != null && handMask.width == roiW && handMask.height == roiH) handMask.alphaMask else null
 
@@ -641,17 +812,22 @@ object BlankCardProcessor {
     Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
     rgba.release()
 
-    val fullBgr =
-      if (bgr.cols() == FLAT_W && bgr.rows() == FLAT_H) {
-        bgr
-      } else {
-        Mat().also {
-          Imgproc.resize(bgr, it, Size(FLAT_W.toDouble(), FLAT_H.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-          bgr.release()
-        }
-      }
+    val stock = cardStockCache.getOrPut(assetKey) { estimateCardStockColor(bgr) }
+    val scaledMat = Mat()
+    if (bgr.cols() == targetW && bgr.rows() == targetH) {
+      bgr.copyTo(scaledMat)
+    } else {
+      Imgproc.resize(
+        bgr,
+        scaledMat,
+        Size(targetW.toDouble(), targetH.toDouble()),
+        0.0,
+        0.0,
+        Imgproc.INTER_AREA,
+      )
+    }
+    bgr.release()
 
-    val stock = cardStockCache.getOrPut(assetKey) { estimateCardStockColor(fullBgr) }
     val stockScaleB = 255f / stock[0].coerceIn(170f, 255f)
     val stockScaleG = 255f / stock[1].coerceIn(170f, 255f)
     val stockScaleR = 255f / stock[2].coerceIn(170f, 255f)
@@ -663,34 +839,35 @@ object BlankCardProcessor {
     val warmG = (sceneStats.paperG / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
     val warmB = (sceneStats.paperB / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
 
-    val cropX = (FLAT_W * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(8, FLAT_W / 8)
-    val cropY = (FLAT_H * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(8, FLAT_H / 8)
-    val fullBytes = ByteArray(FLAT_W * FLAT_H * 3)
-    fullBgr.get(0, 0, fullBytes)
-    fullBgr.release()
+    val cropX = (targetW * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(3, targetW / 8)
+    val cropY = (targetH * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(3, targetH / 8)
+    val scaledBytes = pool.ensureExactByteBuf(pool.flatInkBytes, targetW * targetH * 3)
+    pool.flatInkBytes = scaledBytes
+    scaledMat.get(0, 0, scaledBytes)
+    scaledMat.release()
 
-    for (y in 0 until FLAT_H) {
-      val rowOff = y * FLAT_W
-      val inOuterBorderY = y < cropY || y >= FLAT_H - cropY
-      for (x in 0 until FLAT_W) {
+    for (y in 0 until targetH) {
+      val rowOff = y * targetW
+      val inOuterBorderY = y < cropY || y >= targetH - cropY
+      for (x in 0 until targetW) {
         val p = (rowOff + x) * 3
-        if (inOuterBorderY || x < cropX || x >= FLAT_W - cropX) {
-          fullBytes[p] = 255.toByte()
-          fullBytes[p + 1] = 255.toByte()
-          fullBytes[p + 2] = 255.toByte()
+        if (inOuterBorderY || x < cropX || x >= targetW - cropX) {
+          scaledBytes[p] = 255.toByte()
+          scaledBytes[p + 1] = 255.toByte()
+          scaledBytes[p + 2] = 255.toByte()
           continue
         }
-        val b = fullBytes[p].toInt() and 0xFF
-        val g = fullBytes[p + 1].toInt() and 0xFF
-        val r = fullBytes[p + 2].toInt() and 0xFF
+        val b = scaledBytes[p].toInt() and 0xFF
+        val g = scaledBytes[p + 1].toInt() and 0xFF
+        val r = scaledBytes[p + 2].toInt() and 0xFF
         val minC = min(b, min(g, r))
         val spread = max(b, max(g, r)) - minC
 
         // Clean paper white preserves pure 255 with zero discontinuous per-channel step
         if (minC >= 244 && spread <= 14) {
-          fullBytes[p] = 255.toByte()
-          fullBytes[p + 1] = 255.toByte()
-          fullBytes[p + 2] = 255.toByte()
+          scaledBytes[p] = 255.toByte()
+          scaledBytes[p + 1] = 255.toByte()
+          scaledBytes[p + 2] = 255.toByte()
           continue
         }
 
@@ -700,9 +877,9 @@ object BlankCardProcessor {
         val normMin = min(nb, min(ng, nr))
         val normSpread = max(nb, max(ng, nr)) - normMin
         if (normMin >= 242f && normSpread <= 20f) {
-          fullBytes[p] = 255.toByte()
-          fullBytes[p + 1] = 255.toByte()
-          fullBytes[p + 2] = 255.toByte()
+          scaledBytes[p] = 255.toByte()
+          scaledBytes[p + 1] = 255.toByte()
+          scaledBytes[p + 2] = 255.toByte()
         } else {
           // Smooth shadow black-lift & subtle scene warmth attenuation toward 255 white
           val liftWeightB = 1f - nb / 255f
@@ -711,24 +888,15 @@ object BlankCardProcessor {
           val ob = ((blackLift + (nb / 255f) * (255f - blackLift)) * (1f + (warmB - 1f) * liftWeightB)).roundToInt().coerceIn(0, 255)
           val og = ((blackLift + (ng / 255f) * (255f - blackLift)) * (1f + (warmG - 1f) * liftWeightG)).roundToInt().coerceIn(0, 255)
           val or_ = ((blackLift + (nr / 255f) * (255f - blackLift)) * (1f + (warmR - 1f) * liftWeightR)).roundToInt().coerceIn(0, 255)
-          fullBytes[p] = ob.toByte()
-          fullBytes[p + 1] = og.toByte()
-          fullBytes[p + 2] = or_.toByte()
+          scaledBytes[p] = ob.toByte()
+          scaledBytes[p + 1] = og.toByte()
+          scaledBytes[p + 2] = or_.toByte()
         }
       }
     }
 
-    val pureWhiteFull = Mat(FLAT_H, FLAT_W, CvType.CV_8UC3)
-    pureWhiteFull.put(0, 0, fullBytes)
-    Imgproc.resize(
-      pureWhiteFull,
-      pool.workInkBgr,
-      Size(targetW.toDouble(), targetH.toDouble()),
-      0.0,
-      0.0,
-      Imgproc.INTER_AREA,
-    )
-    pureWhiteFull.release()
+    pool.workInkBgr.create(targetH, targetW, CvType.CV_8UC3)
+    pool.workInkBgr.put(0, 0, scaledBytes)
   }
 
   /**

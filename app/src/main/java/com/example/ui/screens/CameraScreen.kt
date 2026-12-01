@@ -139,6 +139,7 @@ data class CapturedCameraPayload(
   val decodeMs: Long,
   val guideQuad: DetectedCardQuad,
   val previewQuad: DetectedCardQuad? = null,
+  val fromGallery: Boolean = false,
 )
 
 /**
@@ -252,10 +253,21 @@ fun CameraScreen(
       .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
       .build()
   }
+  val captureResolutionSelector = remember {
+    ResolutionSelector.Builder()
+      .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+      .setResolutionStrategy(
+        ResolutionStrategy(
+          AndroidSize(2400, 1800),
+          ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+        ),
+      )
+      .build()
+  }
   val imageCapture = remember {
     ImageCapture.Builder()
       .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-      .setResolutionSelector(sharedAspectSelector)
+      .setResolutionSelector(captureResolutionSelector)
       .build()
   }
   val imageAnalysis = remember {

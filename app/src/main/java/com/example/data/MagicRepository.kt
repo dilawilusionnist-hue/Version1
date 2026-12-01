@@ -70,8 +70,16 @@ class MagicRepository(private val context: Context) {
     val errorMessage: String? = null,
   )
 
+  data class DecodedPickedPhoto(
+    val bitmap: Bitmap,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val decodeMs: Long,
+  )
+
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
+  private val afterUnlockBgFile: File = File(context.filesDir, "after_unlock_background.jpg")
   private val pendingCaptureFile: File = File(context.filesDir, "pending_capture.jpg")
   // Debug pipeline PNGs & reports stay strictly in app-private storage (NEVER public MediaStore gallery)
   private val debugPipelineDir: File = File(context.filesDir, "debug_pipeline").apply { mkdirs() }
@@ -84,7 +92,13 @@ class MagicRepository(private val context: Context) {
   val lockBackgroundPath: Flow<String?> =
     context.dataStore.data.map { prefs ->
       val path = prefs[KEY_LOCK_BG_PATH]
-      if (path != null && File(path).exists()) path else null
+      if (isValidImageFile(path)) path else null
+    }
+
+  val afterUnlockBackgroundPath: Flow<String?> =
+    context.dataStore.data.map { prefs ->
+      val path = prefs[KEY_AFTER_UNLOCK_BG_PATH]
+      if (isValidImageFile(path)) path else null
     }
 
   val lastPerformancePhotoId: Flow<String?> =
@@ -110,8 +124,17 @@ class MagicRepository(private val context: Context) {
       }
     }
 
+  val instagramProfileLink: Flow<String> =
+    context.dataStore.data.map { prefs -> prefs[KEY_INSTAGRAM_PROFILE_LINK] ?: "" }
+
   init {
     refreshGallerySync()
+  }
+
+  private fun isValidImageFile(path: String?): Boolean {
+    if (path.isNullOrBlank()) return false
+    val file = File(path)
+    return file.exists() && file.isFile && file.length() > 0L
   }
 
   suspend fun markInitialPermissionsRequested() {
@@ -134,10 +157,15 @@ class MagicRepository(private val context: Context) {
     context.dataStore.edit { prefs -> prefs[KEY_INSTAGRAM_TARGET] = target.name }
   }
 
+  suspend fun setInstagramProfileLink(rawLink: String) {
+    val cleaned = rawLink.trim()
+    context.dataStore.edit { prefs -> prefs[KEY_INSTAGRAM_PROFILE_LINK] = cleaned }
+  }
+
   suspend fun refreshGallery() = withContext(Dispatchers.IO) { refreshGallerySync() }
 
   private fun refreshGallerySync() {
-    val files = galleryDir.listFiles()?.filter { it.isFile && it.extension.lowercase() in IMAGE_EXTS }
+    val files = galleryDir.listFiles()?.filter { it.isFile && it.length() > 0L && it.extension.lowercase() in IMAGE_EXTS }
       ?: emptyList()
 
     val parsed =
@@ -184,6 +212,52 @@ class MagicRepository(private val context: Context) {
         lockBgFile.delete()
       }
       context.dataStore.edit { prefs -> prefs.remove(KEY_LOCK_BG_PATH) }
+    }
+
+  suspend fun setAfterUnlockBackground(uri: Uri): Boolean =
+    withContext(Dispatchers.IO) {
+      val bitmap = decodeScaledBitmapFromUri(uri, maxDim = 2160) ?: return@withContext false
+      try {
+        FileOutputStream(afterUnlockBgFile).use { out ->
+          bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        }
+        context.dataStore.edit { prefs ->
+          prefs[KEY_AFTER_UNLOCK_BG_PATH] = afterUnlockBgFile.absolutePath
+        }
+        true
+      } finally {
+        bitmap.recycle()
+      }
+    }
+
+  suspend fun resetAfterUnlockBackground() =
+    withContext(Dispatchers.IO) {
+      if (afterUnlockBgFile.exists()) {
+        afterUnlockBgFile.delete()
+      }
+      context.dataStore.edit { prefs -> prefs.remove(KEY_AFTER_UNLOCK_BG_PATH) }
+    }
+
+  suspend fun decodePickedPhotoForPerformance(uri: Uri): DecodedPickedPhoto? =
+    withContext(Dispatchers.IO) {
+      val t0 = System.nanoTime()
+      val resolver = context.contentResolver
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      runCatching {
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+      }
+      val origW = bounds.outWidth
+      val origH = bounds.outHeight
+      val bmp =
+        decodeScaledBitmapFromUri(uri, maxDim = MagicPipelineConstants.WORKING_PHOTO_MAX_DIM)
+          ?: return@withContext null
+      val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+      DecodedPickedPhoto(
+        bitmap = bmp,
+        originalWidth = max(origW, bmp.width),
+        originalHeight = max(origH, bmp.height),
+        decodeMs = dt,
+      )
     }
 
   suspend fun addOlderGalleryPhotos(uris: List<Uri>): Int =
@@ -374,7 +448,7 @@ class MagicRepository(private val context: Context) {
           ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Arcana")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Mind-Print")
             put(MediaStore.Images.Media.DATE_TAKEN, timestampMillis)
             put(MediaStore.Images.Media.IS_PENDING, 1)
           }
@@ -421,11 +495,11 @@ class MagicRepository(private val context: Context) {
         return@withContext try {
           @Suppress("DEPRECATION")
           val picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-          val arcanaDir = File(picturesRoot, "Arcana").apply { mkdirs() }
-          var destFile = File(arcanaDir, displayName)
+          val targetDir = File(picturesRoot, "Mind-Print").apply { mkdirs() }
+          var destFile = File(targetDir, displayName)
           if (destFile.exists()) {
             val base = displayName.removeSuffix(".jpg")
-            destFile = File(arcanaDir, "${base}_${UUID.randomUUID().toString().take(4)}.jpg")
+            destFile = File(targetDir, "${base}_${UUID.randomUUID().toString().take(4)}.jpg")
           }
           sourceFile.inputStream().use { input ->
             FileOutputStream(destFile).use { out -> input.copyTo(out) }
@@ -495,7 +569,9 @@ class MagicRepository(private val context: Context) {
   private fun decodeScaledBitmapFromUri(uri: Uri, maxDim: Int): Bitmap? {
     val resolver = context.contentResolver
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    runCatching {
+      resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
     var sampleSize = 1
@@ -503,10 +579,15 @@ class MagicRepository(private val context: Context) {
       sampleSize *= 2
     }
 
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val decodeOpts =
+      BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
     val raw =
-      resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-        ?: return null
+      runCatching {
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+      }.getOrNull() ?: return null
 
     val rotationDegrees =
       resolver.openInputStream(uri)?.use { input ->
@@ -554,16 +635,39 @@ class MagicRepository(private val context: Context) {
     private const val ONE_DAY_MS = 86_400_000L
     private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp")
     private val KEY_LOCK_BG_PATH = stringPreferencesKey("lock_bg_path")
+    private val KEY_AFTER_UNLOCK_BG_PATH = stringPreferencesKey("after_unlock_bg_path")
     private val KEY_LAST_PERF_ID = stringPreferencesKey("last_performance_photo_id")
     private val KEY_INITIAL_PERMS_REQUESTED = booleanPreferencesKey("initial_perms_requested")
     private val KEY_AUTO_CAPTURE_ENABLED = booleanPreferencesKey("auto_capture_enabled")
     private val KEY_AUTO_SAVE_TO_GALLERY = booleanPreferencesKey("auto_save_to_gallery")
     private val KEY_ONLINE_MODE_ENABLED = booleanPreferencesKey("online_mode_enabled")
     private val KEY_INSTAGRAM_TARGET = stringPreferencesKey("instagram_share_target")
+    private val KEY_INSTAGRAM_PROFILE_LINK = stringPreferencesKey("instagram_profile_link")
 
     internal fun formatGalleryFileName(timestampMillis: Long): String {
       val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
       return "photo_${sdf.format(Date(timestampMillis))}.jpg"
+    }
+
+    fun normalizeInstagramUrl(raw: String): String? {
+      val trimmed = raw.trim()
+      if (trimmed.isEmpty()) return null
+      if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+        return trimmed
+      }
+      if (trimmed.startsWith("@")) {
+        val handle = trimmed.removePrefix("@").trim().trim('/')
+        return if (handle.isNotEmpty()) "https://www.instagram.com/$handle/" else null
+      }
+      if (trimmed.contains("instagram.com", ignoreCase = true)) {
+        return "https://$trimmed"
+      }
+      val handle = trimmed.trim('/')
+      return if (handle.isNotEmpty() && !handle.contains(' ')) {
+        "https://www.instagram.com/$handle/"
+      } else {
+        null
+      }
     }
   }
 }

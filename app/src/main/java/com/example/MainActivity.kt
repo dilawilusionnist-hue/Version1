@@ -16,6 +16,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
@@ -34,7 +35,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.InstagramShareTarget
+import com.example.data.MagicRepository
 import com.example.model.GalleryPhoto
+import com.example.ui.screens.AfterUnlockBackgroundScreen
 import com.example.ui.screens.ArmedPhotoScreen
 import com.example.ui.screens.BlackoutScreen
 import com.example.ui.screens.CameraScreen
@@ -46,6 +49,7 @@ import com.example.ui.screens.FakeLockScreen
 import com.example.ui.screens.GalleryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.OptionsScreen
+import com.example.ui.screens.PerformanceSourceChoiceScreen
 import com.example.ui.screens.ResultScreen
 import com.example.ui.theme.ArcanaTheme
 import com.example.ui.theme.ObsidianBg
@@ -111,6 +115,7 @@ private fun ArcanaAppRoot(
   val destination by viewModel.destination.collectAsStateWithLifecycle()
   val galleryPhotos by viewModel.galleryPhotos.collectAsStateWithLifecycle()
   val lockBackgroundPath by viewModel.lockBackgroundPath.collectAsStateWithLifecycle()
+  val afterUnlockBackgroundPath by viewModel.afterUnlockBackgroundPath.collectAsStateWithLifecycle()
   val lastPerformancePhotoId by viewModel.lastPerformancePhotoId.collectAsStateWithLifecycle()
   val hasRequestedInitialPermissions by
     viewModel.hasRequestedInitialPermissions.collectAsStateWithLifecycle()
@@ -118,6 +123,7 @@ private fun ArcanaAppRoot(
   val autoSaveToGallery by viewModel.autoSaveToGallery.collectAsStateWithLifecycle()
   val onlineModeEnabled by viewModel.onlineModeEnabled.collectAsStateWithLifecycle()
   val instagramShareTarget by viewModel.instagramShareTarget.collectAsStateWithLifecycle()
+  val instagramProfileLink by viewModel.instagramProfileLink.collectAsStateWithLifecycle()
   val pendingLegacySavePhoto by viewModel.pendingLegacyGallerySavePhoto.collectAsStateWithLifecycle()
   val pendingInstagramSharePhoto by viewModel.pendingInstagramSharePhoto.collectAsStateWithLifecycle()
   val pinDigits by viewModel.pinDigits.collectAsStateWithLifecycle()
@@ -137,6 +143,13 @@ private fun ArcanaAppRoot(
       viewModel.onLegacyStoragePermissionResult(granted)
     }
 
+  val performanceGalleryPicker =
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+      if (uri != null) {
+        viewModel.onGalleryPhotoPicked(uri)
+      }
+    }
+
   LaunchedEffect(pendingLegacySavePhoto) {
     if (pendingLegacySavePhoto != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
       legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -152,6 +165,7 @@ private fun ArcanaAppRoot(
         context = context,
         shareUri = shareUri,
         target = instagramShareTarget,
+        instagramProfileUrl = MagicRepository.normalizeInstagramUrl(instagramProfileLink),
         onMissingInstagram = {
           viewModel.showStatusMessage(context.getString(R.string.instagram_not_installed))
         },
@@ -213,22 +227,36 @@ private fun ArcanaAppRoot(
       is AppDestination.Options -> {
         OptionsScreen(
           lockBackgroundPath = lockBackgroundPath,
+          afterUnlockBackgroundPath = afterUnlockBackgroundPath,
           galleryPhotos = galleryPhotos,
           lastPerformancePhotoId = lastPerformancePhotoId,
           autoCaptureEnabled = autoCaptureEnabled,
           autoSaveToGallery = autoSaveToGallery,
           onlineModeEnabled = onlineModeEnabled,
           instagramShareTarget = instagramShareTarget,
+          instagramProfileLink = instagramProfileLink,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
           onPickLockBackground = { uri -> viewModel.setLockBackground(uri) },
           onResetLockBackground = { viewModel.resetLockBackground() },
+          onPickAfterUnlockBackground = { uri -> viewModel.setAfterUnlockBackground(uri) },
+          onResetAfterUnlockBackground = { viewModel.resetAfterUnlockBackground() },
           onAddGalleryPhotos = { uris -> viewModel.addOlderGalleryPhotos(uris) },
           onOpenGallery = { viewModel.openGalleryFromOptions() },
           onToggleAutoCapture = { enabled -> viewModel.setAutoCaptureEnabled(enabled) },
           onToggleAutoSaveToGallery = { enabled -> viewModel.setAutoSaveToGallery(enabled) },
           onToggleOnlineMode = { enabled -> viewModel.setOnlineModeEnabled(enabled) },
           onSelectInstagramTarget = { target -> viewModel.setInstagramShareTarget(target) },
+          onUpdateInstagramProfileLink = { link -> viewModel.setInstagramProfileLink(link) },
+          onOpenInstagramProfile = { raw ->
+            openInstagramProfile(
+              context = context,
+              rawLink = raw,
+              onInvalidLink = {
+                viewModel.showStatusMessage("Enter your Instagram @username or link first")
+              },
+            )
+          },
           onResetLastPerformancePhoto = { viewModel.resetAndDeleteLastPerformancePhoto() },
           onBack = { viewModel.navigateHome() },
         )
@@ -248,6 +276,8 @@ private fun ArcanaAppRoot(
         PerformanceFlowHost(
           stage = dest.stage,
           lockBackgroundPath = lockBackgroundPath,
+          afterUnlockBackgroundPath = afterUnlockBackgroundPath,
+          onlineModeEnabled = onlineModeEnabled,
           galleryPhotos = galleryPhotos,
           autoCaptureEnabled = autoCaptureEnabled,
           pinDigits = pinDigits,
@@ -255,11 +285,18 @@ private fun ArcanaAppRoot(
           showWrongPinText = showWrongPinText,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
+          onTakeCamera = { viewModel.openCameraFromChoice() },
+          onTakeFromGallery = {
+            performanceGalleryPicker.launch(
+              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+          },
           onPhotoCaptured = { payload -> viewModel.onPhotoCaptured(payload) },
           onRetake = { viewModel.retakePhoto() },
           onBlackScreenTap = { viewModel.onBlackScreenTapped() },
           onPinDigitPress = { digit -> viewModel.onPinDigitPressed(digit) },
           onPinBackspace = { viewModel.onPinBackspace() },
+          onAfterUnlockBackgroundTap = { viewModel.onAfterUnlockBackgroundTapped() },
           onSaveAndShare = { photo ->
             viewModel.saveAndSharePhoto(photo) { shareUri ->
               val shareIntent =
@@ -284,6 +321,8 @@ private fun ArcanaAppRoot(
 private fun PerformanceFlowHost(
   stage: PerformanceStage,
   lockBackgroundPath: String?,
+  afterUnlockBackgroundPath: String?,
+  onlineModeEnabled: Boolean,
   galleryPhotos: List<GalleryPhoto>,
   autoCaptureEnabled: Boolean,
   pinDigits: String,
@@ -291,11 +330,14 @@ private fun PerformanceFlowHost(
   showWrongPinText: Boolean,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
+  onTakeCamera: () -> Unit,
+  onTakeFromGallery: () -> Unit,
   onPhotoCaptured: (CapturedCameraPayload) -> Unit,
   onRetake: () -> Unit,
   onBlackScreenTap: () -> Unit,
   onPinDigitPress: (Char) -> Unit,
   onPinBackspace: () -> Unit,
+  onAfterUnlockBackgroundTap: () -> Unit,
   onSaveAndShare: (GalleryPhoto) -> Unit,
   onExportDebugImages: () -> Unit,
   onOpenGallery: () -> Unit,
@@ -303,6 +345,14 @@ private fun PerformanceFlowHost(
 ) {
   Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
     when (stage) {
+      is PerformanceStage.SourceChoice -> {
+        PerformanceSourceChoiceScreen(
+          onTakeCamera = onTakeCamera,
+          onTakeFromGallery = onTakeFromGallery,
+          onBackToHome = onBackToHome,
+        )
+      }
+
       is PerformanceStage.Camera -> {
         CameraScreen(
           autoCaptureEnabled = autoCaptureEnabled,
@@ -344,7 +394,14 @@ private fun PerformanceFlowHost(
         val processing = stage as? PerformanceStage.ProcessingReveal
         if (unlocking) {
           val unlockPhoto = stage.photo
-          if (unlockPhoto != null) {
+          if (unlockPhoto != null && !onlineModeEnabled) {
+            AfterUnlockBackgroundScreen(
+              afterUnlockBackgroundPath = afterUnlockBackgroundPath,
+              fallbackLockBackgroundPath = lockBackgroundPath,
+              onTap = onAfterUnlockBackgroundTap,
+              onBackToHome = onBackToHome,
+            )
+          } else if (unlockPhoto != null) {
             ResultScreen(
               photo = unlockPhoto,
               timings = stage.timings,
@@ -383,6 +440,15 @@ private fun PerformanceFlowHost(
         }
       }
 
+      is PerformanceStage.AfterUnlockBackground -> {
+        AfterUnlockBackgroundScreen(
+          afterUnlockBackgroundPath = afterUnlockBackgroundPath,
+          fallbackLockBackgroundPath = lockBackgroundPath,
+          onTap = onAfterUnlockBackgroundTap,
+          onBackToHome = onBackToHome,
+        )
+      }
+
       is PerformanceStage.Result -> {
         ResultScreen(
           photo = stage.photo,
@@ -402,10 +468,38 @@ private fun PerformanceFlowHost(
 
 private const val INSTAGRAM_PACKAGE = "com.instagram.android"
 
+private fun openInstagramProfile(
+  context: Context,
+  rawLink: String,
+  onInvalidLink: () -> Unit,
+) {
+  val url = MagicRepository.normalizeInstagramUrl(rawLink)
+  if (url == null) {
+    onInvalidLink()
+    return
+  }
+  val uri = Uri.parse(url)
+  val igIntent =
+    Intent(Intent.ACTION_VIEW, uri).apply {
+      setPackage(INSTAGRAM_PACKAGE)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+  try {
+    context.startActivity(igIntent)
+  } catch (_: ActivityNotFoundException) {
+    val webIntent =
+      Intent(Intent.ACTION_VIEW, uri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    runCatching { context.startActivity(webIntent) }
+  }
+}
+
 private fun launchDirectInstagramPost(
   context: Context,
   shareUri: Uri,
   target: InstagramShareTarget,
+  instagramProfileUrl: String?,
   onMissingInstagram: () -> Unit,
 ) {
   runCatching {
@@ -420,6 +514,10 @@ private fun launchDirectInstagramPost(
     val storyIntent =
       Intent("com.instagram.share.ADD_TO_STORY").apply {
         setDataAndType(shareUri, "image/jpeg")
+        putExtra("source_application", context.packageName)
+        if (!instagramProfileUrl.isNullOrBlank()) {
+          putExtra("content_url", instagramProfileUrl)
+        }
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         setPackage(INSTAGRAM_PACKAGE)
       }

@@ -12,11 +12,15 @@ import com.example.data.MagicRepository
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
+import com.example.magic.MediaPipeHandSegmenter
+import com.example.magic.OpenCvInitializer
 import com.example.magic.PipelineVerifier
+import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PasscodeParser
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
+import com.example.model.PointF2D
 import com.example.model.ProcessingProgressStage
 import com.example.ui.screens.CapturedCameraPayload
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +49,8 @@ sealed interface AppDestination {
 }
 
 sealed interface PerformanceStage {
+  data object SourceChoice : PerformanceStage
+
   data object Camera : PerformanceStage
 
   data class Detecting(val progressStage: ProcessingProgressStage = ProcessingProgressStage.DETECTING) :
@@ -80,6 +86,9 @@ sealed interface PerformanceStage {
 
   data class Unlocking(val photo: GalleryPhoto?, val timings: PipelineTimings? = null) : PerformanceStage
 
+  data class AfterUnlockBackground(val photo: GalleryPhoto, val timings: PipelineTimings? = null) :
+    PerformanceStage
+
   data class Result(val photo: GalleryPhoto, val timings: PipelineTimings? = null) : PerformanceStage
 }
 
@@ -101,6 +110,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   val lockBackgroundPath: StateFlow<String?> =
     repository.lockBackgroundPath.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = null,
+    )
+
+  val afterUnlockBackgroundPath: StateFlow<String?> =
+    repository.afterUnlockBackgroundPath.stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5_000),
       initialValue = null,
@@ -148,6 +164,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       initialValue = InstagramShareTarget.FEED,
     )
 
+  val instagramProfileLink: StateFlow<String> =
+    repository.instagramProfileLink.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = "",
+    )
+
   private val _pinDigits = MutableStateFlow("")
   val pinDigits: StateFlow<String> = _pinDigits.asStateFlow()
 
@@ -178,6 +201,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   private var isProcessingReveal = false
   private var didStartupPreload = false
+  private var lastSourceFromGallery = false
 
   val shouldInterceptVolumeDown: Boolean
     get() {
@@ -190,10 +214,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   fun onAppStart() {
     if (didStartupPreload) return
     didStartupPreload = true
-    CardAssetLoader.preloadAllInBackground(getApplication())
-    if (BuildConfig.DEBUG) {
-      viewModelScope.launch(Dispatchers.IO) {
-        _assetValidationSummary.value = CardAssetValidator.validateAllInDebug(getApplication())
+    val appCtx = getApplication<Application>()
+    CardAssetLoader.preloadAllInBackground(appCtx)
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching { OpenCvInitializer.ensureLoaded() }
+      runCatching { MediaPipeHandSegmenter.warmUp(appCtx) }
+      if (BuildConfig.DEBUG) {
+        _assetValidationSummary.value = CardAssetValidator.validateAllInDebug(appCtx)
       }
     }
   }
@@ -218,12 +245,60 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch { repository.setInstagramShareTarget(target) }
   }
 
+  fun setInstagramProfileLink(link: String) {
+    viewModelScope.launch { repository.setInstagramProfileLink(link) }
+  }
+
   fun openPerformance() {
     _pinDigits.value = ""
     _showWrongPinText.value = false
     _statusBanner.value = null
     isProcessingReveal = false
+    lastSourceFromGallery = false
+    _destination.value = AppDestination.Performance(PerformanceStage.SourceChoice)
+  }
+
+  fun openCameraFromChoice() {
+    lastSourceFromGallery = false
     _destination.value = AppDestination.Performance(PerformanceStage.Camera)
+  }
+
+  fun onGalleryPhotoPicked(uri: Uri) {
+    lastSourceFromGallery = true
+    _destination.value =
+      AppDestination.Performance(PerformanceStage.Detecting(ProcessingProgressStage.DETECTING))
+    viewModelScope.launch {
+      val decoded = repository.decodePickedPhotoForPerformance(uri)
+      if (decoded == null) {
+        _destination.value =
+          AppDestination.Performance(
+            PerformanceStage.DetectionFailed("Could not read selected gallery image"),
+          )
+        return@launch
+      }
+      val bmpW = decoded.bitmap.width.toFloat().coerceAtLeast(1f)
+      val bmpH = decoded.bitmap.height.toFloat().coerceAtLeast(1f)
+      val normH = (0.70f * (bmpW / bmpH) / DetectedCardQuad.CARD_ASPECT_RATIO).coerceIn(0.28f, 0.88f)
+      val normW = (normH * DetectedCardQuad.CARD_ASPECT_RATIO * (bmpH / bmpW)).coerceIn(0.24f, 0.88f)
+      val guideQuad =
+        DetectedCardQuad(
+          topLeft = PointF2D(0.5f - normW * 0.5f, 0.5f - normH * 0.5f),
+          topRight = PointF2D(0.5f + normW * 0.5f, 0.5f - normH * 0.5f),
+          bottomRight = PointF2D(0.5f + normW * 0.5f, 0.5f + normH * 0.5f),
+          bottomLeft = PointF2D(0.5f - normW * 0.5f, 0.5f + normH * 0.5f),
+        )
+      onPhotoCaptured(
+        CapturedCameraPayload(
+          workingBitmap = decoded.bitmap,
+          originalWidth = decoded.originalWidth,
+          originalHeight = decoded.originalHeight,
+          decodeMs = decoded.decodeMs,
+          guideQuad = guideQuad,
+          previewQuad = null,
+          fromGallery = true,
+        ),
+      )
+    }
   }
 
   fun openAssetGallery() {
@@ -301,6 +376,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun onPhotoCaptured(payload: CapturedCameraPayload) {
+    lastSourceFromGallery = payload.fromGallery
     _destination.value =
       AppDestination.Performance(PerformanceStage.Detecting(ProcessingProgressStage.DETECTING))
     viewModelScope.launch {
@@ -310,6 +386,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             source = payload.workingBitmap,
             guideQuad = payload.guideQuad,
             previewQuad = payload.previewQuad,
+            allowFullFrameSearch = payload.fromGallery,
           )
         }
       val verified = outcome.target
@@ -340,7 +417,9 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _pinDigits.value = ""
     _showWrongPinText.value = false
     isProcessingReveal = false
-    _destination.value = AppDestination.Performance(PerformanceStage.Camera)
+    val nextStage =
+      if (lastSourceFromGallery) PerformanceStage.SourceChoice else PerformanceStage.Camera
+    _destination.value = AppDestination.Performance(nextStage)
   }
 
   fun onVolumeDownPressed(): Boolean {
@@ -444,20 +523,40 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             )
           delay(270)
           _pinDigits.value = ""
-          _destination.value =
-            if (commitResult.photo != null) {
+          if (commitResult.photo == null) {
+            _destination.value =
+              AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
+          } else if (onlineModeEnabled.value) {
+            _destination.value =
               AppDestination.Performance(
                 PerformanceStage.Result(commitResult.photo, commitResult.timings),
               )
-            } else {
-              AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
-            }
-          if (finalPhoto != null && onlineModeEnabled.value) {
             _pendingInstagramSharePhoto.value = finalPhoto
+          } else {
+            _destination.value =
+              AppDestination.Performance(
+                PerformanceStage.AfterUnlockBackground(commitResult.photo, commitResult.timings),
+              )
           }
           isProcessingReveal = false
         }
       }
+    }
+  }
+
+  fun onAfterUnlockBackgroundTapped() {
+    val perf = _destination.value as? AppDestination.Performance ?: return
+    val afterStage = perf.stage as? PerformanceStage.AfterUnlockBackground ?: return
+    _destination.value =
+      AppDestination.Performance(PerformanceStage.Result(afterStage.photo, afterStage.timings))
+  }
+
+  fun triggerManualInstagramPost(photo: GalleryPhoto) {
+    viewModelScope.launch {
+      if (!onlineModeEnabled.value) {
+        repository.setOnlineModeEnabled(true)
+      }
+      _pendingInstagramSharePhoto.value = photo
     }
   }
 
@@ -555,14 +654,29 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       val ok = repository.setLockBackground(uri)
       _statusBanner.value =
-        if (ok) "Lock screen background updated" else "Could not load selected image"
+        if (ok) "Unlock screen background updated" else "Could not load selected image"
     }
   }
 
   fun resetLockBackground() {
     viewModelScope.launch {
       repository.resetLockBackground()
-      _statusBanner.value = "Restored default lock screen wallpaper"
+      _statusBanner.value = "Restored default unlock screen wallpaper"
+    }
+  }
+
+  fun setAfterUnlockBackground(uri: Uri) {
+    viewModelScope.launch {
+      val ok = repository.setAfterUnlockBackground(uri)
+      _statusBanner.value =
+        if (ok) "After unlock background updated" else "Could not load selected image"
+    }
+  }
+
+  fun resetAfterUnlockBackground() {
+    viewModelScope.launch {
+      repository.resetAfterUnlockBackground()
+      _statusBanner.value = "Restored default after-unlock background"
     }
   }
 

@@ -31,12 +31,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SaveAlt
@@ -48,6 +50,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -89,22 +93,28 @@ import java.io.File
 @Composable
 fun OptionsScreen(
   lockBackgroundPath: String?,
+  afterUnlockBackgroundPath: String? = null,
   galleryPhotos: List<GalleryPhoto>,
   lastPerformancePhotoId: String?,
   autoCaptureEnabled: Boolean,
   autoSaveToGallery: Boolean,
   onlineModeEnabled: Boolean = false,
   instagramShareTarget: InstagramShareTarget = InstagramShareTarget.FEED,
+  instagramProfileLink: String = "",
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
   onPickLockBackground: (android.net.Uri) -> Unit,
   onResetLockBackground: () -> Unit,
+  onPickAfterUnlockBackground: (android.net.Uri) -> Unit = {},
+  onResetAfterUnlockBackground: () -> Unit = {},
   onAddGalleryPhotos: (List<android.net.Uri>) -> Unit,
   onOpenGallery: () -> Unit,
   onToggleAutoCapture: (Boolean) -> Unit,
   onToggleAutoSaveToGallery: (Boolean) -> Unit,
   onToggleOnlineMode: (Boolean) -> Unit = {},
   onSelectInstagramTarget: (InstagramShareTarget) -> Unit = {},
+  onUpdateInstagramProfileLink: (String) -> Unit = {},
+  onOpenInstagramProfile: (String) -> Unit = {},
   onResetLastPerformancePhoto: () -> Unit,
   onBack: () -> Unit,
 ) {
@@ -123,12 +133,19 @@ fun OptionsScreen(
       if (uri != null) onPickLockBackground(uri)
     }
 
+  val afterUnlockBgPicker =
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+      if (uri != null) onPickAfterUnlockBackground(uri)
+    }
+
   val galleryMultiPicker =
     rememberLauncherForActivityResult(
       ActivityResultContracts.PickMultipleVisualMedia(maxItems = 25),
     ) { uris ->
       if (uris.isNotEmpty()) onAddGalleryPhotos(uris)
     }
+
+  var igLinkDraft by remember(instagramProfileLink) { mutableStateOf(instagramProfileLink) }
 
   var showSecretGuide by remember { mutableStateOf(false) }
 
@@ -177,21 +194,41 @@ fun OptionsScreen(
           modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth(),
           verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-          // 1. Lock Screen Background
+          // 1. Unlock screen background image & After unlock background image
           Surface(
             shape = RoundedCornerShape(22.dp),
             color = ObsidianCard,
             border = BorderStroke(1.dp, ObsidianBorder),
           ) {
-            Row(
+            Column(
               modifier = Modifier.fillMaxWidth().padding(18.dp),
-              verticalAlignment = Alignment.CenterVertically,
+              horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-              // Mini phone wallpaper preview
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                  imageVector = Icons.Rounded.Wallpaper,
+                  contentDescription = null,
+                  tint = ChampagneGold,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = stringResource(R.string.option_lock_bg_title),
+                  style = MaterialTheme.typography.titleMedium,
+                  color = SilverText,
+                )
+              }
+              Spacer(modifier = Modifier.height(6.dp))
+              Text(
+                text = stringResource(R.string.option_lock_bg_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MutedText,
+              )
+              Spacer(modifier = Modifier.height(12.dp))
               Box(
                 modifier =
                   Modifier
-                    .size(width = 64.dp, height = 108.dp)
+                    .size(width = 128.dp, height = 90.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .border(1.dp, ObsidianBorder, RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.TopCenter,
@@ -199,14 +236,14 @@ fun OptionsScreen(
                 if (lockBackgroundPath != null && File(lockBackgroundPath).exists()) {
                   AsyncImage(
                     model = File(lockBackgroundPath),
-                    contentDescription = "Lock screen preview",
+                    contentDescription = "Unlock screen preview",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                   )
                 } else {
                   Image(
                     painter = painterResource(id = R.drawable.img_default_wallpaper),
-                    contentDescription = "Default wallpaper preview",
+                    contentDescription = "Default unlock wallpaper preview",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                   )
@@ -216,57 +253,113 @@ fun OptionsScreen(
                   fontSize = 11.sp,
                   fontWeight = FontWeight.Light,
                   color = Color.White,
-                  modifier = Modifier.padding(top = 14.dp),
+                  modifier = Modifier.padding(top = 10.dp),
                 )
               }
-
-              Spacer(modifier = Modifier.width(16.dp))
-
-              Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                  Icon(
-                    imageVector = Icons.Rounded.Wallpaper,
-                    contentDescription = null,
-                    tint = ChampagneGold,
-                    modifier = Modifier.size(18.dp),
-                  )
-                  Spacer(modifier = Modifier.width(8.dp))
+              Spacer(modifier = Modifier.height(8.dp))
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                TextButton(
+                  onClick = {
+                    lockBgPicker.launch(
+                      PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                  },
+                  modifier = Modifier.height(44.dp).testTag("options_change_wallpaper_button"),
+                ) {
                   Text(
-                    text = stringResource(R.string.option_lock_bg_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = SilverText,
+                    text = stringResource(R.string.action_change),
+                    color = ChampagneGold,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
                   )
                 }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                  text = stringResource(R.string.option_lock_bg_desc),
-                  style = MaterialTheme.typography.bodyMedium,
-                  color = MutedText,
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                  Button(
-                    onClick = {
-                      lockBgPicker.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                      )
-                    },
-                    colors =
-                      ButtonDefaults.buttonColors(
-                        containerColor = ChampagneGold,
-                        contentColor = ObsidianBg,
-                      ),
-                    modifier = Modifier.height(42.dp).testTag("options_change_wallpaper_button"),
+                if (lockBackgroundPath != null) {
+                  TextButton(
+                    onClick = onResetLockBackground,
+                    modifier = Modifier.height(44.dp),
                   ) {
-                    Text("Choose Photo")
+                    Text("Default", color = MutedText)
                   }
-                  if (lockBackgroundPath != null) {
-                    TextButton(
-                      onClick = onResetLockBackground,
-                      modifier = Modifier.height(42.dp),
-                    ) {
-                      Text("Default", color = MutedText)
-                    }
+                }
+              }
+
+              Spacer(modifier = Modifier.height(10.dp))
+              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.65f))
+              Spacer(modifier = Modifier.height(14.dp))
+
+              Text(
+                text = stringResource(R.string.option_after_unlock_bg_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = SilverText,
+              )
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = stringResource(R.string.option_after_unlock_bg_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MutedText,
+              )
+              Spacer(modifier = Modifier.height(12.dp))
+              val afterPreviewPath =
+                when {
+                  afterUnlockBackgroundPath != null && File(afterUnlockBackgroundPath).exists() ->
+                    afterUnlockBackgroundPath
+                  lockBackgroundPath != null && File(lockBackgroundPath).exists() ->
+                    lockBackgroundPath
+                  else -> null
+                }
+              Box(
+                modifier =
+                  Modifier
+                    .size(width = 92.dp, height = 160.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center,
+              ) {
+                if (afterPreviewPath != null) {
+                  AsyncImage(
+                    model = File(afterPreviewPath),
+                    contentDescription = "After unlock background preview",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                  )
+                } else {
+                  Image(
+                    painter = painterResource(id = R.drawable.img_default_wallpaper),
+                    contentDescription = "Default after unlock preview",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                  )
+                }
+              }
+              Spacer(modifier = Modifier.height(8.dp))
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                TextButton(
+                  onClick = {
+                    afterUnlockBgPicker.launch(
+                      PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                  },
+                  modifier = Modifier.height(44.dp).testTag("options_change_after_unlock_button"),
+                ) {
+                  Text(
+                    text = stringResource(R.string.action_change),
+                    color = ChampagneGold,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                  )
+                }
+                if (afterUnlockBackgroundPath != null) {
+                  TextButton(
+                    onClick = onResetAfterUnlockBackground,
+                    modifier = Modifier.height(44.dp),
+                  ) {
+                    Text("Default", color = MutedText)
                   }
                 }
               }
@@ -527,9 +620,90 @@ fun OptionsScreen(
                 )
               }
 
-              AnimatedVisibility(visible = onlineModeEnabled) {
+              Column(modifier = Modifier.fillMaxWidth().padding(top = 14.dp)) {
+                Text(
+                  text = stringResource(R.string.option_instagram_link_label),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = ChampagneGold,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
-                  modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  OutlinedTextField(
+                    value = igLinkDraft,
+                    onValueChange = { updated ->
+                      igLinkDraft = updated
+                      onUpdateInstagramProfileLink(updated)
+                    },
+                    placeholder = {
+                      Text(
+                        text = stringResource(R.string.option_instagram_link_hint),
+                        fontSize = 12.sp,
+                        color = MutedText.copy(alpha = 0.7f),
+                      )
+                    },
+                    leadingIcon = {
+                      Icon(
+                        imageVector = Icons.Rounded.Link,
+                        contentDescription = null,
+                        tint = ChampagneGold,
+                        modifier = Modifier.size(18.dp),
+                      )
+                    },
+                    singleLine = true,
+                    colors =
+                      OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = SilverText,
+                        unfocusedTextColor = SilverText,
+                        focusedBorderColor = ChampagneGold,
+                        unfocusedBorderColor = ObsidianBorder,
+                        focusedContainerColor = ObsidianCardElevated,
+                        unfocusedContainerColor = ObsidianCardElevated,
+                        cursorColor = ChampagneGold,
+                      ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier =
+                      Modifier
+                        .weight(1f)
+                        .testTag("options_instagram_link_input"),
+                  )
+                  Button(
+                    onClick = {
+                      onUpdateInstagramProfileLink(igLinkDraft)
+                      onOpenInstagramProfile(igLinkDraft)
+                    },
+                    colors =
+                      ButtonDefaults.buttonColors(
+                        containerColor = ChampagneGold,
+                        contentColor = ObsidianBg,
+                      ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier =
+                      Modifier
+                        .height(52.dp)
+                        .testTag("options_instagram_connect_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                      contentDescription = stringResource(R.string.option_instagram_connect),
+                      modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                      text = stringResource(R.string.option_instagram_connect),
+                      fontWeight = FontWeight.SemiBold,
+                      fontSize = 12.sp,
+                    )
+                  }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                   listOf(

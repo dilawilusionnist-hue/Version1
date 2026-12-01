@@ -83,8 +83,8 @@ fun HomeScreen(
               Brush.radialGradient(
                 colors =
                   listOf(
-                    ChampagneGold.copy(alpha = 0.11f),
-                    Color(0xFF1B2136).copy(alpha = 0.16f),
+                    ChampagneGold.copy(alpha = 0.14f),
+                    Color(0xFF2B210B).copy(alpha = 0.22f),
                     Color.Transparent,
                   ),
                 center = Offset(size.width * 0.35f, size.height * 0.25f),
@@ -121,7 +121,7 @@ fun HomeScreen(
           Box(contentAlignment = Alignment.Center) {
             Icon(
               imageVector = Icons.Rounded.AutoAwesome,
-              contentDescription = "Arcana emblem",
+              contentDescription = "Mind-Print emblem",
               tint = ChampagneGold,
               modifier = Modifier.size(24.dp),
             )
@@ -170,7 +170,7 @@ fun HomeScreen(
             accentColor = ChampagneGold,
             containerBrush =
               Brush.verticalGradient(
-                colors = listOf(Color(0xFF212432), ObsidianCard),
+                colors = listOf(Color(0xFF241D10), ObsidianCard),
               ),
             borderColor = ChampagneGold.copy(alpha = 0.45f),
             suitColor = ChampagneGold.copy(alpha = 0.45f),

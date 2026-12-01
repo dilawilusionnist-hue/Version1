@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -69,9 +70,163 @@ import com.example.ui.theme.MutedText
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.SilverText
 import java.io.File
 import kotlinx.coroutines.delay
+
+@Composable
+fun PerformanceSourceChoiceScreen(
+  onTakeCamera: () -> Unit,
+  onTakeFromGallery: () -> Unit,
+  onBackToHome: () -> Unit,
+) {
+  BackHandler { onBackToHome() }
+
+  Box(
+    modifier =
+      Modifier
+        .fillMaxSize()
+        .background(ObsidianBg)
+        .statusBarsPadding()
+        .navigationBarsPadding()
+        .testTag("performance_source_choice_screen"),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      IconButton(
+        onClick = onBackToHome,
+        modifier = Modifier.size(48.dp).testTag("source_choice_back_button"),
+      ) {
+        Icon(
+          imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+          contentDescription = "Back",
+          tint = SilverText,
+        )
+      }
+      Spacer(modifier = Modifier.width(6.dp))
+      Text(
+        text = stringResource(R.string.performance_source_title),
+        style = MaterialTheme.typography.titleLarge,
+        color = SilverText,
+      )
+    }
+
+    Column(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .widthIn(max = 520.dp)
+          .align(Alignment.TopCenter)
+          .padding(top = 84.dp, start = 20.dp, end = 20.dp),
+      verticalArrangement = Arrangement.spacedBy(24.dp),
+    ) {
+      Button(
+        onClick = onTakeCamera,
+        shape = RoundedCornerShape(10.dp),
+        colors =
+          ButtonDefaults.buttonColors(
+            containerColor = ChampagneGold,
+            contentColor = ObsidianBg,
+          ),
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .height(104.dp)
+            .testTag("performance_take_camera_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.CameraAlt,
+          contentDescription = null,
+          modifier = Modifier.size(22.dp),
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+          text = stringResource(R.string.action_take_camera).uppercase(),
+          fontSize = 18.sp,
+          fontWeight = FontWeight.Bold,
+          letterSpacing = 1.4.sp,
+        )
+      }
+
+      Button(
+        onClick = onTakeFromGallery,
+        shape = RoundedCornerShape(10.dp),
+        colors =
+          ButtonDefaults.buttonColors(
+            containerColor = ChampagneGold,
+            contentColor = ObsidianBg,
+          ),
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .height(104.dp)
+            .testTag("performance_take_gallery_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.PhotoLibrary,
+          contentDescription = null,
+          modifier = Modifier.size(22.dp),
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+          text = stringResource(R.string.action_take_gallery).uppercase(),
+          fontSize = 18.sp,
+          fontWeight = FontWeight.Bold,
+          letterSpacing = 1.4.sp,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+fun AfterUnlockBackgroundScreen(
+  afterUnlockBackgroundPath: String?,
+  fallbackLockBackgroundPath: String?,
+  onTap: () -> Unit,
+  onBackToHome: () -> Unit,
+) {
+  BackHandler { onBackToHome() }
+
+  val resolvedPath =
+    when {
+      afterUnlockBackgroundPath != null && File(afterUnlockBackgroundPath).exists() ->
+        afterUnlockBackgroundPath
+      fallbackLockBackgroundPath != null && File(fallbackLockBackgroundPath).exists() ->
+        fallbackLockBackgroundPath
+      else -> null
+    }
+
+  Box(
+    modifier =
+      Modifier
+        .fillMaxSize()
+        .background(Color.Black)
+        .pointerInput(resolvedPath) {
+          detectTapGestures(onTap = { onTap() })
+        }
+        .testTag("after_unlock_background_screen"),
+  ) {
+    if (resolvedPath != null) {
+      AsyncImage(
+        model = File(resolvedPath),
+        contentDescription = "After unlock background",
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    } else {
+      Image(
+        painter = painterResource(id = R.drawable.img_default_wallpaper),
+        contentDescription = "After unlock background",
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
+  }
+}
 
 @Composable
 fun DetectingCardScreen(
@@ -300,7 +455,7 @@ fun ResultScreen(
     modifier =
       Modifier
         .fillMaxSize()
-        .background(Color(0xFF0B0C10))
+        .background(ObsidianBg)
         .testTag("result_screen"),
   ) {
     // Full-screen zoomable generated photo
@@ -407,7 +562,7 @@ fun ResultScreen(
 
     // Bottom Result Bar: timings strip + two clear action buttons (Retake and Save / Share)
     Surface(
-      color = Color(0xFF0E0F14).copy(alpha = 0.94f),
+      color = ObsidianSurface.copy(alpha = 0.94f),
       border = BorderStroke(1.dp, ObsidianBorder),
       modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
     ) {

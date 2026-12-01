@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/ic_arcana_foreground"
+        android:drawable="@drawable/ic_mind_print_foreground"
         android:gravity="center" />
 </layer-list>

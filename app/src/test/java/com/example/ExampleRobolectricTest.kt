@@ -22,7 +22,7 @@ class ExampleRobolectricTest {
   fun `read string and creator resources from context`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("Arcana", appName)
+    assertEquals("Mind-Print", appName)
     assertEquals("Created by: THE DW", context.getString(R.string.created_by_the_dw))
     assertTrue(R.drawable.img_creator_logo != 0)
   }
