@@ -351,6 +351,18 @@ object BlankCardProcessor {
 
     if (sceneStats.blurSigma >= 0.20) {
       Imgproc.GaussianBlur(pool.workInkBgr, pool.workInkBgr, Size(0.0, 0.0), sceneStats.blurSigma)
+    } else if (MagicPipelineConstants.UNSHARP_AMOUNT > 0.0) {
+      val softInk = Mat()
+      Imgproc.GaussianBlur(pool.workInkBgr, softInk, Size(0.0, 0.0), 0.85)
+      Core.addWeighted(
+        pool.workInkBgr,
+        1.0 + MagicPipelineConstants.UNSHARP_AMOUNT,
+        softInk,
+        -MagicPipelineConstants.UNSHARP_AMOUNT,
+        0.0,
+        pool.workInkBgr,
+      )
+      softInk.release()
     }
 
     val flatCount3 = workW * workH * 3
@@ -374,13 +386,13 @@ object BlankCardProcessor {
     pool.printedFlatBgr.create(workH, workW, CvType.CV_8UC3)
     pool.printedFlatBgr.put(0, 0, pool.printedFlatBytes)
 
-    // 3) Single warpPerspective of the printed card back into the ROI + analytical 4x geometric mask
+    // 3) Single INTER_CUBIC warpPerspective of the printed card back into the ROI + analytical 4x geometric mask
     Imgproc.warpPerspective(
       pool.printedFlatBgr,
       pool.warpedPrintedRoi,
       hCardToRoi,
       Size(roiW.toDouble(), roiH.toDouble()),
-      Imgproc.INTER_LINEAR,
+      Imgproc.INTER_CUBIC,
       Core.BORDER_REPLICATE,
     )
 
@@ -2203,9 +2215,9 @@ object BlankCardProcessor {
   internal fun computeAdaptiveBlurSigma(edgeSharpness: Double?, lapNormStd: Double): Double {
     val lapSharpness = (lapNormStd * 2.2).coerceIn(0.05, 0.50)
     val combined =
-      if (edgeSharpness != null) 0.70 * edgeSharpness + 0.30 * lapSharpness
+      if (edgeSharpness != null) 0.90 * edgeSharpness + 0.10 * lapSharpness
       else lapSharpness
-    return ((0.37 - combined) * 3.3).coerceIn(0.0, 1.35)
+    return ((0.27 - combined) * 3.0).coerceIn(0.0, 0.95)
   }
 
   private fun measureCardEdgeSharpness(roiBgr: Mat, pts: List<PointF2D>): Double? {

@@ -847,4 +847,47 @@ class PipelineVerificationTest {
       assertTrue(jsonText.contains("\"passedCount\": 1"))
       savedFile.delete()
     }
+
+  @Test
+  fun `full-res boundary collar refinement snaps upsampled finger contour to skin edge and sharp camera shots stay unblurred`() {
+    // 1. Sharp camera photo with low blank interior laplacian std MUST stay 0.0 blur (no soft smear)
+    val sharpBlankSigma = BlankCardProcessor.computeAdaptiveBlurSigma(edgeSharpness = 0.31, lapNormStd = 0.04)
+    assertEquals(0.0, sharpBlankSigma, 1e-6)
+
+    // 2. Boundary collar refinement removes 3px pale upsample bleed over bright white card while keeping thumb core intact
+    val w = 80
+    val h = 80
+    val argb = IntArray(w * h)
+    val noisyMask = ByteArray(w * h)
+    val trueFingerRight = 40
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val idx = y * w + x
+        val isTrueFinger = x <= trueFingerRight
+        argb[idx] =
+          if (isTrueFinger) (0xFF shl 24) or (196 shl 16) or (136 shl 8) or 106
+          else (0xFF shl 24) or (240 shl 16) or (240 shl 8) or 238
+        // Simulated upsampled 320px mask bleeding 3px onto white card (x <= 43)
+        if (x <= trueFingerRight + 3) {
+          noisyMask[idx] = 255.toByte()
+        }
+      }
+    }
+
+    val refined = MediaPipeHandSegmenter.refineMaskBoundaryCollarPure(
+      roiArgbPixels = argb,
+      binaryMask = noisyMask,
+      w = w,
+      h = h,
+      collarRadiusPx = MagicPipelineConstants.HAND_BOUNDARY_COLLAR_RADIUS_PX,
+    )
+
+    // Eroded interior skin strictly preserved
+    assertEquals(255, refined[40 * w + 25].toInt() and 0xFF)
+    // True finger edge at x=40 stays foreground
+    assertEquals(255, refined[40 * w + trueFingerRight].toInt() and 0xFF)
+    // Over-upsampled white card bleed at x=42..43 cleanly snapped back to background 0
+    assertEquals(0, refined[40 * w + (trueFingerRight + 2)].toInt() and 0xFF)
+    assertEquals(0, refined[40 * w + (trueFingerRight + 3)].toInt() and 0xFF)
+  }
 }

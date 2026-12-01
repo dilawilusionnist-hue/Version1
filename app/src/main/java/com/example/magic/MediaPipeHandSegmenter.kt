@@ -658,6 +658,235 @@ object MediaPipeHandSegmenter {
   }
 
   /**
+   * Full-ROI-resolution boundary-band refinement around the upsampled [binaryMask] contour.
+   * Only pixels within [collarRadiusPx] of the mask boundary (outside guaranteed interior
+   * eroded core and inside dilated band) are re-evaluated against full-resolution skin vs
+   * local neutral card paper RGB + chroma prototypes. Eliminates coarse ~4-5px upsampling
+   * stair-steps and pale seam halos along thumb/finger edges without slowing ROI processing.
+   */
+  internal fun refineMaskBoundaryCollarPure(
+    roiArgbPixels: IntArray,
+    binaryMask: ByteArray,
+    w: Int,
+    h: Int,
+    collarRadiusPx: Int = MagicPipelineConstants.HAND_BOUNDARY_COLLAR_RADIUS_PX,
+  ): ByteArray {
+    val n = w * h
+    if (n == 0 || roiArgbPixels.size != n || binaryMask.size != n || collarRadiusPx <= 0) {
+      return binaryMask.copyOf()
+    }
+
+    val r = collarRadiusPx.coerceIn(2, 8)
+    val rowDil = ByteArray(n)
+    val dilated = ByteArray(n)
+    val rowEr = ByteArray(n)
+    val eroded = ByteArray(n)
+
+    // Fast separable 1D box dilate / erode in O(w * h)
+    for (y in 0 until h) {
+      val rowOff = y * w
+      var runSum = 0
+      for (x in 0 until min(w, r)) {
+        if ((binaryMask[rowOff + x].toInt() and 0xFF) >= 128) runSum++
+      }
+      for (x in 0 until w) {
+        val addX = x + r
+        if (addX < w && (binaryMask[rowOff + addX].toInt() and 0xFF) >= 128) runSum++
+        val remX = x - r - 1
+        if (remX >= 0 && (binaryMask[rowOff + remX].toInt() and 0xFF) >= 128) runSum--
+        val span = min(w - 1, x + r) - max(0, x - r) + 1
+        rowDil[rowOff + x] = if (runSum > 0) 1 else 0
+        rowEr[rowOff + x] = if (runSum >= span) 1 else 0
+      }
+    }
+
+    for (x in 0 until w) {
+      var dilSum = 0
+      var erSum = 0
+      for (y in 0 until min(h, r)) {
+        val idx = y * w + x
+        if (rowDil[idx].toInt() != 0) dilSum++
+        if (rowEr[idx].toInt() != 0) erSum++
+      }
+      for (y in 0 until h) {
+        val addY = y + r
+        if (addY < h) {
+          val aIdx = addY * w + x
+          if (rowDil[aIdx].toInt() != 0) dilSum++
+          if (rowEr[aIdx].toInt() != 0) erSum++
+        }
+        val remY = y - r - 1
+        if (remY >= 0) {
+          val rIdx = remY * w + x
+          if (rowDil[rIdx].toInt() != 0) dilSum--
+          if (rowEr[rIdx].toInt() != 0) erSum--
+        }
+        val span = min(h - 1, y + r) - max(0, y - r) + 1
+        val idx = y * w + x
+        dilated[idx] = if (dilSum > 0) 1 else 0
+        eroded[idx] = if (erSum >= span) 1 else 0
+      }
+    }
+
+    // Build coarse local prototypes for guaranteed interior skin (eroded) and exterior background (!dilated)
+    val cell = 24
+    val gw = (w + cell - 1) / cell
+    val gh = (h + cell - 1) / cell
+    val gCount = gw * gh
+    val sSumR = LongArray(gCount); val sSumG = LongArray(gCount); val sSumB = LongArray(gCount); val sCnt = IntArray(gCount)
+    val bSumR = LongArray(gCount); val bSumG = LongArray(gCount); val bSumB = LongArray(gCount); val bCnt = IntArray(gCount)
+    val paperAList = ArrayList<Float>(256)
+    val paperBList = ArrayList<Float>(256)
+
+    var gSkinR = 0L; var gSkinG = 0L; var gSkinB = 0L; var gSkinN = 0
+    var gBgR = 0L; var gBgG = 0L; var gBgB = 0L; var gBgN = 0
+
+    for (y in 0 until h step 2) {
+      val gy = y / cell
+      val rowOff = y * w
+      for (x in 0 until w step 2) {
+        val idx = rowOff + x
+        val gi = gy * gw + (x / cell)
+        val c = roiArgbPixels[idx]
+        val cr = (c ushr 16) and 0xFF
+        val cg = (c ushr 8) and 0xFF
+        val cb = c and 0xFF
+        if (eroded[idx].toInt() != 0) {
+          sSumR[gi] += cr; sSumG[gi] += cg; sSumB[gi] += cb; sCnt[gi]++
+          gSkinR += cr; gSkinG += cg; gSkinB += cb; gSkinN++
+        } else if (dilated[idx].toInt() == 0) {
+          bSumR[gi] += cr; bSumG[gi] += cg; bSumB[gi] += cb; bCnt[gi]++
+          gBgR += cr; gBgG += cg; gBgB += cb; gBgN++
+          val spread = max(cr, max(cg, cb)) - min(cr, min(cg, cb))
+          val luma = 0.299f * cr + 0.587f * cg + 0.114f * cb
+          if (luma >= 120f && spread <= 26 && paperAList.size < 512) {
+            val (_, pa, pb) = rgbToLab8(cr, cg, cb)
+            paperAList.add(pa)
+            paperBList.add(pb)
+          }
+        }
+      }
+    }
+
+    if (gSkinN < 8 || gBgN < 8) return binaryMask.copyOf()
+    val defSkinR = gSkinR.toFloat() / gSkinN
+    val defSkinG = gSkinG.toFloat() / gSkinN
+    val defSkinB = gSkinB.toFloat() / gSkinN
+    val defBgR = gBgR.toFloat() / gBgN
+    val defBgG = gBgG.toFloat() / gBgN
+    val defBgB = gBgB.toFloat() / gBgN
+
+    val paperA: Float
+    val paperB: Float
+    if (paperAList.size >= 8) {
+      paperAList.sort()
+      paperBList.sort()
+      paperA = paperAList[paperAList.size / 2]
+      paperB = paperBList[paperBList.size / 2]
+    } else {
+      paperA = 128f
+      paperB = 128f
+    }
+
+    val out = ByteArray(n)
+    for (i in 0 until n) {
+      out[i] = if (eroded[i].toInt() != 0) 255.toByte() else 0.toByte()
+    }
+
+    // Re-evaluate ONLY narrow collar pixels (dilated && !eroded) at full ROI resolution
+    for (y in 0 until h) {
+      val rowOff = y * w
+      val gy = y / cell
+      for (x in 0 until w) {
+        val idx = rowOff + x
+        if (dilated[idx].toInt() == 0 || eroded[idx].toInt() != 0) continue
+
+        val gx = x / cell
+        var lsR = 0L; var lsG = 0L; var lsB = 0L; var lsN = 0
+        var lbR = 0L; var lbG = 0L; var lbB = 0L; var lbN = 0
+        for (dy in -1..1) {
+          val ny = gy + dy
+          if (ny !in 0 until gh) continue
+          for (dx in -1..1) {
+            val nx = gx + dx
+            if (nx !in 0 until gw) continue
+            val ni = ny * gw + nx
+            if (sCnt[ni] > 0) { lsR += sSumR[ni]; lsG += sSumG[ni]; lsB += sSumB[ni]; lsN += sCnt[ni] }
+            if (bCnt[ni] > 0) { lbR += bSumR[ni]; lbG += bSumG[ni]; lbB += bSumB[ni]; lbN += bCnt[ni] }
+          }
+        }
+        val skinR = if (lsN >= 4) lsR.toFloat() / lsN else defSkinR
+        val skinG = if (lsN >= 4) lsG.toFloat() / lsN else defSkinG
+        val skinB = if (lsN >= 4) lsB.toFloat() / lsN else defSkinB
+        val bgR = if (lbN >= 4) lbR.toFloat() / lbN else defBgR
+        val bgG = if (lbN >= 4) lbG.toFloat() / lbN else defBgG
+        val bgB = if (lbN >= 4) lbB.toFloat() / lbN else defBgB
+
+        val c = roiArgbPixels[idx]
+        val cr = (c ushr 16) and 0xFF
+        val cg = (c ushr 8) and 0xFF
+        val cb = c and 0xFF
+
+        val dSkin = sqrt(
+          (cr - skinR) * (cr - skinR) +
+            (cg - skinG) * (cg - skinG) +
+            (cb - skinB) * (cb - skinB),
+        )
+        val dBg = sqrt(
+          (cr - bgR) * (cr - bgR) +
+            (cg - bgG) * (cg - bgG) +
+            (cb - bgB) * (cb - bgB),
+        )
+
+        val yVal = 0.299f * cr + 0.587f * cg + 0.114f * cb
+        val ycbcrCb = 128f - 0.168736f * cr - 0.331264f * cg + 0.5f * cb
+        val ycbcrCr = 128f + 0.5f * cr - 0.418688f * cg - 0.081312f * cb
+        val (_, labA, labB) = rgbToLab8(cr, cg, cb)
+        val chromaDiff = hypot(labA - paperA, labB - paperB)
+
+        val hasSkinChroma =
+          yVal >= 18f &&
+            ((ycbcrCb in 74f..131f && ycbcrCr in 131f..182f && cr >= cb) ||
+              (labA in 133f..180f && labB in 126f..178f && cr >= cb) ||
+              (chromaDiff >= 10.5f && cr >= cb - 2))
+
+        val bgSpread = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
+        val isFg =
+          if (bgSpread <= 32f) {
+            dSkin + 6f < dBg || (hasSkinChroma && dSkin <= dBg * 1.10f)
+          } else {
+            hasSkinChroma || (dSkin + 10f < dBg)
+          }
+        if (isFg) {
+          out[idx] = 255.toByte()
+        }
+      }
+    }
+
+    // Light 3x3 majority cleanup strictly inside the collar to avoid single-pixel jagged spurs
+    val smoothed = out.copyOf()
+    for (y in 1 until h - 1) {
+      val rowOff = y * w
+      for (x in 1 until w - 1) {
+        val idx = rowOff + x
+        if (dilated[idx].toInt() == 0 || eroded[idx].toInt() != 0) continue
+        var neighbors = 0
+        for (dy in -1..1) {
+          val nRow = (y + dy) * w
+          for (dx in -1..1) {
+            if (dx == 0 && dy == 0) continue
+            if ((out[nRow + x + dx].toInt() and 0xFF) >= 128) neighbors++
+          }
+        }
+        val self = (out[idx].toInt() and 0xFF) >= 128
+        if (self && neighbors <= 2) smoothed[idx] = 0.toByte()
+        else if (!self && neighbors >= 6) smoothed[idx] = 255.toByte()
+      }
+    }
+    return smoothed
+  }
+
+  /**
    * Kept for unit-test compatibility: flat-card Lab border-connected occluder helper.
    */
   internal fun buildLabBorderConnectedMaskPure(
@@ -889,13 +1118,16 @@ object MediaPipeHandSegmenter {
       Imgproc.resize(workMat, fullMat, Size(roiW.toDouble(), roiH.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
       workMat.release()
 
-      // Binarize & refill any residual interior holes at full ROI resolution
+      // Binarize, snap narrow boundary collar to full ROI resolution, & refill any interior holes
       val fullBin = ByteArray(roiW * roiH)
       fullMat.get(0, 0, fullBin)
       for (i in fullBin.indices) {
         fullBin[i] = if ((fullBin[i].toInt() and 0xFF) >= 128) 255.toByte() else 0.toByte()
       }
-      val fullFilled = floodFillHolesPure(fullBin, roiW, roiH)
+      val fullRoiPixels = IntArray(roiW * roiH)
+      photo.getPixels(fullRoiPixels, 0, roiW, cropRect.left, cropRect.top, roiW, roiH)
+      val refinedCollar = refineMaskBoundaryCollarPure(fullRoiPixels, fullBin, roiW, roiH)
+      val fullFilled = floodFillHolesPure(refinedCollar, roiW, roiH)
       fullMat.put(0, 0, fullFilled)
 
       // Dilate 1-2 px toward the card side
