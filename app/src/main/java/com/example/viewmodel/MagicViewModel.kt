@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.R
+import com.example.data.InstagramShareTarget
 import com.example.data.MagicRepository
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
@@ -133,6 +134,20 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       initialValue = true,
     )
 
+  val onlineModeEnabled: StateFlow<Boolean> =
+    repository.onlineModeEnabled.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = false,
+    )
+
+  val instagramShareTarget: StateFlow<InstagramShareTarget> =
+    repository.instagramShareTarget.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = InstagramShareTarget.FEED,
+    )
+
   private val _pinDigits = MutableStateFlow("")
   val pinDigits: StateFlow<String> = _pinDigits.asStateFlow()
 
@@ -148,6 +163,10 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   private val _pendingLegacyGallerySavePhoto = MutableStateFlow<GalleryPhoto?>(null)
   val pendingLegacyGallerySavePhoto: StateFlow<GalleryPhoto?> =
     _pendingLegacyGallerySavePhoto.asStateFlow()
+
+  private val _pendingInstagramSharePhoto = MutableStateFlow<GalleryPhoto?>(null)
+  val pendingInstagramSharePhoto: StateFlow<GalleryPhoto?> =
+    _pendingInstagramSharePhoto.asStateFlow()
 
   private val _assetValidationSummary =
     MutableStateFlow<CardAssetValidator.DeckValidationSummary?>(null)
@@ -191,6 +210,14 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch { repository.setAutoSaveToGallery(enabled) }
   }
 
+  fun setOnlineModeEnabled(enabled: Boolean) {
+    viewModelScope.launch { repository.setOnlineModeEnabled(enabled) }
+  }
+
+  fun setInstagramShareTarget(target: InstagramShareTarget) {
+    viewModelScope.launch { repository.setInstagramShareTarget(target) }
+  }
+
   fun openPerformance() {
     _pinDigits.value = ""
     _showWrongPinText.value = false
@@ -228,7 +255,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       _all52TestState.value =
         All52ProgressState(
           isRunning = false,
-          completedCount = 52,
+          completedCount = PlayingCard.ALL_DECK.size,
           currentCard = null,
           report = report,
         )
@@ -425,10 +452,26 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             } else {
               AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
             }
+          if (finalPhoto != null && onlineModeEnabled.value) {
+            _pendingInstagramSharePhoto.value = finalPhoto
+          }
           isProcessingReveal = false
         }
       }
     }
+  }
+
+  fun consumePendingInstagramShare(): GalleryPhoto? {
+    val photo = _pendingInstagramSharePhoto.value
+    _pendingInstagramSharePhoto.value = null
+    return photo
+  }
+
+  fun getShareablePhotoUri(filePath: String): Uri? =
+    runCatching { repository.getShareableUri(filePath) }.getOrNull()
+
+  fun showStatusMessage(message: String) {
+    _statusBanner.value = message
   }
 
   private fun launchAutoSaveToGallery(photo: GalleryPhoto) {

@@ -1,9 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -30,6 +33,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.InstagramShareTarget
 import com.example.model.GalleryPhoto
 import com.example.ui.screens.ArmedPhotoScreen
 import com.example.ui.screens.BlackoutScreen
@@ -112,7 +116,10 @@ private fun ArcanaAppRoot(
     viewModel.hasRequestedInitialPermissions.collectAsStateWithLifecycle()
   val autoCaptureEnabled by viewModel.autoCaptureEnabled.collectAsStateWithLifecycle()
   val autoSaveToGallery by viewModel.autoSaveToGallery.collectAsStateWithLifecycle()
+  val onlineModeEnabled by viewModel.onlineModeEnabled.collectAsStateWithLifecycle()
+  val instagramShareTarget by viewModel.instagramShareTarget.collectAsStateWithLifecycle()
   val pendingLegacySavePhoto by viewModel.pendingLegacyGallerySavePhoto.collectAsStateWithLifecycle()
+  val pendingInstagramSharePhoto by viewModel.pendingInstagramSharePhoto.collectAsStateWithLifecycle()
   val pinDigits by viewModel.pinDigits.collectAsStateWithLifecycle()
   val wrongPinShakeTrigger by viewModel.wrongPinShakeTrigger.collectAsStateWithLifecycle()
   val showWrongPinText by viewModel.showWrongPinText.collectAsStateWithLifecycle()
@@ -133,6 +140,24 @@ private fun ArcanaAppRoot(
   LaunchedEffect(pendingLegacySavePhoto) {
     if (pendingLegacySavePhoto != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
       legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+  }
+
+  LaunchedEffect(pendingInstagramSharePhoto) {
+    val photo = pendingInstagramSharePhoto ?: return@LaunchedEffect
+    viewModel.consumePendingInstagramShare()
+    val shareUri = viewModel.getShareablePhotoUri(photo.filePath)
+    if (shareUri != null) {
+      launchDirectInstagramPost(
+        context = context,
+        shareUri = shareUri,
+        target = instagramShareTarget,
+        onMissingInstagram = {
+          viewModel.showStatusMessage(context.getString(R.string.instagram_not_installed))
+        },
+      )
+    } else {
+      viewModel.showStatusMessage("Could not prepare photo for Instagram")
     }
   }
 
@@ -165,6 +190,8 @@ private fun ArcanaAppRoot(
     when (val dest = destination) {
       is AppDestination.Home -> {
         HomeScreen(
+          onlineModeEnabled = onlineModeEnabled,
+          onToggleOnlineMode = { enabled -> viewModel.setOnlineModeEnabled(enabled) },
           onPerformanceClick = { viewModel.openPerformance() },
           onOptionsClick = { viewModel.openOptions() },
           onOpenAssetGallery = { viewModel.openAssetGallery() },
@@ -190,6 +217,8 @@ private fun ArcanaAppRoot(
           lastPerformancePhotoId = lastPerformancePhotoId,
           autoCaptureEnabled = autoCaptureEnabled,
           autoSaveToGallery = autoSaveToGallery,
+          onlineModeEnabled = onlineModeEnabled,
+          instagramShareTarget = instagramShareTarget,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
           onPickLockBackground = { uri -> viewModel.setLockBackground(uri) },
@@ -198,6 +227,8 @@ private fun ArcanaAppRoot(
           onOpenGallery = { viewModel.openGalleryFromOptions() },
           onToggleAutoCapture = { enabled -> viewModel.setAutoCaptureEnabled(enabled) },
           onToggleAutoSaveToGallery = { enabled -> viewModel.setAutoSaveToGallery(enabled) },
+          onToggleOnlineMode = { enabled -> viewModel.setOnlineModeEnabled(enabled) },
+          onSelectInstagramTarget = { target -> viewModel.setInstagramShareTarget(target) },
           onResetLastPerformancePhoto = { viewModel.resetAndDeleteLastPerformancePhoto() },
           onBack = { viewModel.navigateHome() },
         )
@@ -366,5 +397,60 @@ private fun PerformanceFlowHost(
         )
       }
     }
+  }
+}
+
+private const val INSTAGRAM_PACKAGE = "com.instagram.android"
+
+private fun launchDirectInstagramPost(
+  context: Context,
+  shareUri: Uri,
+  target: InstagramShareTarget,
+  onMissingInstagram: () -> Unit,
+) {
+  runCatching {
+    context.grantUriPermission(
+      INSTAGRAM_PACKAGE,
+      shareUri,
+      Intent.FLAG_GRANT_READ_URI_PERMISSION,
+    )
+  }
+
+  if (target == InstagramShareTarget.STORY) {
+    val storyIntent =
+      Intent("com.instagram.share.ADD_TO_STORY").apply {
+        setDataAndType(shareUri, "image/jpeg")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        setPackage(INSTAGRAM_PACKAGE)
+      }
+    try {
+      context.startActivity(storyIntent)
+      return
+    } catch (_: ActivityNotFoundException) {
+      // Fallback to Instagram feed composer below
+    }
+  }
+
+  val feedIntent =
+    Intent(Intent.ACTION_SEND).apply {
+      type = "image/jpeg"
+      putExtra(Intent.EXTRA_STREAM, shareUri)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      setPackage(INSTAGRAM_PACKAGE)
+    }
+
+  try {
+    context.startActivity(feedIntent)
+  } catch (_: ActivityNotFoundException) {
+    onMissingInstagram()
+    val fallback =
+      Intent(Intent.ACTION_SEND).apply {
+        type = "image/jpeg"
+        putExtra(Intent.EXTRA_STREAM, shareUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+    context.startActivity(
+      Intent.createChooser(fallback, context.getString(R.string.action_post_instagram)),
+    )
   }
 }

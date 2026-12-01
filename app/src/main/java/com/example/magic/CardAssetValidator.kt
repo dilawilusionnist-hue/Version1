@@ -47,14 +47,11 @@ object CardAssetValidator {
     val reports: List<CardAssetReport>,
   ) {
     val allValid: Boolean
-      get() = totalCount == 52 && validCount == 52
+      get() = totalCount == PlayingCard.ALL_DECK.size && validCount == PlayingCard.ALL_DECK.size
   }
 
   fun validateAll(context: Context): DeckValidationSummary {
-    val allCards =
-      Suit.entries.flatMap { suit ->
-        Rank.entries.map { rank -> PlayingCard(suit = suit, rank = rank) }
-      }
+    val allCards = PlayingCard.ALL_DECK
 
     data class RawCheck(
       val card: PlayingCard,

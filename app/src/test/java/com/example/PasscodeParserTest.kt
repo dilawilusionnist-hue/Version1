@@ -1,19 +1,29 @@
 package com.example
 
 import com.example.model.PasscodeParser
+import com.example.model.PlayingCard
 import com.example.model.Rank
 import com.example.model.Suit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PasscodeParserTest {
 
   @Test
   fun parsesExamplesCorrectly() {
+    val joker = PasscodeParser.parse("0000")
+    assertTrue(joker?.isJoker == true)
+    assertEquals("Joker", joker?.label)
+    assertEquals("JK", joker?.shortDisplay)
+    assertEquals("JOKER.png", joker?.assetFileName)
+
     val eightDiamonds = PasscodeParser.parse("4708")
     assertEquals(Suit.DIAMONDS, eightDiamonds?.suit)
     assertEquals(Rank.EIGHT, eightDiamonds?.rank)
+    assertFalse(eightDiamonds?.isJoker == true)
 
     val aceSpades = PasscodeParser.parse("1001")
     assertEquals(Suit.SPADES, aceSpades?.suit)
@@ -55,9 +65,11 @@ class PasscodeParserTest {
 
   @Test
   fun assetFileNamesMatchExpectedNaming() {
+    assertEquals("JOKER.png", PasscodeParser.parse("0000")?.assetFileName)
     assertEquals("AS.png", PasscodeParser.parse("1001")?.assetFileName)
     assertEquals("2H.png", PasscodeParser.parse("2502")?.assetFileName)
     assertEquals("10D.png", PasscodeParser.parse("4910")?.assetFileName)
     assertEquals("KC.png", PasscodeParser.parse("3113")?.assetFileName)
+    assertEquals(53, PlayingCard.ALL_DECK.size)
   }
 }

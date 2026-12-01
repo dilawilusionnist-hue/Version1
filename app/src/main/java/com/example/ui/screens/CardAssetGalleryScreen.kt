@@ -59,6 +59,7 @@ import com.example.magic.CardAssetValidator
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.PipelineVerifier
 import com.example.model.DetectedCardQuad
+import com.example.model.PlayingCard
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.ObsidianBg
@@ -118,8 +119,9 @@ fun CardAssetGalleryScreen(
         }
         Spacer(modifier = Modifier.width(6.dp))
         Column(modifier = Modifier.weight(1f)) {
+          val deckSize = PlayingCard.ALL_DECK.size
           Text(
-            text = "Test all 52",
+            text = "Test all $deckSize",
             style = MaterialTheme.typography.titleLarge,
             color = SilverText,
             fontWeight = FontWeight.SemiBold,
@@ -128,7 +130,7 @@ fun CardAssetGalleryScreen(
           when {
             all52State.isRunning -> {
               Text(
-                text = "Running checks ${all52State.completedCount}/52 (${all52State.currentCard?.assetFileName ?: "…"})",
+                text = "Running checks ${all52State.completedCount}/$deckSize (${all52State.currentCard?.assetFileName ?: "…"})",
                 fontSize = 12.sp,
                 color = ChampagneGold,
                 maxLines = 1,
@@ -147,7 +149,7 @@ fun CardAssetGalleryScreen(
                 Spacer(modifier = Modifier.width(5.dp))
                 Text(
                   text =
-                    "${report.passedCount}/52 PASS · min SSIM ${"%.3f".format(report.minSsim)} · " +
+                    "${report.passedCount}/${report.results.size} PASS · min SSIM ${"%.3f".format(report.minSsim)} · " +
                       "avg ${report.avgCardMs}ms",
                   fontSize = 12.sp,
                   color = statusColor,
@@ -211,8 +213,9 @@ fun CardAssetGalleryScreen(
       }
 
       if (all52State.isRunning) {
+        val deckSize = PlayingCard.ALL_DECK.size.toFloat()
         LinearProgressIndicator(
-          progress = { (all52State.completedCount / 52f).coerceIn(0f, 1f) },
+          progress = { (all52State.completedCount / deckSize).coerceIn(0f, 1f) },
           color = ChampagneGold,
           trackColor = ObsidianBorder,
           modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -222,7 +225,7 @@ fun CardAssetGalleryScreen(
             CircularProgressIndicator(color = ChampagneGold)
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-              text = "Testing card ${all52State.completedCount}/52…",
+              text = "Testing card ${all52State.completedCount}/${PlayingCard.ALL_DECK.size}…",
               color = SilverText,
               fontSize = 14.sp,
             )
@@ -275,8 +278,8 @@ fun CardAssetGalleryScreen(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Text(
-                    text = "${item.card.rank.cornerLabel}${item.card.suit.symbol}",
-                    color = if (item.card.suit.isRed) Color(0xFFF87171) else SilverText,
+                    text = item.card.shortDisplay,
+                    color = if (!item.card.isJoker && item.card.suit.isRed) Color(0xFFF87171) else SilverText,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                   )

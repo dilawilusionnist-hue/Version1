@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.InstagramShareTarget
 import com.example.data.MagicRepository
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
@@ -578,8 +579,18 @@ class PipelineVerificationTest {
 
       assertFalse("Auto capture must default to OFF", repo.autoCaptureEnabled.first())
       assertTrue("Auto-save to gallery must default to ON", repo.autoSaveToGallery.first())
+      assertFalse("Online mode must default to Offline (false)", repo.onlineModeEnabled.first())
+      assertEquals(InstagramShareTarget.FEED, repo.instagramShareTarget.first())
       assertFalse(vm.autoCaptureEnabled.value)
       assertTrue(vm.autoSaveToGallery.value)
+      assertFalse(vm.onlineModeEnabled.value)
+
+      repo.setOnlineModeEnabled(true)
+      repo.setInstagramShareTarget(InstagramShareTarget.STORY)
+      assertTrue(repo.onlineModeEnabled.first())
+      assertEquals(InstagramShareTarget.STORY, repo.instagramShareTarget.first())
+      repo.setOnlineModeEnabled(false)
+      repo.setInstagramShareTarget(InstagramShareTarget.FEED)
 
       val formatted = MagicRepository.formatGalleryFileName(1_764_500_000_000L)
       assertTrue("Unexpected gallery filename: $formatted", Regex("^photo_\\d{8}_\\d{6}\\.jpg$").matches(formatted))
@@ -608,12 +619,12 @@ class PipelineVerificationTest {
     }
 
   @Test
-  fun `all 52 Bicycle card assets validate at least 1500x2100 uniform 5_7 clean borders and blank sample photo decodes`(): Unit =
+  fun `all 53 Bicycle card assets validate at least 1500x2100 uniform 5_7 clean borders and blank sample photo decodes`(): Unit =
     runBlocking {
       val context = ApplicationProvider.getApplicationContext<Context>()
       val deckSummary = CardAssetValidator.validateAll(context)
-      assertEquals(52, deckSummary.totalCount)
-      assertEquals(52, deckSummary.validCount)
+      assertEquals(53, deckSummary.totalCount)
+      assertEquals(53, deckSummary.validCount)
       assertTrue(deckSummary.expectedWidth >= 1500)
       assertTrue(deckSummary.expectedHeight >= 2100)
 
@@ -621,6 +632,8 @@ class PipelineVerificationTest {
         PlayingCard(Suit.DIAMONDS, Rank.EIGHT),
         PlayingCard(Suit.HEARTS, Rank.TEN),
         PlayingCard(Suit.SPADES, Rank.QUEEN),
+        PlayingCard(Suit.SPADES, Rank.ACE),
+        PlayingCard.JOKER,
       ).forEach { card ->
         val bmp = CardAssetLoader.getCachedCardBitmap(context, card)
         assertTrue("${card.assetFileName} width invalid", bmp.width >= 1500)
@@ -634,14 +647,14 @@ class PipelineVerificationTest {
 
         if (OpenCvInitializer.ensureLoaded()) {
           val report = PipelineVerifier.runAll52Verification(context)
-          assertEquals(52, report.results.size)
+          assertEquals(53, report.results.size)
           val failures =
             report.results
               .filter { !it.passed }
               .joinToString("; ") {
                 "${it.card.assetFileName}:ssim=${"%.3f".format(it.ssim)},cov=${it.coverageOk},ms=${it.timings.totalMs}"
               }
-          assertEquals("Failed cards: $failures", 52, report.passedCount)
+          assertEquals("Failed cards: $failures", 53, report.passedCount)
           assertTrue("Max card time ${report.maxCardMs}ms exceeded 3000ms", report.maxCardMs <= 3000L)
         }
       } finally {

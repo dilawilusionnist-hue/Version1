@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.Button
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.InstagramShareTarget
 import com.example.model.GalleryPhoto
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonSuit
@@ -91,6 +93,8 @@ fun OptionsScreen(
   lastPerformancePhotoId: String?,
   autoCaptureEnabled: Boolean,
   autoSaveToGallery: Boolean,
+  onlineModeEnabled: Boolean = false,
+  instagramShareTarget: InstagramShareTarget = InstagramShareTarget.FEED,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
   onPickLockBackground: (android.net.Uri) -> Unit,
@@ -99,6 +103,8 @@ fun OptionsScreen(
   onOpenGallery: () -> Unit,
   onToggleAutoCapture: (Boolean) -> Unit,
   onToggleAutoSaveToGallery: (Boolean) -> Unit,
+  onToggleOnlineMode: (Boolean) -> Unit = {},
+  onSelectInstagramTarget: (InstagramShareTarget) -> Unit = {},
   onResetLastPerformancePhoto: () -> Unit,
   onBack: () -> Unit,
 ) {
@@ -471,6 +477,99 @@ fun OptionsScreen(
                   modifier = Modifier.testTag("options_auto_save_switch"),
                 )
               }
+
+              Spacer(modifier = Modifier.height(14.dp))
+              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.6f))
+              Spacer(modifier = Modifier.height(14.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Public,
+                    contentDescription = null,
+                    tint = if (onlineModeEnabled) Color(0xFF22C55E) else ChampagneGold,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Column {
+                    Text(
+                      text = stringResource(R.string.option_online_mode_title),
+                      style = MaterialTheme.typography.titleMedium,
+                      color = SilverText,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = stringResource(R.string.option_online_mode_desc),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MutedText,
+                    )
+                  }
+                }
+                Switch(
+                  checked = onlineModeEnabled,
+                  onCheckedChange = onToggleOnlineMode,
+                  colors =
+                    SwitchDefaults.colors(
+                      checkedThumbColor = ObsidianBg,
+                      checkedTrackColor = Color(0xFF22C55E),
+                      uncheckedThumbColor = SilverText,
+                      uncheckedTrackColor = ObsidianCardElevated,
+                      uncheckedBorderColor = ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_online_mode_switch"),
+                )
+              }
+
+              AnimatedVisibility(visible = onlineModeEnabled) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  listOf(
+                    InstagramShareTarget.FEED to stringResource(R.string.instagram_target_feed),
+                    InstagramShareTarget.STORY to stringResource(R.string.instagram_target_story),
+                  ).forEach { (target, label) ->
+                    val selected = instagramShareTarget == target
+                    val shape = RoundedCornerShape(12.dp)
+                    Surface(
+                      shape = shape,
+                      color =
+                        if (selected) Color(0xFF22C55E).copy(alpha = 0.16f)
+                        else ObsidianCardElevated,
+                      border =
+                        BorderStroke(
+                          1.dp,
+                          if (selected) Color(0xFF22C55E) else ObsidianBorder,
+                        ),
+                      modifier =
+                        Modifier
+                          .weight(1f)
+                          .height(48.dp)
+                          .clip(shape)
+                          .clickable { onSelectInstagramTarget(target) }
+                          .testTag(
+                            if (target == InstagramShareTarget.FEED) "options_ig_target_feed"
+                            else "options_ig_target_story",
+                          ),
+                    ) {
+                      Box(contentAlignment = Alignment.Center) {
+                        Text(
+                          text = label,
+                          color = if (selected) Color(0xFF22C55E) else SilverText,
+                          style = MaterialTheme.typography.labelLarge,
+                        )
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
 
@@ -573,10 +672,11 @@ fun OptionsScreen(
                   Spacer(modifier = Modifier.height(6.dp))
                   Text(
                     text =
-                      "• Digit 1 (Suit): 1 = ♠ Spades, 2 = ♥ Hearts, 3 = ♣ Clubs, 4 = ♦ Diamonds\n" +
+                      "• Special Card: 0000 = Joker\n" +
+                        "• Digit 1 (Suit): 1 = ♠ Spades, 2 = ♥ Hearts, 3 = ♣ Clubs, 4 = ♦ Diamonds\n" +
                         "• Digit 2: Any digit 0–9 (ignored)\n" +
                         "• Digits 3–4 (Rank): 01 = Ace, 02–10 = 2–10, 11 = Jack, 12 = Queen, 13 = King\n" +
-                        "• Examples: 4708 = 8♦, 1201 = A♠, 2513 = K♥",
+                        "• Examples: 0000 = Joker, 4708 = 8♦, 1201 = A♠, 2513 = K♥",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MutedText,
                   )

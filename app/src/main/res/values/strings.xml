@@ -32,4 +32,16 @@
     <string name="option_auto_save_title">Auto-save to gallery</string>
     <string name="option_auto_save_desc">Save the final trick photo to Pictures/Arcana automatically</string>
     <string name="saved_to_gallery">Saved to gallery</string>
+    <string name="created_by_the_dw">Created by: THE DW</string>
+    <string name="creator_logo_desc">THE DW creator emblem</string>
+    <string name="mode_offline_label">Offline</string>
+    <string name="mode_online_label">Online</string>
+    <string name="mode_offline_pill">Mode: Offline</string>
+    <string name="mode_online_pill">Mode: Online · Instagram</string>
+    <string name="option_online_mode_title">Online Mode (Instagram)</string>
+    <string name="option_online_mode_desc">After entering the card PIN, post the generated photo directly to Instagram</string>
+    <string name="instagram_target_feed">Feed Post</string>
+    <string name="instagram_target_story">Story</string>
+    <string name="action_post_instagram">Post to Instagram</string>
+    <string name="instagram_not_installed">Instagram app not found — opened share sheet</string>
 </resources>

@@ -23,7 +23,7 @@ object CardAssetLoader {
 
   private const val TAG = "CardAssetLoader"
 
-  private val rawPngCache = ConcurrentHashMap<String, ByteArray>(52)
+  private val rawPngCache = ConcurrentHashMap<String, ByteArray>(53)
   private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   @Volatile private var preloadStarted = false
@@ -44,7 +44,7 @@ object CardAssetLoader {
   private val decodeLocks = ConcurrentHashMap<String, Any>()
 
   /**
-   * Preloads all 52 Bicycle card PNG byte arrays into memory on a background thread at app startup.
+   * Preloads all 53 Bicycle card PNG byte arrays (52 + Joker) into memory on a background thread at app startup.
    */
   fun preloadAllInBackground(context: Context) {
     if (preloadStarted) return
@@ -55,13 +55,10 @@ object CardAssetLoader {
     val appCtx = context.applicationContext
     preloadScope.launch {
       val t0 = System.currentTimeMillis()
-      for (suit in Suit.entries) {
-        for (rank in Rank.entries) {
-          val card = PlayingCard(suit = suit, rank = rank)
-          loadRawBytes(appCtx, card)
-        }
+      for (card in PlayingCard.ALL_DECK) {
+        loadRawBytes(appCtx, card)
       }
-      Log.d(TAG, "Preloaded ${rawPngCache.size}/52 Bicycle assets into RAM in ${System.currentTimeMillis() - t0}ms")
+      Log.d(TAG, "Preloaded ${rawPngCache.size}/${PlayingCard.ALL_DECK.size} Bicycle assets into RAM in ${System.currentTimeMillis() - t0}ms")
     }
   }
 

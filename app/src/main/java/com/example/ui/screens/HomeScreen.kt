@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -11,7 +12,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -28,7 +29,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -42,7 +45,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -56,11 +61,12 @@ import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianCardElevated
 import com.example.ui.theme.SilverText
-import com.example.ui.theme.SubtleText
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
+  onlineModeEnabled: Boolean = false,
+  onToggleOnlineMode: (Boolean) -> Unit = {},
   onPerformanceClick: () -> Unit,
   onOptionsClick: () -> Unit,
   onOpenAssetGallery: () -> Unit,
@@ -90,11 +96,11 @@ fun HomeScreen(
         .navigationBarsPadding(),
   ) {
     BoxWithConstraints(
-      modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 20.dp),
+      modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
       contentAlignment = Alignment.Center,
     ) {
-      val isCompactHeight = maxHeight < 520.dp
-      val cardHeight = if (isCompactHeight) 210.dp else 280.dp
+      val isCompactHeight = maxHeight < 580.dp
+      val cardHeight = if (isCompactHeight) 184.dp else 242.dp
 
       Column(
         modifier =
@@ -110,19 +116,19 @@ fun HomeScreen(
           shape = CircleShape,
           color = ObsidianCardElevated,
           border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
-          modifier = Modifier.size(56.dp),
+          modifier = Modifier.size(52.dp),
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
               imageVector = Icons.Rounded.AutoAwesome,
               contentDescription = "Arcana emblem",
               tint = ChampagneGold,
-              modifier = Modifier.size(26.dp),
+              modifier = Modifier.size(24.dp),
             )
           }
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Text(
           text = stringResource(R.string.app_name).uppercase(),
@@ -141,7 +147,7 @@ fun HomeScreen(
               .testTag("home_title_text"),
         )
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         Text(
           text = stringResource(R.string.home_subtitle),
@@ -149,7 +155,7 @@ fun HomeScreen(
           color = ChampagneGold.copy(alpha = 0.85f),
         )
 
-        Spacer(modifier = Modifier.height(if (isCompactHeight) 28.dp else 44.dp))
+        Spacer(modifier = Modifier.height(if (isCompactHeight) 20.dp else 30.dp))
 
         // Two big grid buttons: Performance and Options
         Row(
@@ -191,12 +197,82 @@ fun HomeScreen(
           )
         }
 
-        Spacer(modifier = Modifier.height(28.dp))
+        Spacer(modifier = Modifier.height(20.dp))
 
+        // Interactive Offline / Online mode pill button (Online auto-posts directly to Instagram)
+        val onlineAccent = Color(0xFF22C55E)
+        val modeShape = RoundedCornerShape(50)
+        Surface(
+          shape = modeShape,
+          color =
+            if (onlineModeEnabled) onlineAccent.copy(alpha = 0.14f)
+            else ObsidianCardElevated,
+          border =
+            BorderStroke(
+              1.dp,
+              if (onlineModeEnabled) onlineAccent.copy(alpha = 0.7f)
+              else ObsidianBorder,
+            ),
+          modifier =
+            Modifier
+              .clip(modeShape)
+              .clickable { onToggleOnlineMode(!onlineModeEnabled) }
+              .testTag("home_mode_toggle_button"),
+        ) {
+          Row(
+            modifier = Modifier.height(48.dp).padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+          ) {
+            Icon(
+              imageVector =
+                if (onlineModeEnabled) Icons.Rounded.Public else Icons.Rounded.WifiOff,
+              contentDescription =
+                if (onlineModeEnabled) stringResource(R.string.mode_online_label)
+                else stringResource(R.string.mode_offline_label),
+              tint = if (onlineModeEnabled) onlineAccent else MutedText,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text =
+                if (onlineModeEnabled) stringResource(R.string.mode_online_pill)
+                else stringResource(R.string.mode_offline_pill),
+              style =
+                MaterialTheme.typography.labelMedium.copy(
+                  letterSpacing = 0.8.sp,
+                  fontWeight = FontWeight.SemiBold,
+                ),
+              color = if (onlineModeEnabled) onlineAccent else SilverText,
+            )
+          }
+        }
+
+        Spacer(modifier = Modifier.height(22.dp))
+
+        // Creator attribution + emblem logo without bottom number
         Text(
-          text = "Offline Stage Ready",
-          style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
-          color = SubtleText,
+          text = stringResource(R.string.created_by_the_dw),
+          style =
+            MaterialTheme.typography.labelMedium.copy(
+              letterSpacing = 1.6.sp,
+              fontWeight = FontWeight.SemiBold,
+            ),
+          color = ChampagneGold.copy(alpha = 0.92f),
+          modifier = Modifier.testTag("home_creator_text"),
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Image(
+          painter = painterResource(id = R.drawable.img_creator_logo),
+          contentDescription = stringResource(R.string.creator_logo_desc),
+          contentScale = ContentScale.Fit,
+          modifier =
+            Modifier
+              .height(if (isCompactHeight) 86.dp else 108.dp)
+              .widthIn(max = 160.dp)
+              .testTag("home_creator_logo"),
         )
       }
     }

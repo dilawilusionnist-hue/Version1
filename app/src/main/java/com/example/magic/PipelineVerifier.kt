@@ -61,7 +61,8 @@ object PipelineVerifier {
     val maxCardMs: Long,
     val avgCardMs: Long,
   ) {
-    val allPassed: Boolean get() = results.size == 52 && passedCount == 52
+    val allPassed: Boolean
+      get() = results.size == PlayingCard.ALL_DECK.size && passedCount == PlayingCard.ALL_DECK.size
   }
 
   /**
@@ -228,8 +229,8 @@ object PipelineVerifier {
       BlankCardProcessor.locateAndVerify(sampleBmp, guideQuad)
         ?: BlankCardProcessor.VerifiedBlankCardTarget(guideQuad, refinedFromContour = false, detectMs = 1L)
 
-    val cards = Suit.entries.flatMap { suit -> Rank.entries.map { rank -> PlayingCard(suit, rank) } }
-    val results = ArrayList<CardPipelineTestResult>(52)
+    val cards = PlayingCard.ALL_DECK
+    val results = ArrayList<CardPipelineTestResult>(cards.size)
 
     try {
       cards.forEachIndexed { idx, card ->
@@ -300,7 +301,7 @@ object PipelineVerifier {
 
     Log.i(
       TAG,
-      "All-52 pipeline test complete: $passedCount/52 passed in ${totalElapsedMs}ms " +
+      "All-deck pipeline test complete: $passedCount/${cards.size} passed in ${totalElapsedMs}ms " +
         "(min SSIM=${"%.4f".format(minSsim)}, avg=${"%.4f".format(avgSsim)}, avg=${avgCardMs}ms/card, max=${maxCardMs}ms)",
     )
 
@@ -359,7 +360,7 @@ object PipelineVerifier {
    * Checks 11: verifies no dark halo / strong magenta-pink ringing sits directly on red card ink boundaries.
    */
   internal fun checkInkHaloFree(flatThumb: Bitmap, card: PlayingCard): Boolean {
-    if (!card.suit.isRed || card.rank in setOf(Rank.JACK, Rank.QUEEN, Rank.KING)) return true
+    if (card.isJoker || !card.suit.isRed || card.rank in setOf(Rank.JACK, Rank.QUEEN, Rank.KING)) return true
     val w = flatThumb.width
     val h = flatThumb.height
     val pixels = IntArray(w * h)

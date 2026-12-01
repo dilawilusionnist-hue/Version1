@@ -31,7 +31,7 @@ from skimage.metrics import structural_similarity as ssim_metric
 
 SUITS = ("S", "H", "D", "C")
 RANKS = ("A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K")
-EXPECTED_CARDS = [f"{r}{s}.png" for s in SUITS for r in RANKS]
+EXPECTED_CARDS = [f"{r}{s}.png" for s in SUITS for r in RANKS] + ["JOKER.png"]
 
 MIN_WIDTH = 1500
 MIN_HEIGHT = 2100
@@ -73,6 +73,7 @@ def check_and_optionally_fix_asset(path: Path, allow_fix: bool) -> Tuple[np.ndar
   is_red = name.endswith("H.png") or name.endswith("D.png")
   is_court = name[0] in ("J", "Q", "K")
   is_ace_spades = name == "AS.png"
+  is_joker = name == "JOKER.png"
 
   for attempt in range(4 if allow_fix else 1):
     h, w = img_bgr.shape[:2]
@@ -101,7 +102,7 @@ def check_and_optionally_fix_asset(path: Path, allow_fix: bool) -> Tuple[np.ndar
     index_rot_ssim = float(ssim_metric(tl_crop, br_rot, data_range=255))
 
     # Check 6: symmetry on symmetric pip/ace cards + absence of dark/pink halo or stray dots
-    if not is_court and not is_ace_spades and name[0] in ("2", "4", "6", "8", "10", "A"):
+    if not is_court and not is_ace_spades and not is_joker and name[0] in ("2", "4", "6", "8", "10", "A"):
       rot180 = cv2.rotate(gray, cv2.ROTATE_180)
       # Inner pip zone away from corner differences
       inner_a = gray[260 : h - 260, 260 : w - 260]
@@ -111,7 +112,7 @@ def check_and_optionally_fix_asset(path: Path, allow_fix: bool) -> Tuple[np.ndar
       sym_score = 1.0
 
     halo_or_stray = 0
-    if not is_court and not is_ace_spades:
+    if not is_court and not is_ace_spades and not is_joker:
       if is_red:
         dark_halo = (r_ch < 140) & ((r_ch.astype(np.int16) - g_ch.astype(np.int16)) < 50)
         ink_or_aa = ((r_ch.astype(np.int16) - g_ch.astype(np.int16)) >= 45).astype(np.uint8)
@@ -129,7 +130,7 @@ def check_and_optionally_fix_asset(path: Path, allow_fix: bool) -> Tuple[np.ndar
       and abs(ratio - TARGET_RATIO) <= RATIO_TOL
       and border_dark_px == 0
       and paper_med >= 250.0
-      and index_rot_ssim >= INDEX_ROT_SSIM_MIN
+      and (is_joker or index_rot_ssim >= INDEX_ROT_SSIM_MIN)
       and halo_or_stray <= 25
     )
 
@@ -147,7 +148,7 @@ def check_and_optionally_fix_asset(path: Path, allow_fix: bool) -> Tuple[np.ndar
       }
 
     # Auto-fix pass (--fix): lift cardstock white, clean borders & enforce clean 180-deg corner
-    if not is_court and not is_ace_spades:
+    if not is_court and not is_ace_spades and not is_joker:
       if is_red:
         gb = 0.5 * (g_ch.astype(np.float32) + b_ch.astype(np.float32))
         t = np.clip((218.0 - gb) / 145.0, 0.0, 1.0)
@@ -477,7 +478,8 @@ def render_and_check_card(
 
 
 def build_contact_sheet(rows: List[CardValidationRow], thumbs: Dict[str, np.ndarray], out_path: Path) -> None:
-  cols, grid_rows = 13, 4
+  cols = 13
+  grid_rows = max(4, math.ceil(len(rows) / float(cols)))
   cw, ch = 150, 224
   canvas = Image.new("RGB", (cols * cw, grid_rows * ch), (16, 18, 24))
   draw = ImageDraw.Draw(canvas)

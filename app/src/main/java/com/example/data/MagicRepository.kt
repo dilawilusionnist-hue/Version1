@@ -49,6 +49,11 @@ import kotlinx.coroutines.withContext
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "arcana_prefs")
 
+enum class InstagramShareTarget {
+  FEED,
+  STORY,
+}
+
 class MagicRepository(private val context: Context) {
 
   data class PerformanceCommitResult(
@@ -94,6 +99,17 @@ class MagicRepository(private val context: Context) {
   val autoSaveToGallery: Flow<Boolean> =
     context.dataStore.data.map { prefs -> prefs[KEY_AUTO_SAVE_TO_GALLERY] ?: true }
 
+  val onlineModeEnabled: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_ONLINE_MODE_ENABLED] ?: false }
+
+  val instagramShareTarget: Flow<InstagramShareTarget> =
+    context.dataStore.data.map { prefs ->
+      when (prefs[KEY_INSTAGRAM_TARGET]) {
+        InstagramShareTarget.STORY.name -> InstagramShareTarget.STORY
+        else -> InstagramShareTarget.FEED
+      }
+    }
+
   init {
     refreshGallerySync()
   }
@@ -108,6 +124,14 @@ class MagicRepository(private val context: Context) {
 
   suspend fun setAutoSaveToGallery(enabled: Boolean) {
     context.dataStore.edit { prefs -> prefs[KEY_AUTO_SAVE_TO_GALLERY] = enabled }
+  }
+
+  suspend fun setOnlineModeEnabled(enabled: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_ONLINE_MODE_ENABLED] = enabled }
+  }
+
+  suspend fun setInstagramShareTarget(target: InstagramShareTarget) {
+    context.dataStore.edit { prefs -> prefs[KEY_INSTAGRAM_TARGET] = target.name }
   }
 
   suspend fun refreshGallery() = withContext(Dispatchers.IO) { refreshGallerySync() }
@@ -534,6 +558,8 @@ class MagicRepository(private val context: Context) {
     private val KEY_INITIAL_PERMS_REQUESTED = booleanPreferencesKey("initial_perms_requested")
     private val KEY_AUTO_CAPTURE_ENABLED = booleanPreferencesKey("auto_capture_enabled")
     private val KEY_AUTO_SAVE_TO_GALLERY = booleanPreferencesKey("auto_save_to_gallery")
+    private val KEY_ONLINE_MODE_ENABLED = booleanPreferencesKey("online_mode_enabled")
+    private val KEY_INSTAGRAM_TARGET = stringPreferencesKey("instagram_share_target")
 
     internal fun formatGalleryFileName(timestampMillis: Long): String {
       val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
