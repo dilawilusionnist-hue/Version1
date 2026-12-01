@@ -895,6 +895,46 @@ object BlankCardProcessor {
       }
     }
 
+    // Clean isolated 1px neutral grey scanner dust specks surrounded by white paper before multiply blend
+    if (targetW >= 6 && targetH >= 6) {
+      val cleaned = scaledBytes.copyOf()
+      val interiorX0 = cropX.coerceAtLeast(1)
+      val interiorX1 = (targetW - cropX - 1).coerceAtMost(targetW - 2)
+      val interiorY0 = cropY.coerceAtLeast(1)
+      val interiorY1 = (targetH - cropY - 1).coerceAtMost(targetH - 2)
+      for (y in interiorY0..interiorY1) {
+        val row = y * targetW
+        for (x in interiorX0..interiorX1) {
+          val p = (row + x) * 3
+          val cb = scaledBytes[p].toInt() and 0xFF
+          val cg = scaledBytes[p + 1].toInt() and 0xFF
+          val cr = scaledBytes[p + 2].toInt() and 0xFF
+          val cMin = min(cb, min(cg, cr))
+          val cSpread = max(cb, max(cg, cr)) - cMin
+          if (cMin in 196..252 && cSpread <= 18) {
+            var whiteNeighbors = 0
+            for (dy in -1..1) {
+              val nRow = (y + dy) * targetW
+              for (dx in -1..1) {
+                if (dx == 0 && dy == 0) continue
+                val np = (nRow + (x + dx)) * 3
+                val nb = scaledBytes[np].toInt() and 0xFF
+                val ng = scaledBytes[np + 1].toInt() and 0xFF
+                val nr = scaledBytes[np + 2].toInt() and 0xFF
+                if (min(nb, min(ng, nr)) >= 238) whiteNeighbors++
+              }
+            }
+            if (whiteNeighbors >= 6) {
+              cleaned[p] = 255.toByte()
+              cleaned[p + 1] = 255.toByte()
+              cleaned[p + 2] = 255.toByte()
+            }
+          }
+        }
+      }
+      System.arraycopy(cleaned, 0, scaledBytes, 0, scaledBytes.size)
+    }
+
     pool.workInkBgr.create(targetH, targetW, CvType.CV_8UC3)
     pool.workInkBgr.put(0, 0, scaledBytes)
   }
@@ -1763,17 +1803,40 @@ object BlankCardProcessor {
         ny = -ny
       }
 
+      fun isSkinChromaAt(x: Float, y: Float): Boolean {
+        val xi = x.roundToInt().coerceIn(0, w - 1)
+        val yi = y.roundToInt().coerceIn(0, h - 1)
+        val p = (yi * w + xi) * 3
+        val b = bgrData[p].toInt() and 0xFF
+        val g = bgrData[p + 1].toInt() and 0xFF
+        val r = bgrData[p + 2].toInt() and 0xFF
+        val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+        val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+        return r >= b + 16 && cb in 74f..131f && cr in 132f..182f
+      }
+
       val samples = ArrayList<EdgeSamplePoint>(28)
+      val scanScores = FloatArray(45) // s in -22..22
       for (k in 0 until 28) {
         val t = 0.14f + (0.72f * k / 27f)
         val bx = a.x + edx * t
         val by = a.y + edy * t
 
-        var bestS = 0f
+        // Skip stations where an overlapping finger covers the expected edge
+        if (isSkinChromaAt(bx, by) || (isSkinChromaAt(bx - nx * 4f, by - ny * 4f) && isSkinChromaAt(bx + nx * 4f, by + ny * 4f))) {
+          continue
+        }
+
+        var bestIdx = 22
         var bestScore = 0f
-        for (s in -22..22) {
+        for (idx in 0..44) {
+          val s = idx - 22
           val gx = bx + nx * s
           val gy = by + ny * s
+          if (isSkinChromaAt(gx, gy)) {
+            scanScores[idx] = 0f
+            continue
+          }
           val gIn = gAt(gx - nx * 2f, gy - ny * 2f)
           val gCenter = gAt(gx, gy)
           val gOut = gAt(gx + nx * 2f, gy + ny * 2f)
@@ -1784,13 +1847,24 @@ object BlankCardProcessor {
           val cannyBonus = if (hasCannyAt(gx, gy)) 8f else 0f
           val interiorBias = if (gIn >= 95) 1.0f else 0.45f
           val score = (max(lumaStep, colorStep * 1.35f) + bevelValley * 1.15f + cannyBonus) * interiorBias
+          scanScores[idx] = score
           if (score > bestScore) {
             bestScore = score
-            bestS = s.toFloat()
+            bestIdx = idx
           }
         }
         if (bestScore >= 11f) {
-          samples.add(EdgeSamplePoint(bx + nx * bestS, by + ny * bestS, weight = (bestScore / 20f).coerceIn(0.5f, 3f)))
+          var subS = (bestIdx - 22).toFloat()
+          if (bestIdx in 1..43) {
+            val sPrev = scanScores[bestIdx - 1]
+            val sNext = scanScores[bestIdx + 1]
+            val denom = 2f * (sPrev - 2f * bestScore + sNext)
+            if (denom < -1e-3f) {
+              val offset = ((sPrev - sNext) / denom).coerceIn(-0.5f, 0.5f)
+              subS += offset
+            }
+          }
+          samples.add(EdgeSamplePoint(bx + nx * subS, by + ny * subS, weight = (bestScore / 20f).coerceIn(0.5f, 3f)))
         }
       }
 

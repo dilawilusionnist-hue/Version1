@@ -45,12 +45,21 @@
     <string name="mode_offline_pill">Mode: Offline</string>
     <string name="mode_online_pill">Mode: Online · Instagram</string>
     <string name="option_online_mode_title">Online Mode (Instagram)</string>
-    <string name="option_online_mode_desc">When ON, entering the card PIN connects straight to Instagram to post</string>
+    <string name="option_online_mode_desc">When ON, entering the card PIN uploads &amp; publishes automatically in the background</string>
     <string name="option_instagram_link_label">Instagram Profile Link</string>
     <string name="option_instagram_link_hint">https://instagram.com/your_username or @username</string>
-    <string name="option_instagram_connect">Connect</string>
+    <string name="option_instagram_connect">Connect Instagram</string>
+    <string name="option_instagram_reconnect">Reconnect</string>
+    <string name="option_instagram_disconnect">Disconnect</string>
+    <string name="option_instagram_open_profile">Open Profile</string>
+    <string name="instagram_status_connected">Connected as @%1$s (%2$s)</string>
+    <string name="instagram_status_expired">Session expired — reconnect to publish</string>
+    <string name="instagram_status_disconnected">Not connected — sign in with Instagram to auto-publish</string>
     <string name="instagram_target_feed">Publication (Feed)</string>
     <string name="instagram_target_story">Story</string>
-    <string name="action_post_instagram">Post to Instagram</string>
+    <string name="action_post_instagram">Publish to Instagram</string>
+    <string name="action_retry_instagram">Retry Publish</string>
+    <string name="instagram_publishing">Publishing to Instagram…</string>
+    <string name="instagram_published">Published to Instagram</string>
     <string name="instagram_not_installed">Instagram app not found — opened share sheet</string>
 </resources>

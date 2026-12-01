@@ -432,7 +432,11 @@ fun ResultScreen(
   photo: GalleryPhoto,
   timings: PipelineTimings?,
   statusMessage: String?,
+  instagramConnected: Boolean = false,
+  instagramPublishState: com.example.instagram.InstagramPublishState =
+    com.example.instagram.InstagramPublishState.Idle,
   onClearStatus: () -> Unit,
+  onPublishToInstagram: (GalleryPhoto) -> Unit = {},
   onSaveAndShare: (GalleryPhoto) -> Unit,
   onExportDebugImages: () -> Unit = {},
   onRetake: () -> Unit,
@@ -450,22 +454,23 @@ fun ResultScreen(
 
   var scale by remember(photo.id) { mutableFloatStateOf(1f) }
   var offset by remember(photo.id) { mutableStateOf(Offset.Zero) }
+  var showControls by remember(photo.id) { mutableStateOf(true) }
 
   Box(
     modifier =
       Modifier
         .fillMaxSize()
-        .background(ObsidianBg)
+        .background(Color.Black)
         .testTag("result_screen"),
   ) {
-    // Full-screen zoomable generated photo
+    // Full-screen zoomable generated photo (single-tap toggles controls for pure full-screen reveal)
     Box(
       modifier =
         Modifier
           .fillMaxSize()
-          .padding(bottom = 104.dp)
           .pointerInput(photo.id) {
             detectTapGestures(
+              onTap = { showControls = !showControls },
               onDoubleTap = {
                 if (scale > 1.2f) {
                   scale = 1f
@@ -502,40 +507,103 @@ fun ResultScreen(
       )
     }
 
-    // Minimal top bar for clean navigation back or into full Photos grid
-    Row(
-      modifier =
-        Modifier
-          .fillMaxWidth()
-          .statusBarsPadding()
-          .padding(horizontal = 12.dp, vertical = 10.dp)
-          .align(Alignment.TopCenter),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.52f)) {
-        IconButton(
-          onClick = onBackToHome,
-          modifier = Modifier.size(48.dp).testTag("result_back_button"),
-        ) {
-          Icon(
-            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-            contentDescription = "Back to home",
-            tint = Color.White,
-          )
+    if (showControls) {
+      // Minimal top bar for clean navigation back, Instagram status badge, or full Photos grid
+      Row(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .align(Alignment.TopCenter),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.56f)) {
+          IconButton(
+            onClick = onBackToHome,
+            modifier = Modifier.size(48.dp).testTag("result_back_button"),
+          ) {
+            Icon(
+              imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+              contentDescription = "Back to home",
+              tint = Color.White,
+            )
+          }
         }
-      }
 
-      Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.52f)) {
-        IconButton(
-          onClick = onOpenGallery,
-          modifier = Modifier.size(48.dp).testTag("result_gallery_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.PhotoLibrary,
-            contentDescription = "Open photos gallery",
-            tint = Color.White,
-          )
+        when (instagramPublishState) {
+          is com.example.instagram.InstagramPublishState.Publishing -> {
+            Surface(
+              shape = RoundedCornerShape(50),
+              color = ObsidianCard.copy(alpha = 0.88f),
+              border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
+              modifier = Modifier.testTag("result_ig_status_pill"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                CircularProgressIndicator(
+                  color = ChampagneGold,
+                  strokeWidth = 2.dp,
+                  modifier = Modifier.size(14.dp),
+                )
+                Text(
+                  text = instagramPublishState.stepLabel,
+                  color = SilverText,
+                  fontSize = 11.sp,
+                )
+              }
+            }
+          }
+          is com.example.instagram.InstagramPublishState.Published -> {
+            Surface(
+              shape = RoundedCornerShape(50),
+              color = ObsidianCard.copy(alpha = 0.88f),
+              border = BorderStroke(1.dp, Color(0xFF22C55E)),
+              modifier = Modifier.testTag("result_ig_status_pill"),
+            ) {
+              Text(
+                text = "Published · @${instagramPublishState.username}",
+                color = Color(0xFF22C55E),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              )
+            }
+          }
+          is com.example.instagram.InstagramPublishState.Failed -> {
+            Surface(
+              shape = RoundedCornerShape(50),
+              color = ObsidianCard.copy(alpha = 0.90f),
+              border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.8f)),
+              modifier = Modifier.testTag("result_ig_status_pill"),
+            ) {
+              Text(
+                text = instagramPublishState.message,
+                color = Color(0xFFFCA5A5),
+                fontSize = 11.sp,
+                maxLines = 1,
+                modifier = Modifier.widthIn(max = 220.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+              )
+            }
+          }
+          is com.example.instagram.InstagramPublishState.Idle -> Unit
+        }
+
+        Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.56f)) {
+          IconButton(
+            onClick = onOpenGallery,
+            modifier = Modifier.size(48.dp).testTag("result_gallery_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.PhotoLibrary,
+              contentDescription = "Open photos gallery",
+              tint = Color.White,
+            )
+          }
         }
       }
     }
@@ -549,7 +617,7 @@ fun ResultScreen(
           Modifier
             .align(Alignment.BottomCenter)
             .navigationBarsPadding()
-            .padding(bottom = 114.dp),
+            .padding(bottom = if (showControls) 120.dp else 24.dp),
       ) {
         Text(
           text = statusMessage,
@@ -560,74 +628,99 @@ fun ResultScreen(
       }
     }
 
-    // Bottom Result Bar: timings strip + two clear action buttons (Retake and Save / Share)
-    Surface(
-      color = ObsidianSurface.copy(alpha = 0.94f),
-      border = BorderStroke(1.dp, ObsidianBorder),
-      modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
-    ) {
-      Column(
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+    if (showControls) {
+      // Bottom Result Bar: timings strip + Retake + optional Publish/Retry Instagram + Save / Share
+      Surface(
+        color = ObsidianSurface.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, ObsidianBorder),
+        modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
       ) {
-        if (timings != null) {
-          Text(
-            text = timings.formatCompact(),
-            color = MutedText.copy(alpha = 0.78f),
-            fontSize = 10.sp,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(bottom = 8.dp).testTag("result_timings_text"),
-          )
-        }
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
-          verticalAlignment = Alignment.CenterVertically,
+        Column(
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .navigationBarsPadding()
+              .padding(horizontal = 16.dp, vertical = 10.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-          OutlinedButton(
-            onClick = onRetake,
-            border = BorderStroke(1.dp, ObsidianBorder),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.weight(1f).height(52.dp).testTag("result_retake_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.CameraAlt,
-              contentDescription = null,
-              tint = SilverText,
-              modifier = Modifier.size(19.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
+          if (timings != null) {
             Text(
-              text = stringResource(R.string.action_retake),
-              color = SilverText,
-              fontWeight = FontWeight.Medium,
+              text = timings.formatCompact(),
+              color = MutedText.copy(alpha = 0.78f),
+              fontSize = 10.sp,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.padding(bottom = 8.dp).testTag("result_timings_text"),
             )
           }
-
-          Button(
-            onClick = { onSaveAndShare(photo) },
-            colors =
-              ButtonDefaults.buttonColors(
-                containerColor = ChampagneGold,
-                contentColor = ObsidianBg,
-              ),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.weight(1.25f).height(52.dp).testTag("result_save_share_button"),
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
           ) {
-            Icon(
-              imageVector = Icons.Rounded.Share,
-              contentDescription = null,
-              modifier = Modifier.size(19.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text = stringResource(R.string.action_save_share),
-              fontWeight = FontWeight.SemiBold,
-            )
+            OutlinedButton(
+              onClick = onRetake,
+              border = BorderStroke(1.dp, ObsidianBorder),
+              shape = RoundedCornerShape(14.dp),
+              modifier = Modifier.weight(1f).height(52.dp).testTag("result_retake_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.CameraAlt,
+                contentDescription = null,
+                tint = SilverText,
+                modifier = Modifier.size(18.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = stringResource(R.string.action_retake),
+                color = SilverText,
+                fontWeight = FontWeight.Medium,
+              )
+            }
+
+            if (instagramConnected || instagramPublishState is com.example.instagram.InstagramPublishState.Failed) {
+              val isBusy = instagramPublishState is com.example.instagram.InstagramPublishState.Publishing
+              val isRetry = instagramPublishState is com.example.instagram.InstagramPublishState.Failed
+              OutlinedButton(
+                onClick = { onPublishToInstagram(photo) },
+                enabled = !isBusy,
+                border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f).height(52.dp).testTag("result_publish_instagram_button"),
+              ) {
+                Text(
+                  text =
+                    if (isRetry) stringResource(R.string.action_retry_instagram)
+                    else stringResource(R.string.action_post_instagram),
+                  color = Color(0xFF22C55E),
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                )
+              }
+            }
+
+            Button(
+              onClick = { onSaveAndShare(photo) },
+              colors =
+                ButtonDefaults.buttonColors(
+                  containerColor = ChampagneGold,
+                  contentColor = ObsidianBg,
+                ),
+              shape = RoundedCornerShape(14.dp),
+              modifier = Modifier.weight(1.1f).height(52.dp).testTag("result_save_share_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = stringResource(R.string.action_save_share),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+              )
+            }
           }
         }
       }

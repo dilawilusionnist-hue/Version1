@@ -90,7 +90,7 @@ object MagicPipelineConstants {
   const val LOW_CONFIDENCE_EDGE_THRESHOLD = 0.28f
   const val GRAIN_INK_SCALE = 0.40f
   const val GRAIN_MAX_SIGMA = 4.2
-  const val UNSHARP_AMOUNT = 0.14
+  const val UNSHARP_AMOUNT = 0.0
   const val INK_EDGE_SOFTNESS_SIGMA = 0.0
 
   // Verification & hard performance targets

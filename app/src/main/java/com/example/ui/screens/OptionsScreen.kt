@@ -34,17 +34,20 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.InstagramShareTarget
+import com.example.instagram.InstagramAuthSession
 import com.example.model.GalleryPhoto
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonSuit
@@ -101,6 +105,10 @@ fun OptionsScreen(
   onlineModeEnabled: Boolean = false,
   instagramShareTarget: InstagramShareTarget = InstagramShareTarget.FEED,
   instagramProfileLink: String = "",
+  instagramSession: InstagramAuthSession? = null,
+  instagramAuthInProgress: Boolean = false,
+  isInstagramOAuthConfigured: Boolean = false,
+  isInstagramImageHostConfigured: Boolean = false,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
   onPickLockBackground: (android.net.Uri) -> Unit,
@@ -114,6 +122,8 @@ fun OptionsScreen(
   onToggleOnlineMode: (Boolean) -> Unit = {},
   onSelectInstagramTarget: (InstagramShareTarget) -> Unit = {},
   onUpdateInstagramProfileLink: (String) -> Unit = {},
+  onConnectInstagram: () -> Unit = {},
+  onDisconnectInstagram: () -> Unit = {},
   onOpenInstagramProfile: (String) -> Unit = {},
   onResetLastPerformancePhoto: () -> Unit,
   onBack: () -> Unit,
@@ -267,7 +277,7 @@ fun OptionsScreen(
                       PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                     )
                   },
-                  modifier = Modifier.height(44.dp).testTag("options_change_wallpaper_button"),
+                  modifier = Modifier.height(48.dp).testTag("options_change_wallpaper_button"),
                 ) {
                   Text(
                     text = stringResource(R.string.action_change),
@@ -279,7 +289,7 @@ fun OptionsScreen(
                 if (lockBackgroundPath != null) {
                   TextButton(
                     onClick = onResetLockBackground,
-                    modifier = Modifier.height(44.dp),
+                    modifier = Modifier.height(48.dp),
                   ) {
                     Text("Default", color = MutedText)
                   }
@@ -345,7 +355,7 @@ fun OptionsScreen(
                       PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                     )
                   },
-                  modifier = Modifier.height(44.dp).testTag("options_change_after_unlock_button"),
+                  modifier = Modifier.height(48.dp).testTag("options_change_after_unlock_button"),
                 ) {
                   Text(
                     text = stringResource(R.string.action_change),
@@ -357,7 +367,7 @@ fun OptionsScreen(
                 if (afterUnlockBackgroundPath != null) {
                   TextButton(
                     onClick = onResetAfterUnlockBackground,
-                    modifier = Modifier.height(44.dp),
+                    modifier = Modifier.height(48.dp),
                   ) {
                     Text("Default", color = MutedText)
                   }
@@ -470,7 +480,7 @@ fun OptionsScreen(
             }
           }
 
-          // 2b. Auto Capture & Auto-Save to Gallery toggles
+          // 2b. Auto Capture, Auto-Save & Official Instagram Auto-Publish
           Surface(
             shape = RoundedCornerShape(22.dp),
             color = ObsidianCard,
@@ -620,6 +630,131 @@ fun OptionsScreen(
                 )
               }
 
+              // Real Instagram OAuth Account Status & Controls
+              val isConnected = instagramSession != null && !instagramSession.isExpired()
+              val isExpired = instagramSession != null && instagramSession.isExpired()
+              val statusColor =
+                when {
+                  isConnected -> Color(0xFF22C55E)
+                  isExpired -> CrimsonSuit
+                  else -> MutedText
+                }
+
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = ObsidianCardElevated,
+                border =
+                  BorderStroke(
+                    1.dp,
+                    if (isConnected) Color(0xFF22C55E).copy(alpha = 0.55f) else ObsidianBorder,
+                  ),
+                modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+              ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                      imageVector = if (isConnected) Icons.Rounded.CheckCircle else Icons.Rounded.Public,
+                      contentDescription = "Instagram account status",
+                      tint = statusColor,
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                      text =
+                        when {
+                          isConnected ->
+                            stringResource(
+                              R.string.instagram_status_connected,
+                              instagramSession.username.ifBlank { instagramSession.userId },
+                              instagramSession.accountType.ifBlank { "Professional" },
+                            )
+                          isExpired -> stringResource(R.string.instagram_status_expired)
+                          else -> stringResource(R.string.instagram_status_disconnected)
+                        },
+                      style = MaterialTheme.typography.bodySmall,
+                      color = if (isConnected || isExpired) SilverText else MutedText,
+                      fontWeight = if (isConnected) FontWeight.SemiBold else FontWeight.Normal,
+                      modifier = Modifier.testTag("options_instagram_status_text"),
+                    )
+                  }
+
+                  if (!isInstagramOAuthConfigured || !isInstagramImageHostConfigured) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val missingParts = buildList {
+                      if (!isInstagramOAuthConfigured) add("INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET")
+                      if (!isInstagramImageHostConfigured) add("Cloudinary or ImgBB image host")
+                    }
+                    Text(
+                      text = "Setup needed in Secrets: ${missingParts.joinToString(" + ")}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = ChampagneGold.copy(alpha = 0.9f),
+                    )
+                  }
+
+                  Spacer(modifier = Modifier.height(10.dp))
+
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Button(
+                      onClick = onConnectInstagram,
+                      enabled = !instagramAuthInProgress,
+                      colors =
+                        ButtonDefaults.buttonColors(
+                          containerColor = ChampagneGold,
+                          contentColor = ObsidianBg,
+                        ),
+                      shape = RoundedCornerShape(12.dp),
+                      modifier =
+                        Modifier
+                          .weight(1f)
+                          .height(48.dp)
+                          .testTag("options_instagram_oauth_button"),
+                    ) {
+                      if (instagramAuthInProgress) {
+                        CircularProgressIndicator(
+                          color = ObsidianBg,
+                          strokeWidth = 2.dp,
+                          modifier = Modifier.size(18.dp),
+                        )
+                      } else {
+                        Text(
+                          text =
+                            if (isConnected || isExpired) stringResource(R.string.option_instagram_reconnect)
+                            else stringResource(R.string.option_instagram_connect),
+                          fontWeight = FontWeight.SemiBold,
+                        )
+                      }
+                    }
+
+                    if (instagramSession != null) {
+                      OutlinedButton(
+                        onClick = onDisconnectInstagram,
+                        border = BorderStroke(1.dp, CrimsonSuit.copy(alpha = 0.65f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier =
+                          Modifier
+                            .height(48.dp)
+                            .testTag("options_instagram_disconnect_button"),
+                      ) {
+                        Icon(
+                          imageVector = Icons.Rounded.LinkOff,
+                          contentDescription = stringResource(R.string.option_instagram_disconnect),
+                          tint = CrimsonSuit,
+                          modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                          text = stringResource(R.string.option_instagram_disconnect),
+                          color = CrimsonSuit,
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+
               Column(modifier = Modifier.fillMaxWidth().padding(top = 14.dp)) {
                 Text(
                   text = stringResource(R.string.option_instagram_link_label),
@@ -670,16 +805,12 @@ fun OptionsScreen(
                         .weight(1f)
                         .testTag("options_instagram_link_input"),
                   )
-                  Button(
+                  OutlinedButton(
                     onClick = {
                       onUpdateInstagramProfileLink(igLinkDraft)
                       onOpenInstagramProfile(igLinkDraft)
                     },
-                    colors =
-                      ButtonDefaults.buttonColors(
-                        containerColor = ChampagneGold,
-                        contentColor = ObsidianBg,
-                      ),
+                    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
                     shape = RoundedCornerShape(12.dp),
                     modifier =
                       Modifier
@@ -688,12 +819,14 @@ fun OptionsScreen(
                   ) {
                     Icon(
                       imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                      contentDescription = stringResource(R.string.option_instagram_connect),
+                      contentDescription = stringResource(R.string.option_instagram_open_profile),
+                      tint = ChampagneGold,
                       modifier = Modifier.size(17.dp),
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                      text = stringResource(R.string.option_instagram_connect),
+                      text = stringResource(R.string.option_instagram_open_profile),
+                      color = ChampagneGold,
                       fontWeight = FontWeight.SemiBold,
                       fontSize = 12.sp,
                     )
@@ -863,7 +996,7 @@ fun OptionsScreen(
                   Spacer(modifier = Modifier.height(4.dp))
                   Text(
                     text =
-                      "Align the blank white card inside the green zone & capture → press Volume Down to black out screen → tap black screen for lock screen → enter 4-digit card PIN.",
+                      "Align the blank white card inside the green zone & capture → press Volume Down to black out screen → tap black screen for lock screen → enter 4-digit card PIN → tap the unlock background to reveal.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MutedText,
                   )
