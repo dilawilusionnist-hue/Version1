@@ -235,6 +235,16 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun exportAll52Report() {
+    val report = _all52TestState.value.report ?: return
+    viewModelScope.launch {
+      val saved = runCatching { repository.exportAll52Report(report) }.getOrNull()
+      _statusBanner.value =
+        if (saved != null) "Exported private report: ${saved.absolutePath}"
+        else "Could not export verification report"
+    }
+  }
+
   fun openOptions() {
     _statusBanner.value = null
     _destination.value = AppDestination.Options

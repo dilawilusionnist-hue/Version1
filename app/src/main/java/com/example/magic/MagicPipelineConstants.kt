@@ -57,11 +57,16 @@ object MagicPipelineConstants {
 
   // Hand & occluder segmentation
   const val HAND_SEGMENTER_MAX_DIM = 256
+  const val HAND_CHROMA_WORK_MAX_DIM = 320
   const val HAND_LANDMARK_RADIUS_PX = 15f
   const val HAND_QUAD_PROXIMITY_PX = 15f
+  const val HAND_CLOSE_CARD_WIDTH_FRAC = 0.02f
+  const val HAND_MASK_CONTOUR_FEATHER_PX = 1.5f
   const val OCCLUDER_LAB_DIST_THRESHOLD = 21.0
-  const val OCCLUDER_GROW_PX = 1
-  const val HAND_MASK_FEATHER_SIGMA = 0.65
+  const val HAND_PAPER_CHROMA_DIFF_MIN = 11.5
+  const val OCCLUDER_GROW_PX = 2
+  const val HAND_MASK_FEATHER_SIGMA = 1.5
+  const val PERIMETER_LEFTOVER_RING_PX = 6
 
   // Finger shadow & card depth realism
   const val FINGER_SHADOW_BLUR_SIGMA = 7.5
@@ -84,8 +89,8 @@ object MagicPipelineConstants {
   const val LOW_CONFIDENCE_EDGE_THRESHOLD = 0.28f
   const val GRAIN_INK_SCALE = 0.40f
   const val GRAIN_MAX_SIGMA = 4.2
-  const val UNSHARP_AMOUNT = 0.18
-  const val INK_EDGE_SOFTNESS_SIGMA = 0.35
+  const val UNSHARP_AMOUNT = 0.0
+  const val INK_EDGE_SOFTNESS_SIGMA = 0.0
 
   // Verification & hard performance targets
   const val SSIM_EVAL_W = 250

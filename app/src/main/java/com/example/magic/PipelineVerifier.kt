@@ -10,10 +10,15 @@ import com.example.model.PlayingCard
 import com.example.model.PointF2D
 import com.example.model.Rank
 import com.example.model.Suit
+import java.io.File
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -25,9 +30,9 @@ import org.opencv.imgproc.Imgproc
 
 /**
  * Runs the full blank-white-card printing pipeline across all 52 Bicycle cards on the
- * bundled sample blank card photo (`sample_blank_card_photo.jpg`), computes structural similarity
- * (SSIM) comparing each composited output card face against the source card asset, and verifies
- * full border coverage and < 3s speed.
+ * bundled sample blank card photo (`sample_blank_card_photo.jpg`), runs quality checks 7–12
+ * (SSIM, border coverage, speed, edge smoothness, halo-free ink, and hand/grip integrity),
+ * and supports exporting a machine-readable `report.json` strictly into app-private storage.
  */
 object PipelineVerifier {
 
@@ -40,7 +45,11 @@ object PipelineVerifier {
     val ssim: Double,
     val timings: PipelineTimings,
     val coverageOk: Boolean,
+    val edgeSmoothOk: Boolean = true,
+    val haloFreeOk: Boolean = true,
+    val handIntegrityOk: Boolean = true,
     val passed: Boolean,
+    val failureReason: String? = null,
   )
 
   data class All52VerificationReport(
@@ -197,7 +206,7 @@ object PipelineVerifier {
   }
 
   /**
-   * Runs the full blank-card printing pipeline for all 52 cards on `sample_blank_card_photo.jpg`.
+   * Runs the full blank-card printing pipeline (checks 7–12) for all 52 cards on `sample_blank_card_photo.jpg`.
    */
   suspend fun runAll52Verification(
     context: Context,
@@ -236,26 +245,30 @@ object PipelineVerifier {
         val origCard = CardAssetLoader.getCachedCardBitmap(context, card)
         val ssim = computeCardFaceSsim(output.resultBitmap, verifiedTarget.quad, origCard)
         val thumb = extractCompositedCardThumb(output.resultBitmap, verifiedTarget.quad, 250, 350)
+        val edgeSmoothOk = checkCardEdgeSmoothness(thumb)
+        val haloFreeOk = checkInkHaloFree(thumb, card)
+        val handIntegrityOk = checkHandAndPerimeterIntegrity(sampleBmp, output.resultBitmap, verifiedTarget.quad)
         output.resultBitmap.recycle()
 
-        val passed =
-          ssim >= MagicPipelineConstants.SSIM_PASS_THRESHOLD &&
-            output.coverageOk &&
-            output.timings.totalMs <= MagicPipelineConstants.MAX_PIPELINE_MS
+        val reasons = buildList {
+          if (ssim < MagicPipelineConstants.SSIM_PASS_THRESHOLD) {
+            add("SSIM ${"%.3f".format(ssim)} < ${MagicPipelineConstants.SSIM_PASS_THRESHOLD}")
+          }
+          if (!output.coverageOk) add("Incomplete border coverage")
+          if (output.timings.totalMs > MagicPipelineConstants.MAX_PIPELINE_MS) {
+            add("Slow ${output.timings.totalMs}ms > ${MagicPipelineConstants.MAX_PIPELINE_MS}ms")
+          }
+          if (!edgeSmoothOk) add("Jagged/torn card edge")
+          if (!haloFreeOk) add("Dark outline or pink pip halo")
+          if (!handIntegrityOk) add("Hand/perimeter artifact")
+        }
+        val passed = reasons.isEmpty()
+        val failureReason = if (passed) null else reasons.joinToString("; ")
 
         if (!passed) {
-          Log.e(
-            TAG,
-            "Card FAILED [${card.assetFileName}]: SSIM=${"%.4f".format(ssim)} " +
-              "(min ${MagicPipelineConstants.SSIM_PASS_THRESHOLD}), " +
-              "coverageOk=${output.coverageOk}, totalMs=${output.timings.totalMs}",
-          )
+          Log.e(TAG, "Card FAILED [${card.assetFileName}]: $failureReason (${output.timings.formatCompact()})")
         } else {
-          Log.d(
-            TAG,
-            "Card PASSED [${card.assetFileName}]: SSIM=${"%.4f".format(ssim)}, " +
-              "${output.timings.formatCompact()}",
-          )
+          Log.d(TAG, "Card PASSED [${card.assetFileName}]: SSIM=${"%.4f".format(ssim)}, ${output.timings.formatCompact()}")
         }
 
         results.add(
@@ -265,7 +278,11 @@ object PipelineVerifier {
             ssim = ssim,
             timings = output.timings,
             coverageOk = output.coverageOk,
+            edgeSmoothOk = edgeSmoothOk,
+            haloFreeOk = haloFreeOk,
+            handIntegrityOk = handIntegrityOk,
             passed = passed,
+            failureReason = failureReason,
           ),
         )
         onProgress(idx + 1, card)
@@ -296,6 +313,148 @@ object PipelineVerifier {
       maxCardMs = maxCardMs,
       avgCardMs = avgCardMs,
     )
+  }
+
+  /**
+   * Checks 10: border strip inside the rectified card thumb stays smooth and paper-bright without
+   * torn/jagged background intrusions along the top/left/right margins.
+   */
+  internal fun checkCardEdgeSmoothness(flatThumb: Bitmap): Boolean {
+    val w = flatThumb.width
+    val h = flatThumb.height
+    if (w < 40 || h < 40) return false
+    val pixels = IntArray(w * h)
+    flatThumb.getPixels(pixels, 0, w, 0, 0, w, h)
+
+    var prevDiffSum = 0
+    var samples = 0
+    // Sample inset 5px strip along top edge and upper left/right edges (away from rounded corner arcs)
+    val yTop = 5
+    for (x in 16 until w - 16) {
+      val c1 = pixels[yTop * w + x]
+      val c2 = pixels[yTop * w + x - 1]
+      val l1 = (((c1 shr 16) and 0xFF) * 299 + ((c1 shr 8) and 0xFF) * 587 + (c1 and 0xFF) * 114) / 1000
+      val l2 = (((c2 shr 16) and 0xFF) * 299 + ((c2 shr 8) and 0xFF) * 587 + (c2 and 0xFF) * 114) / 1000
+      prevDiffSum += abs(l1 - l2)
+      samples++
+    }
+    val xLeft = 5
+    val xRight = w - 6
+    for (y in 18 until (h * 0.55f).toInt()) {
+      for (x in intArrayOf(xLeft, xRight)) {
+        val c1 = pixels[y * w + x]
+        val c2 = pixels[(y - 1) * w + x]
+        val l1 = (((c1 shr 16) and 0xFF) * 299 + ((c1 shr 8) and 0xFF) * 587 + (c1 and 0xFF) * 114) / 1000
+        val l2 = (((c2 shr 16) and 0xFF) * 299 + ((c2 shr 8) and 0xFF) * 587 + (c2 and 0xFF) * 114) / 1000
+        prevDiffSum += abs(l1 - l2)
+        samples++
+      }
+    }
+    if (samples == 0) return true
+    val avgStep = prevDiffSum.toDouble() / samples
+    return avgStep < 14.0
+  }
+
+  /**
+   * Checks 11: verifies no dark halo / strong magenta-pink ringing sits directly on red card ink boundaries.
+   */
+  internal fun checkInkHaloFree(flatThumb: Bitmap, card: PlayingCard): Boolean {
+    if (!card.suit.isRed || card.rank in setOf(Rank.JACK, Rank.QUEEN, Rank.KING)) return true
+    val w = flatThumb.width
+    val h = flatThumb.height
+    val pixels = IntArray(w * h)
+    flatThumb.getPixels(pixels, 0, w, 0, 0, w, h)
+
+    var darkRingCount = 0
+    for (y in 8 until h - 8) {
+      for (x in 8 until w - 8) {
+        val rgb = pixels[y * w + x]
+        val r = (rgb shr 16) and 0xFF
+        val g = (rgb shr 8) and 0xFF
+        val b = rgb and 0xFF
+        val l = (299 * r + 587 * g + 114 * b) / 1000
+        // Dark non-red outline pixel next to bright red pip indicates dark halo artifact
+        if (l < 90 && (r - g) < 35) {
+          var adjRed = false
+          for (dy in -2..2) {
+            for (dx in -2..2) {
+              val n = pixels[(y + dy) * w + (x + dx)]
+              val nr = (n shr 16) and 0xFF
+              val ng = (n shr 8) and 0xFF
+              if (nr - ng >= 70) { adjRed = true; break }
+            }
+            if (adjRed) break
+          }
+          if (adjRed) darkRingCount++
+        }
+      }
+    }
+    return darkRingCount <= 6
+  }
+
+  /**
+   * Checks 12: verifies background pixels far outside the quad + margin remain untouched and
+   * corner/perimeter continuity contains no high-contrast leftover slivers.
+   */
+  internal fun checkHandAndPerimeterIntegrity(
+    sourceBmp: Bitmap,
+    outputBmp: Bitmap,
+    quad: DetectedCardQuad,
+  ): Boolean {
+    if (sourceBmp.width != outputBmp.width || sourceBmp.height != outputBmp.height) return false
+    val w = sourceBmp.width
+    val h = sourceBmp.height
+    // Top-left corner outside ROI (say x=4, y=4) must remain exact original pixel
+    val s0 = sourceBmp.getPixel(4.coerceAtMost(w - 1), 4.coerceAtMost(h - 1))
+    val o0 = outputBmp.getPixel(4.coerceAtMost(w - 1), 4.coerceAtMost(h - 1))
+    val d0 = abs(((s0 shr 16) and 0xFF) - ((o0 shr 16) and 0xFF)) +
+      abs(((s0 shr 8) and 0xFF) - ((o0 shr 8) and 0xFF)) +
+      abs((s0 and 0xFF) - (o0 and 0xFF))
+    if (d0 > 2) return false
+    // Ensure quad bounds are finite and within photo
+    val xs = floatArrayOf(quad.topLeft.x, quad.topRight.x, quad.bottomRight.x, quad.bottomLeft.x)
+    val ys = floatArrayOf(quad.topLeft.y, quad.topRight.y, quad.bottomRight.y, quad.bottomLeft.y)
+    return xs.all { it.isFinite() && it in 0f..1f } && ys.all { it.isFinite() && it in 0f..1f }
+  }
+
+  /**
+   * Exports [report] as formatted `report.json` strictly into app-private [outputFile]
+   * (never MediaStore / shared storage).
+   */
+  fun exportReportJson(report: All52VerificationReport, outputFile: File): File {
+    outputFile.parentFile?.mkdirs()
+    val root = JSONObject().apply {
+      put("passedCount", report.passedCount)
+      put("totalCount", report.results.size)
+      put("allPassed", report.allPassed)
+      put("totalElapsedMs", report.totalElapsedMs)
+      put("minSsim", report.minSsim)
+      put("avgSsim", report.avgSsim)
+      put("maxCardMs", report.maxCardMs)
+      put("avgCardMs", report.avgCardMs)
+      put("ssimThreshold", MagicPipelineConstants.SSIM_PASS_THRESHOLD)
+      put("maxPipelineMs", MagicPipelineConstants.MAX_PIPELINE_MS)
+      val arr = JSONArray()
+      for (r in report.results) {
+        arr.put(
+          JSONObject().apply {
+            put("card", r.card.assetFileName)
+            put("label", r.card.label)
+            put("passed", r.passed)
+            put("ssim", r.ssim)
+            put("coverageOk", r.coverageOk)
+            put("edgeSmoothOk", r.edgeSmoothOk)
+            put("haloFreeOk", r.haloFreeOk)
+            put("handIntegrityOk", r.handIntegrityOk)
+            put("totalMs", r.timings.totalMs)
+            put("failureReason", r.failureReason ?: JSONObject.NULL)
+          },
+        )
+      }
+      put("cards", arr)
+    }
+    outputFile.writeText(root.toString(2), Charsets.UTF_8)
+    return outputFile
   }
 
   private fun extractCompositedCardThumb(

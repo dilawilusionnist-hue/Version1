@@ -59,3 +59,41 @@ jobs:
         with:
           name: app-debug.apk
           path: app/build/outputs/apk/debug/*.apk
+
+  validate-cards:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install validation dependencies
+        run: python -m pip install --upgrade pip && pip install pillow opencv-python-headless scikit-image numpy
+
+      - name: Run 52-card validation suite
+        run: |
+          mkdir -p validation_output
+          python3 tools/validate_cards.py \
+            --cards-dir app/src/main/assets/cards \
+            --samples-dir test_samples \
+            --output-dir validation_output \
+            --summary-file validation_output/summary.md
+          cat validation_output/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload validation report & artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: card-validation-report
+          path: |
+            validation_output/report.json
+            validation_output/report.csv
+            validation_output/contact_sheet.png
+            validation_output/debug/
+

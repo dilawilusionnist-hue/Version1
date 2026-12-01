@@ -244,7 +244,7 @@ object BlankCardProcessor {
     val roiW = roiRect.width()
     val roiH = roiRect.height()
 
-    // Parallel MediaPipe hand segmentation restricted to ~15 px of card quad
+    // Parallel unified ROI chroma-only hand mask M (never split at card edge)
     val handDeferred =
       async(Dispatchers.Default) {
         MediaPipeHandSegmenter.segmentHandOverQuad(
@@ -277,7 +277,7 @@ object BlankCardProcessor {
     val workW = cardWInRoi.roundToInt().coerceIn(320, FLAT_W)
     val workH = cardHInRoi.roundToInt().coerceIn(448, FLAT_H)
 
-    // 1) Warp real blank card to flat space (and extract 64x90 clean paper illumination map)
+    // 1) Warp real blank card to flat space
     val srcRoiPts =
       MatOfPoint2f(
         Point(basePts[0].x.toDouble(), basePts[0].y.toDouble()),
@@ -304,11 +304,18 @@ object BlankCardProcessor {
       Core.BORDER_REPLICATE,
     )
 
+    // Await unified hand mask M BEFORE illumination estimation so M (dilated safely) is excluded
+    // and illumination smoothly extrapolates across the masked hand hole.
+    val handMask = handDeferred.await()
+    val unifiedHandMask =
+      if (handMask != null && handMask.width == roiW && handMask.height == roiH) handMask.alphaMask else null
+
     val illumW = MagicPipelineConstants.ILLUMINATION_MAP_W
     val illumH = MagicPipelineConstants.ILLUMINATION_MAP_H
     val illumQuad = insetQuadFraction(localQuad, 0.025f)
     val smallReal = warpRoiToFlat(pool.roiBgr, illumQuad, illumW, illumH)
-    val illumResult = buildBlankPaperIlluminationMap(smallReal)
+    val handExcludedIllum = buildDilatedHandExclusionForIllum(unifiedHandMask, roiW, roiH, illumQuad, illumW, illumH)
+    val illumResult = buildBlankPaperIlluminationMap(smallReal, handExcludedIllum)
     smallReal.release()
 
     // Upsample clean 64x90 illumination map to flat workW x workH space (no extra perspective resample)
@@ -321,7 +328,15 @@ object BlankCardProcessor {
       Imgproc.INTER_CUBIC,
     )
 
-    val sceneStats = measureBlankCardSceneStats(pool.roiBgr, pool.flatBlankBgr, basePts, illumResult.paperBgr)
+    val flatHandExcluded = buildFlatHandExclusionMask(unifiedHandMask, roiW, roiH, workW, workH, hRoiToFlat, 240, 336)
+    val sceneStats =
+      measureBlankCardSceneStats(
+        roiBgr = pool.roiBgr,
+        flatBlankBgr = pool.flatBlankBgr,
+        basePts = basePts,
+        paperMean = illumResult.paperBgr,
+        flatHandExcluded = flatHandExcluded,
+      )
 
     // 2) Prepare cropped ink layer on pure white (255) & MULTIPLY onto smooth paper illumination map
     val cardBmp = CardAssetLoader.getCachedCardBitmap(context, chosenCard)
@@ -406,50 +421,15 @@ object BlankCardProcessor {
     val warpMs = ((System.nanoTime() - warpStartNs) / 1_000_000L).coerceAtLeast(1L)
     val compositeStartNs = System.nanoTime()
 
-    // 4) Flat-card Lab border-connected occluder mask warped into ROI & unioned with MediaPipe 15px hand mask
-    val flatLabOccluder = MediaPipeHandSegmenter.computeFlatLabOccluderMask(pool.flatBlankBgr, pool.flatIllumBgr)
-    val flatOccMat = Mat(workH, workW, CvType.CV_8UC1).apply { put(0, 0, flatLabOccluder) }
-    val warpedLabOccMat = Mat()
-    Imgproc.warpPerspective(
-      flatOccMat,
-      warpedLabOccMat,
-      hCardToRoi,
-      Size(roiW.toDouble(), roiH.toDouble()),
-      Imgproc.INTER_LINEAR,
-      Core.BORDER_CONSTANT,
-      Scalar(0.0),
-    )
-    flatOccMat.release()
-    val warpedLabOccBytes = ByteArray(roiW * roiH)
-    warpedLabOccMat.get(0, 0, warpedLabOccBytes)
-    warpedLabOccMat.release()
-
-    val handMask = handDeferred.await()
-    val mpHandBytes =
-      if (handMask != null && handMask.width == roiW && handMask.height == roiH) handMask.alphaMask else null
-
-    val grownOccluder =
-      MediaPipeHandSegmenter.combineAndGrowOccluderMaskPure(
-        flatLabOccluderRoi = warpedLabOccBytes,
-        mediaPipeHandRoi = mpHandBytes,
-        w = roiW,
-        h = roiH,
-        growPx = MagicPipelineConstants.OCCLUDER_GROW_PX,
-      )?.also { rawOcc ->
-        val occMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, rawOcc) }
-        Imgproc.GaussianBlur(occMat, occMat, Size(3.0, 3.0), MagicPipelineConstants.HAND_MASK_FEATHER_SIGMA)
-        occMat.get(0, 0, rawOcc)
-        occMat.release()
-      }
-
     onStageChanged?.invoke(ProcessingProgressStage.FINISHING)
 
     val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).roundToInt()
     compositeRoiWithShadowsAndOccluders(
       pool = pool,
       basePts = basePts,
-      occluderMask = grownOccluder,
+      occluderMask = unifiedHandMask,
       paperAvgLuma = paperAvg,
+      paperBgr = doubleArrayOf(sceneStats.paperB, sceneStats.paperG, sceneStats.paperR),
     )
 
     val composedMat = Mat(roiH, roiW, CvType.CV_8UC3)
@@ -488,7 +468,8 @@ object BlankCardProcessor {
       val outSnap = outBitmap.copy(Bitmap.Config.ARGB_8888, false)
       val flatCardBmp = matBgrToBitmap(pool.flatBlankBgr)
       val illumMapBmp = matBgrToBitmap(pool.flatIllumBgr)
-      val occCopy = grownOccluder?.copyOf() ?: ByteArray(roiW * roiH)
+      val occCopy = unifiedHandMask?.copyOf() ?: ByteArray(roiW * roiH)
+      val cardMaskCopy = pool.cardMaskBytes.copyOf()
       val quadCopy = target.quad
       val roiCopy = AndroidRect(roiRect)
       Thread {
@@ -500,6 +481,7 @@ object BlankCardProcessor {
             illumMapBmp = illumMapBmp,
             resultSnap = outSnap,
             roiOccBytes = occCopy,
+            roiCardMaskBytes = cardMaskCopy,
             roiRect = roiCopy,
             quad = quadCopy,
           )
@@ -531,8 +513,9 @@ object BlankCardProcessor {
   }
 
   /**
-   * Saves the 5 debug PNGs strictly to the app's private directory (NEVER MediaStore gallery):
-   * detected_quad.png, flat_card.png, illumination_map.png, occluder_mask.png, final_result.png.
+   * Saves the debug PNGs strictly to the app's private directory (NEVER MediaStore gallery):
+   * detected_quad.png, flat_card.png, illumination_map.png, occluder_mask.png, card_mask.png,
+   * hand_mask_overlay.png, and final_result.png.
    */
   private fun saveDebugArtifactImages(
     dir: File,
@@ -541,6 +524,7 @@ object BlankCardProcessor {
     illumMapBmp: Bitmap,
     resultSnap: Bitmap,
     roiOccBytes: ByteArray,
+    roiCardMaskBytes: ByteArray,
     roiRect: AndroidRect,
     quad: DetectedCardQuad,
   ) {
@@ -576,8 +560,11 @@ object BlankCardProcessor {
     // 3) illumination_map.png
     saveBitmapPng(illumMapBmp, File(dir, "illumination_map.png"))
 
-    // 4) occluder_mask.png
+    // 4) occluder_mask.png + card_mask.png + hand_mask_overlay.png
     val occPixels = IntArray(w * h) { 0xFF000000.toInt() }
+    val cardMaskPixels = IntArray(w * h) { 0xFF000000.toInt() }
+    val overlayPixels = IntArray(w * h)
+    sourceSnap.getPixels(overlayPixels, 0, w, 0, 0, w, h)
     val roiW = roiRect.width()
     val roiH = roiRect.height()
     if (roiOccBytes.size == roiW * roiH) {
@@ -591,12 +578,32 @@ object BlankCardProcessor {
           if (px !in 0 until w) continue
           val v = roiOccBytes[srcOff + rx].toInt() and 0xFF
           occPixels[dstOff + rx] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+          if (roiCardMaskBytes.size == roiW * roiH) {
+            val cv = roiCardMaskBytes[srcOff + rx].toInt() and 0xFF
+            cardMaskPixels[dstOff + rx] = (0xFF shl 24) or (cv shl 16) or (cv shl 8) or cv
+          }
+          if (v > 0) {
+            val a = (v / 255f) * 0.45f
+            val baseC = overlayPixels[dstOff + rx]
+            val r = (((baseC ushr 16) and 0xFF) * (1f - a) + 34f * a).roundToInt().coerceIn(0, 255)
+            val g = (((baseC ushr 8) and 0xFF) * (1f - a) + 197f * a).roundToInt().coerceIn(0, 255)
+            val b = ((baseC and 0xFF) * (1f - a) + 94f * a).roundToInt().coerceIn(0, 255)
+            overlayPixels[dstOff + rx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+          }
         }
       }
     }
     val occBmp = Bitmap.createBitmap(occPixels, w, h, Bitmap.Config.ARGB_8888)
     saveBitmapPng(occBmp, File(dir, "occluder_mask.png"))
     occBmp.recycle()
+
+    val cardMaskBmp = Bitmap.createBitmap(cardMaskPixels, w, h, Bitmap.Config.ARGB_8888)
+    saveBitmapPng(cardMaskBmp, File(dir, "card_mask.png"))
+    cardMaskBmp.recycle()
+
+    val overlayBmp = Bitmap.createBitmap(overlayPixels, w, h, Bitmap.Config.ARGB_8888)
+    saveBitmapPng(overlayBmp, File(dir, "hand_mask_overlay.png"))
+    overlayBmp.recycle()
 
     // 5) final_result.png
     saveBitmapPng(resultSnap, File(dir, "final_result.png"))
@@ -605,8 +612,8 @@ object BlankCardProcessor {
   /**
    * Crops away the outer Bicycle white border & rounded corners (~2.6% inset), places only the
    * printed content (indices, pips, artwork) onto a pure white (255) flat 5:7 canvas with real
-   * card margins, normalizes white stock strictly to 255, matches color temp & contrast/black-lift,
-   * downscales cleanly with INTER_AREA, and applies mild unsharp + edge softness without fringes.
+   * card margins, normalizes paper white cleanly without per-channel fringe jumps, downscales via
+   * INTER_AREA, and applies NO unsharp mask or ink-spread Gaussian blur so pips remain crisp.
    */
   private fun prepareCroppedInkLayerOnWhite(
     rawCard: Bitmap,
@@ -633,48 +640,74 @@ object BlankCardProcessor {
       }
 
     val stock = cardStockCache.getOrPut(assetKey) { estimateCardStockColor(fullBgr) }
+    val stockScaleB = 255f / stock[0].coerceIn(170f, 255f)
+    val stockScaleG = 255f / stock[1].coerceIn(170f, 255f)
+    val stockScaleR = 255f / stock[2].coerceIn(170f, 255f)
+
     val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).toFloat().coerceAtLeast(90f)
-    val blackLift = ((sceneStats.shadowFloor.toFloat() / paperAvg) * 0.36f * 255f).coerceIn(8f, 38f)
+    val blackLift = ((sceneStats.shadowFloor.toFloat() / paperAvg) * 0.32f * 255f).coerceIn(6f, 34f)
 
-    // Color-temp tint bias so dark/mid ink subtly tracks scene warmth without colorizing pure white 255
-    val warmR = (sceneStats.paperR / paperAvg).toFloat().coerceIn(0.90f, 1.12f)
-    val warmG = (sceneStats.paperG / paperAvg).toFloat().coerceIn(0.90f, 1.12f)
-    val warmB = (sceneStats.paperB / paperAvg).toFloat().coerceIn(0.90f, 1.12f)
-    val channelScales = floatArrayOf(warmB, warmG, warmR)
+    val warmR = (sceneStats.paperR / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
+    val warmG = (sceneStats.paperG / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
+    val warmB = (sceneStats.paperB / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
 
-    val lutBytes = ByteArray(256 * 3)
-    for (v in 0 until 256) {
-      for (c in 0 until 3) {
-        val norm = (v.toFloat() / stock[c].coerceAtLeast(130f)).coerceIn(0f, 1f)
-        // Strictly snap background cardstock >= 93% to pure 255 so white stays 100% real-card paper
-        val out =
-          if (norm >= 0.93f) {
-            255
-          } else {
-            val tinted = (blackLift + norm * (255f - blackLift)) * channelScales[c]
-            tinted.roundToInt().coerceIn(0, 254)
-          }
-        lutBytes[v * 3 + c] = out.toByte()
-      }
-    }
-    pool.lutMat.put(0, 0, lutBytes)
-
-    val normalizedFull = Mat()
-    Core.LUT(fullBgr, pool.lutMat, normalizedFull)
-    fullBgr.release()
-
-    // Crop away the asset's outer white border & rounded corners; paint pure 255 outside crop box
     val cropX = (FLAT_W * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(8, FLAT_W / 8)
     val cropY = (FLAT_H * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(8, FLAT_H / 8)
-    val pureWhiteFull = Mat(FLAT_H, FLAT_W, CvType.CV_8UC3, Scalar(255.0, 255.0, 255.0))
-    val innerRect = Rect(cropX, cropY, FLAT_W - cropX * 2, FLAT_H - cropY * 2)
-    val srcInner = normalizedFull.submat(innerRect)
-    val dstInner = pureWhiteFull.submat(innerRect)
-    srcInner.copyTo(dstInner)
-    srcInner.release()
-    dstInner.release()
-    normalizedFull.release()
+    val fullBytes = ByteArray(FLAT_W * FLAT_H * 3)
+    fullBgr.get(0, 0, fullBytes)
+    fullBgr.release()
 
+    for (y in 0 until FLAT_H) {
+      val rowOff = y * FLAT_W
+      val inOuterBorderY = y < cropY || y >= FLAT_H - cropY
+      for (x in 0 until FLAT_W) {
+        val p = (rowOff + x) * 3
+        if (inOuterBorderY || x < cropX || x >= FLAT_W - cropX) {
+          fullBytes[p] = 255.toByte()
+          fullBytes[p + 1] = 255.toByte()
+          fullBytes[p + 2] = 255.toByte()
+          continue
+        }
+        val b = fullBytes[p].toInt() and 0xFF
+        val g = fullBytes[p + 1].toInt() and 0xFF
+        val r = fullBytes[p + 2].toInt() and 0xFF
+        val minC = min(b, min(g, r))
+        val spread = max(b, max(g, r)) - minC
+
+        // Clean paper white preserves pure 255 with zero discontinuous per-channel step
+        if (minC >= 244 && spread <= 14) {
+          fullBytes[p] = 255.toByte()
+          fullBytes[p + 1] = 255.toByte()
+          fullBytes[p + 2] = 255.toByte()
+          continue
+        }
+
+        val nb = (b * stockScaleB).coerceIn(0f, 255f)
+        val ng = (g * stockScaleG).coerceIn(0f, 255f)
+        val nr = (r * stockScaleR).coerceIn(0f, 255f)
+        val normMin = min(nb, min(ng, nr))
+        val normSpread = max(nb, max(ng, nr)) - normMin
+        if (normMin >= 242f && normSpread <= 20f) {
+          fullBytes[p] = 255.toByte()
+          fullBytes[p + 1] = 255.toByte()
+          fullBytes[p + 2] = 255.toByte()
+        } else {
+          // Smooth shadow black-lift & subtle scene warmth attenuation toward 255 white
+          val liftWeightB = 1f - nb / 255f
+          val liftWeightG = 1f - ng / 255f
+          val liftWeightR = 1f - nr / 255f
+          val ob = ((blackLift + (nb / 255f) * (255f - blackLift)) * (1f + (warmB - 1f) * liftWeightB)).roundToInt().coerceIn(0, 255)
+          val og = ((blackLift + (ng / 255f) * (255f - blackLift)) * (1f + (warmG - 1f) * liftWeightG)).roundToInt().coerceIn(0, 255)
+          val or_ = ((blackLift + (nr / 255f) * (255f - blackLift)) * (1f + (warmR - 1f) * liftWeightR)).roundToInt().coerceIn(0, 255)
+          fullBytes[p] = ob.toByte()
+          fullBytes[p + 1] = og.toByte()
+          fullBytes[p + 2] = or_.toByte()
+        }
+      }
+    }
+
+    val pureWhiteFull = Mat(FLAT_H, FLAT_W, CvType.CV_8UC3)
+    pureWhiteFull.put(0, 0, fullBytes)
     Imgproc.resize(
       pureWhiteFull,
       pool.workInkBgr,
@@ -684,17 +717,6 @@ object BlankCardProcessor {
       Imgproc.INTER_AREA,
     )
     pureWhiteFull.release()
-
-    // Crisp micro-unsharp followed by subtle optical printed ink edge softness (zero color fringes)
-    val amt = MagicPipelineConstants.UNSHARP_AMOUNT
-    Imgproc.GaussianBlur(pool.workInkBgr, pool.unsharpBlur, Size(3.0, 3.0), 0.75)
-    Core.addWeighted(pool.workInkBgr, 1.0 + amt, pool.unsharpBlur, -amt, 0.0, pool.workInkBgr)
-    Imgproc.GaussianBlur(
-      pool.workInkBgr,
-      pool.workInkBgr,
-      Size(3.0, 3.0),
-      MagicPipelineConstants.INK_EDGE_SOFTNESS_SIGMA,
-    )
   }
 
   /**
@@ -767,6 +789,7 @@ object BlankCardProcessor {
     basePts: List<PointF2D>,
     occluderMask: ByteArray?,
     paperAvgLuma: Int,
+    paperBgr: DoubleArray,
   ) {
     val roiW = pool.roiBgr.cols()
     val roiH = pool.roiBgr.rows()
@@ -786,10 +809,10 @@ object BlankCardProcessor {
 
     System.arraycopy(pool.roiOrigBytes, 0, pool.outBgrBytes, 0, byteCount3)
 
-    val minX = basePts.minOf { it.x }.roundToInt().minus(14).coerceIn(0, roiW - 1)
-    val maxX = basePts.maxOf { it.x }.roundToInt().plus(14).coerceIn(minX, roiW - 1)
-    val minY = basePts.minOf { it.y }.roundToInt().minus(14).coerceIn(0, roiH - 1)
-    val maxY = basePts.maxOf { it.y }.roundToInt().plus(14).coerceIn(minY, roiH - 1)
+    val minX = basePts.minOf { it.x }.roundToInt().minus(16).coerceIn(0, roiW - 1)
+    val maxX = basePts.maxOf { it.x }.roundToInt().plus(16).coerceIn(minX, roiW - 1)
+    val minY = basePts.minOf { it.y }.roundToInt().minus(16).coerceIn(0, roiH - 1)
+    val maxY = basePts.maxOf { it.y }.roundToInt().plus(16).coerceIn(minY, roiH - 1)
 
     applyWhiteOnWhite1PxExtension(
       origBgr = pool.roiOrigBytes,
@@ -804,7 +827,6 @@ object BlankCardProcessor {
       paperAvgLuma = paperAvgLuma,
     )
 
-    // Soft contact shadow around outer card perimeter (subtle 14% drop-off)
     val contactShadow = buildBlurredShiftMask(
       srcMask = pool.warpedOuterMask,
       roiW = roiW,
@@ -814,7 +836,6 @@ object BlankCardProcessor {
       sigma = MagicPipelineConstants.CONTACT_SHADOW_BLUR_SIGMA,
     )
 
-    // Soft finger shadow on the card face (blur sigma ~7.5 => 6-10 px blur radius, 25% opacity)
     val fingerShadow =
       if (occluderMask != null) {
         val occCardOnly = ByteArray(byteCount1)
@@ -839,6 +860,8 @@ object BlankCardProcessor {
         null
       }
 
+    // Layer order: contact shadow + card face + 1px bevel + finger shadow -> card_composite ONLY;
+    // Final blend: out = M * orig + (1 - M) * card_composite (0 diff inside eroded M).
     compositeRoiWithMasksPure(
       origBgr = pool.roiOrigBytes,
       warpedPrintedBgr = pool.warpedPrintedBytes,
@@ -853,6 +876,20 @@ object BlankCardProcessor {
       y0 = minY,
       x1 = maxX,
       y1 = maxY,
+    )
+
+    // Scan 6px perimeter ring outside card & outside M for leftover old-card slivers and inpaint
+    cleanup6PxPerimeterLeftoversPure(
+      outBgr = pool.outBgrBytes,
+      outerMask = pool.outerMaskBytes,
+      occluderMask = occluderMask,
+      strideW = roiW,
+      roiH = roiH,
+      x0 = minX,
+      y0 = minY,
+      x1 = maxX,
+      y1 = maxY,
+      paperBgr = paperBgr,
     )
   }
 
@@ -1176,7 +1213,7 @@ object BlankCardProcessor {
         val oAlpha = outerMask[idx].toInt() and 0xFF
         if (oAlpha <= cAlpha) continue
         val hAlpha = if (handMask != null) (handMask[idx].toInt() and 0xFF) else 0
-        if (hAlpha >= 64) continue
+        if (hAlpha > 0) continue
 
         val p = idx * 3
         val b = origBgr[p].toInt() and 0xFF
@@ -1189,6 +1226,144 @@ object BlankCardProcessor {
         }
       }
     }
+  }
+
+  /**
+   * Scans a 6 px perimeter ring around the card ([outerMask] < 128) strictly outside the hand mask M
+   * for leftover old-card slivers (white corner fragments / grey old-card edge strips) and inpaints
+   * them cleanly from valid neighboring background pixels just outside the ring (7..14 px).
+   * Pixels inside M are NEVER modified.
+   */
+  internal fun cleanup6PxPerimeterLeftoversPure(
+    outBgr: ByteArray,
+    outerMask: ByteArray,
+    occluderMask: ByteArray?,
+    strideW: Int,
+    roiH: Int,
+    x0: Int,
+    y0: Int,
+    x1: Int,
+    y1: Int,
+    paperBgr: DoubleArray,
+    ringPx: Int = MagicPipelineConstants.PERIMETER_LEFTOVER_RING_PX,
+  ) {
+    val bx0 = (x0 - ringPx - 10).coerceIn(0, strideW - 1)
+    val by0 = (y0 - ringPx - 10).coerceIn(0, roiH - 1)
+    val bx1 = (x1 + ringPx + 10).coerceIn(bx0, strideW - 1)
+    val by1 = (y1 + ringPx + 10).coerceIn(by0, roiH - 1)
+    val bw = bx1 - bx0 + 1
+    val bh = by1 - by0 + 1
+    if (bw < 16 || bh < 16) return
+
+    val maxDist = ringPx + 10
+    val dist = IntArray(bw * bh) { maxDist + 1 }
+    val queue = IntArray(bw * bh)
+    var head = 0
+    var tail = 0
+
+    for (ly in 0 until bh) {
+      val ry = by0 + ly
+      val rowOff = ry * strideW
+      for (lx in 0 until bw) {
+        val rx = bx0 + lx
+        val idx = rowOff + rx
+        if ((outerMask[idx].toInt() and 0xFF) >= 96) {
+          val li = ly * bw + lx
+          dist[li] = 0
+          queue[tail++] = li
+        }
+      }
+    }
+
+    while (head < tail) {
+      val li = queue[head++]
+      val d = dist[li]
+      if (d >= maxDist) continue
+      val lx = li % bw
+      val ly = li / bw
+      val nd = d + 1
+      if (lx > 0 && dist[li - 1] > nd) { dist[li - 1] = nd; queue[tail++] = li - 1 }
+      if (lx + 1 < bw && dist[li + 1] > nd) { dist[li + 1] = nd; queue[tail++] = li + 1 }
+      if (ly > 0 && dist[li - bw] > nd) { dist[li - bw] = nd; queue[tail++] = li - bw }
+      if (ly + 1 < bh && dist[li + bw] > nd) { dist[li + bw] = nd; queue[tail++] = li + bw }
+    }
+
+    val pB = paperBgr[0]; val pG = paperBgr[1]; val pR = paperBgr[2]
+    val paperLuma = 0.299 * pR + 0.587 * pG + 0.114 * pB
+    val patched = outBgr.copyOf()
+
+    for (ly in 0 until bh) {
+      val ry = by0 + ly
+      val rowOff = ry * strideW
+      for (lx in 0 until bw) {
+        val li = ly * bw + lx
+        val d = dist[li]
+        if (d !in 1..ringPx) continue
+
+        val idx = rowOff + (bx0 + lx)
+        val oA = if (occluderMask != null) (occluderMask[idx].toInt() and 0xFF) else 0
+        if (oA > 0) continue
+
+        val p = idx * 3
+        val cb = outBgr[p].toInt() and 0xFF
+        val cg = outBgr[p + 1].toInt() and 0xFF
+        val cr = outBgr[p + 2].toInt() and 0xFF
+        val spread = max(cr, max(cg, cb)) - min(cr, min(cg, cb))
+        val luma = 0.299 * cr + 0.587 * cg + 0.114 * cb
+
+        // Gather local valid background reference pixels strictly outside the 6px ring (d >= ringPx + 1) & outside M
+        var sumB = 0; var sumG = 0; var sumR = 0; var bgCnt = 0
+        val win = ringPx + 5
+        val wy0 = max(0, ly - win); val wy1 = min(bh - 1, ly + win)
+        val wx0 = max(0, lx - win); val wx1 = min(bw - 1, lx + win)
+        for (ny in wy0..wy1 step 2) {
+          val nRowOff = (by0 + ny) * strideW
+          for (nx in wx0..wx1 step 2) {
+            val nLi = ny * bw + nx
+            if (dist[nLi] <= ringPx) continue
+            val nIdx = nRowOff + (bx0 + nx)
+            val nOA = if (occluderMask != null) (occluderMask[nIdx].toInt() and 0xFF) else 0
+            if (nOA > 0) continue
+            val np = nIdx * 3
+            sumB += outBgr[np].toInt() and 0xFF
+            sumG += outBgr[np + 1].toInt() and 0xFF
+            sumR += outBgr[np + 2].toInt() and 0xFF
+            bgCnt++
+          }
+        }
+        if (bgCnt < 6) continue
+
+        val bgB = sumB.toDouble() / bgCnt
+        val bgG = sumG.toDouble() / bgCnt
+        val bgR = sumR.toDouble() / bgCnt
+        val bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
+
+        val distToBg = hypot(hypot(cb - bgB, cg - bgG), cr - bgR)
+        val distToPaper = hypot(hypot(cb - pB, cg - pG), cr - pR)
+        val bgIsWhiteWall = hypot(hypot(bgB - pB, bgG - pG), bgR - pR) < 22.0
+
+        val isNeutralCardSliver =
+          spread <= 34 &&
+            distToBg >= 18.0 &&
+            (if (bgIsWhiteWall) {
+              // On white-wall background, only fix distinct dark grey card-edge strips
+              luma < min(paperLuma, bgLuma) - 18.0
+            } else {
+              // On non-white / dark backgrounds, fix white/grey card slivers closer to paper than local background
+              (luma >= paperLuma * 0.58 && distToPaper < distToBg * 0.85) ||
+                (luma >= bgLuma + 22.0 && spread <= 28)
+            })
+
+        if (isNeutralCardSliver) {
+          val fade = if (d <= ringPx - 1) 1.0 else 0.75
+          patched[p] = (cb * (1.0 - fade) + bgB * fade).roundToInt().coerceIn(0, 255).toByte()
+          patched[p + 1] = (cg * (1.0 - fade) + bgG * fade).roundToInt().coerceIn(0, 255).toByte()
+          patched[p + 2] = (cr * (1.0 - fade) + bgR * fade).roundToInt().coerceIn(0, 255).toByte()
+        }
+      }
+    }
+
+    System.arraycopy(patched, 0, outBgr, 0, outBgr.size)
   }
 
   private data class MultiCueDetectionResult(
@@ -1665,16 +1840,95 @@ object BlankCardProcessor {
     return if (total > 0) hits.toFloat() / total else 0f
   }
 
-  private data class LowResIllumResult(val illumMap: Mat, val paperBgr: DoubleArray)
+  internal data class LowResIllumResult(val illumMap: Mat, val paperBgr: DoubleArray)
+
+  private fun buildDilatedHandExclusionForIllum(
+    unifiedHandMaskRoi: ByteArray?,
+    roiW: Int,
+    roiH: Int,
+    illumQuadInRoi: DetectedCardQuad,
+    illumW: Int,
+    illumH: Int,
+  ): BooleanArray? {
+    if (unifiedHandMaskRoi == null || unifiedHandMaskRoi.size != roiW * roiH) return null
+    val handMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, unifiedHandMaskRoi) }
+    val srcPts = MatOfPoint2f(
+      Point(illumQuadInRoi.topLeft.x.toDouble(), illumQuadInRoi.topLeft.y.toDouble()),
+      Point(illumQuadInRoi.topRight.x.toDouble(), illumQuadInRoi.topRight.y.toDouble()),
+      Point(illumQuadInRoi.bottomRight.x.toDouble(), illumQuadInRoi.bottomRight.y.toDouble()),
+      Point(illumQuadInRoi.bottomLeft.x.toDouble(), illumQuadInRoi.bottomLeft.y.toDouble()),
+    )
+    val dstPts = MatOfPoint2f(
+      Point(0.0, 0.0),
+      Point(illumW.toDouble(), 0.0),
+      Point(illumW.toDouble(), illumH.toDouble()),
+      Point(0.0, illumH.toDouble()),
+    )
+    val h = Imgproc.getPerspectiveTransform(srcPts, dstPts)
+    val warpedHand = Mat()
+    Imgproc.warpPerspective(handMat, warpedHand, h, Size(illumW.toDouble(), illumH.toDouble()), Imgproc.INTER_LINEAR, Core.BORDER_CONSTANT, Scalar(0.0))
+    val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0))
+    Imgproc.dilate(warpedHand, warpedHand, k)
+    k.release(); srcPts.release(); dstPts.release(); h.release(); handMat.release()
+
+    val bytes = ByteArray(illumW * illumH)
+    warpedHand.get(0, 0, bytes)
+    warpedHand.release()
+    return BooleanArray(illumW * illumH) { i -> (bytes[i].toInt() and 0xFF) >= 32 }
+  }
+
+  private fun buildFlatHandExclusionMask(
+    unifiedHandMaskRoi: ByteArray?,
+    roiW: Int,
+    roiH: Int,
+    workW: Int,
+    workH: Int,
+    hRoiToFlat: Mat,
+    targetW: Int,
+    targetH: Int,
+  ): BooleanArray? {
+    if (unifiedHandMaskRoi == null || unifiedHandMaskRoi.size != roiW * roiH) return null
+    val handMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, unifiedHandMaskRoi) }
+    val flatMask = Mat()
+    Imgproc.warpPerspective(
+      handMat,
+      flatMask,
+      hRoiToFlat,
+      Size(workW.toDouble(), workH.toDouble()),
+      Imgproc.INTER_NEAREST,
+      Core.BORDER_CONSTANT,
+      Scalar(0.0),
+    )
+    handMat.release()
+    val resized = Mat()
+    Imgproc.resize(
+      flatMask,
+      resized,
+      Size(targetW.toDouble(), targetH.toDouble()),
+      0.0,
+      0.0,
+      Imgproc.INTER_NEAREST,
+    )
+    flatMask.release()
+    val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0))
+    Imgproc.dilate(resized, resized, k)
+    k.release()
+    val bytes = ByteArray(targetW * targetH)
+    resized.get(0, 0, bytes)
+    resized.release()
+    return BooleanArray(targetW * targetH) { i -> (bytes[i].toInt() and 0xFF) >= 32 }
+  }
 
   /**
    * Builds a smooth paper illumination map directly from the warped blank card:
-   * - Excludes non-paper / finger-occluder pixels (by neutral luminance & spread vs median paper)
-   * - 2-pass robust 2D quadratic polynomial fit
-   * - Clamped broad median + Gaussian smooth to preserve lighting gradients & subtle paper texture
-   *   while removing stains/dust specks.
+   * - Strictly excludes [handExcludedMask] (dilated hand mask M) AND non-paper pixels
+   * - 2-pass robust 2D quadratic polynomial fit & extrapolation across the masked hand hole
+   * - Clamped broad median + Gaussian smooth to preserve lighting gradients without finger taint.
    */
-  private fun buildBlankPaperIlluminationMap(smallRealBgr: Mat): LowResIllumResult {
+  internal fun buildBlankPaperIlluminationMap(
+    smallRealBgr: Mat,
+    handExcludedMask: BooleanArray? = null,
+  ): LowResIllumResult {
     val w = smallRealBgr.cols()
     val h = smallRealBgr.rows()
     val realBytes = ByteArray(w * h * 3)
@@ -1682,6 +1936,7 @@ object BlankCardProcessor {
 
     val lumas = ArrayList<Double>(w * h)
     for (i in 0 until w * h) {
+      if (handExcludedMask != null && handExcludedMask[i]) continue
       val p = i * 3
       val b = realBytes[p].toInt() and 0xFF
       val g = realBytes[p + 1].toInt() and 0xFF
@@ -1697,6 +1952,7 @@ object BlankCardProcessor {
     for (y in 1 until h - 1) {
       for (x in 1 until w - 1) {
         val idx = y * w + x
+        if (handExcludedMask != null && handExcludedMask[idx]) continue
         val p = idx * 3
         val b = realBytes[p].toInt() and 0xFF
         val g = realBytes[p + 1].toInt() and 0xFF
@@ -1875,6 +2131,7 @@ object BlankCardProcessor {
     flatBlankBgr: Mat,
     basePts: List<PointF2D>,
     paperMean: DoubleArray,
+    flatHandExcluded: BooleanArray? = null,
   ): RoiSceneStats {
     val pw = 240; val ph = 336
     val patch = Mat()
@@ -1891,6 +2148,15 @@ object BlankCardProcessor {
     Core.inRange(gRange, Scalar(0.0), Scalar(18.0), flatPaperMask)
     gMax.release(); gMin.release(); gRange.release()
 
+    if (flatHandExcluded != null && flatHandExcluded.size == pw * ph) {
+      val maskBytes = ByteArray(pw * ph)
+      flatPaperMask.get(0, 0, maskBytes)
+      for (i in maskBytes.indices) {
+        if (flatHandExcluded[i]) maskBytes[i] = 0
+      }
+      flatPaperMask.put(0, 0, maskBytes)
+    }
+
     val marginRect = Rect(24, 30, pw - 48, ph - 60)
     val interiorGray = gray.submat(marginRect)
     val paperOnlySub = flatPaperMask.submat(marginRect)
@@ -1906,7 +2172,6 @@ object BlankCardProcessor {
     }
     val noiseSigma = (nStd.get(0, 0)[0] * 1.15).coerceIn(1.0, MagicPipelineConstants.GRAIN_MAX_SIGMA)
     lowPass.release(); diff.release(); nMean.release(); nStd.release()
-    flatPaperMask.release(); paperOnlySub.release()
 
     val edgeSharpness = measureCardEdgeSharpness(roiBgr, basePts)
     val lap16 = Mat(); val lMean = MatOfDouble(); val lStd = MatOfDouble()
@@ -1914,11 +2179,14 @@ object BlankCardProcessor {
     Core.meanStdDev(lap16, lMean, lStd)
     val paperAvg = ((paperMean[0] + paperMean[1] + paperMean[2]) / 3.0).coerceAtLeast(80.0)
     val lapNorm = (lStd.get(0, 0)[0] / paperAvg).coerceIn(0.02, 0.40)
-    val minMax = Core.minMaxLoc(interiorGray)
+    val minMax =
+      if (paperPxCount >= 200) Core.minMaxLoc(interiorGray, paperOnlySub)
+      else Core.minMaxLoc(interiorGray)
     val shadowFloor = minMax.minVal.coerceIn(14.0, 62.0)
 
     val blurSigma = computeAdaptiveBlurSigma(edgeSharpness, lapNorm)
 
+    flatPaperMask.release(); paperOnlySub.release()
     patch.release(); gray.release(); interiorGray.release()
     lap16.release(); lMean.release(); lStd.release()
 

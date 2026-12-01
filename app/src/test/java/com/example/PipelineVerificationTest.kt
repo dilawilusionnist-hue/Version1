@@ -648,4 +648,203 @@ class PipelineVerificationTest {
         sampleBmp.recycle()
       }
     }
+
+  @Test
+  fun `unified chroma hand mask preserves bright specular nail highlights and guarantees zero diff inside eroded core`() {
+    val w = 140
+    val h = 180
+    val cardTop = 20
+    val cardBottom = 140
+    val cardLeft = 20
+    val cardRight = 120
+
+    val argb = IntArray(w * h)
+    val insideQuad = BooleanArray(w * h)
+    val quadProx = BooleanArray(w * h)
+    val landmarkProx = BooleanArray(w * h)
+    val landmarkHull = BooleanArray(w * h)
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val idx = y * w + x
+        val inCard = x in cardLeft..cardRight && y in cardTop..cardBottom
+        insideQuad[idx] = inCard
+        quadProx[idx] = x in (cardLeft - 10)..(cardRight + 10) && y in (cardTop - 10)..(cardBottom + 10)
+
+        // Thumb entering across card bottom edge y in 110..175, x in 54..86
+        val inThumb = x in 54..86 && y in 110..175
+        // Bright specular nail highlight inside thumb right above card bottom edge!
+        val inNail = x in 63..77 && y in 118..130
+        if (inThumb) {
+          landmarkProx[idx] = true
+          landmarkHull[idx] = true
+          argb[idx] =
+            if (inNail) (0xFF shl 24) or (246 shl 16) or (242 shl 8) or 240
+            else (0xFF shl 24) or (196 shl 16) or (136 shl 8) or 106
+        } else if (inCard) {
+          argb[idx] = (0xFF shl 24) or (228 shl 16) or (228 shl 8) or 224
+        } else {
+          argb[idx] = (0xFF shl 24) or (42 shl 16) or (46 shl 8) or 52
+        }
+      }
+    }
+
+    val rawUnified =
+      MediaPipeHandSegmenter.buildUnifiedChromaHandMaskPure(
+        argbPixels = argb,
+        w = w,
+        h = h,
+        insideQuad = insideQuad,
+        quadProximityZone = quadProx,
+        segSkinMap = null,
+        landmarkHull = landmarkHull,
+        landmarkProximityZone = landmarkProx,
+        cardWidthPx = (cardRight - cardLeft).toFloat(),
+        growPx = MagicPipelineConstants.OCCLUDER_GROW_PX,
+      )
+    assertNotNull("Expected unified chroma hand mask", rawUnified)
+
+    val feathered = MediaPipeHandSegmenter.featherOuterContourOnlyPure(rawUnified!!, w, h, featherPx = 1.5f)
+    // Bright nail center inside thumb MUST stay solid 255 (no notch!)
+    assertEquals("Bright specular nail must stay solid 255", 255, feathered[124 * w + 70].toInt() and 0xFF)
+    // Core crossing cardBottom line (y=140) MUST stay solid 255 (no horizontal line seam!)
+    assertEquals("Card bottom edge crossing thumb must stay solid 255", 255, feathered[140 * w + 70].toInt() and 0xFF)
+
+    // Verify compositing with unified mask produces 0 pixel diff inside eroded thumb core
+    val origBgr = ByteArray(w * h * 3)
+    val printedBgr = ByteArray(w * h * 3)
+    val outBgr = ByteArray(w * h * 3)
+    val cardMask = ByteArray(w * h)
+    for (i in 0 until w * h) {
+      val c = argb[i]
+      origBgr[i * 3] = (c and 0xFF).toByte()
+      origBgr[i * 3 + 1] = ((c ushr 8) and 0xFF).toByte()
+      origBgr[i * 3 + 2] = ((c ushr 16) and 0xFF).toByte()
+      printedBgr[i * 3] = 30
+      printedBgr[i * 3 + 1] = 30
+      printedBgr[i * 3 + 2] = 190.toByte()
+      if (insideQuad[i]) cardMask[i] = 255.toByte()
+    }
+    System.arraycopy(origBgr, 0, outBgr, 0, origBgr.size)
+    BlankCardProcessor.compositeRoiWithMasksPure(
+      origBgr = origBgr,
+      warpedPrintedBgr = printedBgr,
+      cardMask = cardMask,
+      outerMask = cardMask,
+      contactShadow = null,
+      fingerShadow = null,
+      occluderMask = feathered,
+      outBgr = outBgr,
+      strideW = w,
+      x0 = cardLeft - 2,
+      y0 = cardTop - 2,
+      x1 = cardRight + 2,
+      y1 = cardBottom + 2,
+    )
+
+    // Check max abs diff == 0 across nail and bottom-edge thumb interior
+    for (y in 118..146) {
+      for (x in 60..80) {
+        val p = (y * w + x) * 3
+        val d = abs((outBgr[p].toInt() and 0xFF) - (origBgr[p].toInt() and 0xFF)) +
+          abs((outBgr[p + 1].toInt() and 0xFF) - (origBgr[p + 1].toInt() and 0xFF)) +
+          abs((outBgr[p + 2].toInt() and 0xFF) - (origBgr[p + 2].toInt() and 0xFF))
+        assertEquals("Expected max abs diff == 0 inside eroded thumb at ($x,$y)", 0, d)
+      }
+    }
+  }
+
+  @Test
+  fun `6px perimeter leftover cleanup removes old card sliver outside M without modifying M`() {
+    val w = 120
+    val h = 140
+    val outBgr = ByteArray(w * h * 3)
+    val outerMask = ByteArray(w * h)
+    val handMask = ByteArray(w * h)
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val p = (y * w + x) * 3
+        val inCard = x in 20..100 && y in 20..120
+        val inHand = x in 48..72 && y in 105..135
+        if (inHand) handMask[y * w + x] = 255.toByte()
+        if (inCard) outerMask[y * w + x] = 255.toByte()
+
+        if (inHand) {
+          outBgr[p] = 100.toByte(); outBgr[p + 1] = 135.toByte(); outBgr[p + 2] = 195.toByte()
+        } else if (inCard) {
+          outBgr[p] = 205.toByte(); outBgr[p + 1] = 205.toByte(); outBgr[p + 2] = 205.toByte()
+        } else {
+          outBgr[p] = 42.toByte(); outBgr[p + 1] = 46.toByte(); outBgr[p + 2] = 52.toByte()
+        }
+      }
+    }
+    // Inject a 3px leftover bright white sliver just outside left edge (x in 17..19, y in 60..90)
+    for (y in 60..90) {
+      for (x in 17..19) {
+        val p = (y * w + x) * 3
+        outBgr[p] = 220.toByte(); outBgr[p + 1] = 222.toByte(); outBgr[p + 2] = 224.toByte()
+      }
+    }
+
+    BlankCardProcessor.cleanup6PxPerimeterLeftoversPure(
+      outBgr = outBgr,
+      outerMask = outerMask,
+      occluderMask = handMask,
+      strideW = w,
+      roiH = h,
+      x0 = 18,
+      y0 = 18,
+      x1 = 102,
+      y1 = 122,
+      paperBgr = doubleArrayOf(205.0, 205.0, 205.0),
+    )
+
+    // Leftover bright sliver at (18, 75) should be inpainted cleanly toward dark desk background
+    val fixedLuma = (outBgr[(75 * w + 18) * 3].toInt() and 0xFF)
+    assertTrue("Expected leftover sliver at (18,75) to be replaced with dark bg, got $fixedLuma", fixedLuma < 85)
+    // Pixel inside M near card bottom (60, 120) must remain strictly untouched
+    assertEquals(100, outBgr[(120 * w + 60) * 3].toInt() and 0xFF)
+  }
+
+  @Test
+  fun `PipelineVerifier exportReportJson writes valid report strictly inside app filesDir`(): Unit =
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val repo = MagicRepository(context)
+      val dummyBmp = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+      val sampleCard = PlayingCard(Suit.HEARTS, Rank.SIX)
+      val dummyReport =
+        PipelineVerifier.All52VerificationReport(
+          results =
+            listOf(
+              PipelineVerifier.CardPipelineTestResult(
+                card = sampleCard,
+                outputFaceThumb = dummyBmp,
+                ssim = 0.94,
+                timings = PipelineTimings(20, 40, 110, 60, 230),
+                coverageOk = true,
+                edgeSmoothOk = true,
+                haloFreeOk = true,
+                handIntegrityOk = true,
+                passed = true,
+                failureReason = null,
+              ),
+            ),
+          passedCount = 1,
+          totalElapsedMs = 230L,
+          minSsim = 0.94,
+          avgSsim = 0.94,
+          maxCardMs = 230L,
+          avgCardMs = 230L,
+        )
+      val savedFile = repo.exportAll52Report(dummyReport)
+      dummyBmp.recycle()
+      assertTrue("Report must stay in private filesDir", savedFile.absolutePath.startsWith(context.filesDir.absolutePath))
+      assertTrue(savedFile.exists())
+      val jsonText = savedFile.readText()
+      assertTrue(jsonText.contains("\"6H.png\""))
+      assertTrue(jsonText.contains("\"passedCount\": 1"))
+      savedFile.delete()
+    }
 }

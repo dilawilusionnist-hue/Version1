@@ -175,6 +175,9 @@ private fun ArcanaAppRoot(
         CardAssetGalleryScreen(
           summary = assetValidationSummary,
           all52State = all52State,
+          statusMessage = statusBanner,
+          onClearStatus = { viewModel.clearStatusBanner() },
+          onExportReport = { viewModel.exportAll52Report() },
           onRerunAll52Test = { viewModel.runAll52PipelineTest() },
           onBack = { viewModel.navigateHome() },
         )

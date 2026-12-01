@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,14 +69,16 @@ import com.example.viewmodel.All52ProgressState
 
 /**
  * Hidden "Test all 52" verification screen (long press on ARCANA title on Home):
- * Runs the complete blank-white-card printing pipeline on sample_blank_card_photo.jpg for all
- * 52 cards, evaluates automatic SSIM against each source Bicycle asset, and displays all 52
- * composited cards in a grid for visual + automated quality verification.
+ * Runs checks 7–12 across all 52 cards on `sample_blank_card_photo.jpg`, displays PASS/FAIL and
+ * exact failure reasons per card, and exports `report.json` strictly into app-private `filesDir`.
  */
 @Composable
 fun CardAssetGalleryScreen(
   summary: CardAssetValidator.DeckValidationSummary?,
   all52State: All52ProgressState,
+  statusMessage: String? = null,
+  onClearStatus: () -> Unit = {},
+  onExportReport: () -> Unit = {},
   onRerunAll52Test: () -> Unit,
   onBack: () -> Unit,
 ) {
@@ -125,7 +128,7 @@ fun CardAssetGalleryScreen(
           when {
             all52State.isRunning -> {
               Text(
-                text = "Running full pipeline ${all52State.completedCount}/52 (${all52State.currentCard?.assetFileName ?: "…"})",
+                text = "Running checks ${all52State.completedCount}/52 (${all52State.currentCard?.assetFileName ?: "…"})",
                 fontSize = 12.sp,
                 color = ChampagneGold,
                 maxLines = 1,
@@ -144,7 +147,7 @@ fun CardAssetGalleryScreen(
                 Spacer(modifier = Modifier.width(5.dp))
                 Text(
                   text =
-                    "${report.passedCount}/52 passed · min SSIM ${"%.3f".format(report.minSsim)} · " +
+                    "${report.passedCount}/52 PASS · min SSIM ${"%.3f".format(report.minSsim)} · " +
                       "avg ${report.avgCardMs}ms",
                   fontSize = 12.sp,
                   color = statusColor,
@@ -163,6 +166,17 @@ fun CardAssetGalleryScreen(
           }
         }
         IconButton(
+          onClick = onExportReport,
+          enabled = !all52State.isRunning && all52State.report != null,
+          modifier = Modifier.size(48.dp).testTag("test_all_52_export_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Download,
+            contentDescription = "Export report.json to private storage",
+            tint = if (!all52State.isRunning && all52State.report != null) ChampagneGold else MutedText,
+          )
+        }
+        IconButton(
           onClick = onRerunAll52Test,
           enabled = !all52State.isRunning,
           modifier = Modifier.size(48.dp).testTag("test_all_52_rerun_button"),
@@ -171,6 +185,27 @@ fun CardAssetGalleryScreen(
             imageVector = Icons.Rounded.Refresh,
             contentDescription = "Rerun Test all 52",
             tint = if (all52State.isRunning) MutedText else ChampagneGold,
+          )
+        }
+      }
+
+      if (statusMessage != null) {
+        Surface(
+          color = ObsidianCard,
+          border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+          shape = RoundedCornerShape(10.dp),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 4.dp)
+              .clickable { onClearStatus() }
+              .testTag("test_all_52_status_banner"),
+        ) {
+          Text(
+            text = statusMessage,
+            color = ChampagneGold,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
           )
         }
       }
@@ -203,9 +238,8 @@ fun CardAssetGalleryScreen(
           modifier = Modifier.fillMaxSize().testTag("asset_gallery_grid"),
         ) {
           items(report.results, key = { it.card.assetFileName }) { item ->
-            val borderColor =
-              if (item.passed) Color(0xFF22C55E).copy(alpha = 0.55f)
-              else Color(0xFFEF4444).copy(alpha = 0.90f)
+            val badgeColor = if (item.passed) Color(0xFF22C55E) else Color(0xFFEF4444)
+            val borderColor = badgeColor.copy(alpha = if (item.passed) 0.55f else 0.92f)
             val thumbBitmap = remember(item.card.assetFileName) { item.outputFaceThumb.asImageBitmap() }
 
             Surface(
@@ -247,10 +281,20 @@ fun CardAssetGalleryScreen(
                     fontWeight = FontWeight.SemiBold,
                   )
                   Text(
-                    text = "S:${"%.2f".format(item.ssim)}",
-                    color = if (item.passed) Color(0xFF22C55E) else Color(0xFFEF4444),
+                    text = if (item.passed) "PASS ${"%.2f".format(item.ssim)}" else "FAIL ${"%.2f".format(item.ssim)}",
+                    color = badgeColor,
                     fontSize = 10.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                }
+                if (!item.failureReason.isNullOrBlank()) {
+                  Text(
+                    text = item.failureReason,
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                   )
                 }
               }
@@ -287,11 +331,20 @@ fun CardAssetGalleryScreen(
               )
               Text(
                 text =
-                  "SSIM ${"%.4f".format(active.ssim)} (min ${MagicPipelineConstants.SSIM_PASS_THRESHOLD}) · " +
-                    "coverage=${if (active.coverageOk) "OK" else "FAIL"}",
+                  "${if (active.passed) "PASS" else "FAIL"} · SSIM ${"%.4f".format(active.ssim)} · " +
+                    "cov=${if (active.coverageOk) "OK" else "FAIL"} · " +
+                    "edge=${if (active.edgeSmoothOk) "OK" else "FAIL"} · " +
+                    "halo=${if (active.haloFreeOk) "OK" else "FAIL"}",
                 color = if (active.passed) Color(0xFF22C55E) else Color(0xFFEF4444),
-                fontSize = 12.sp,
+                fontSize = 11.sp,
               )
+              if (!active.failureReason.isNullOrBlank()) {
+                Text(
+                  text = "Reason: ${active.failureReason}",
+                  color = Color(0xFFFCA5A5),
+                  fontSize = 11.sp,
+                )
+              }
               Text(
                 text = active.timings.formatCompact(),
                 color = MutedText,

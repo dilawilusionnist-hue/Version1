@@ -23,6 +23,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.BlankCardProcessor
 import com.example.magic.MagicPipelineConstants
+import com.example.magic.PipelineVerifier
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
@@ -67,8 +68,9 @@ class MagicRepository(private val context: Context) {
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
   private val pendingCaptureFile: File = File(context.filesDir, "pending_capture.jpg")
-  // Debug pipeline PNGs stay strictly in app-private storage (NEVER public MediaStore gallery)
+  // Debug pipeline PNGs & reports stay strictly in app-private storage (NEVER public MediaStore gallery)
   private val debugPipelineDir: File = File(context.filesDir, "debug_pipeline").apply { mkdirs() }
+  private val reportsDir: File = File(context.filesDir, "reports").apply { mkdirs() }
   private val savedGalleryRecords = ConcurrentHashMap<String, Uri>()
 
   private val _galleryPhotos = MutableStateFlow<List<GalleryPhoto>>(emptyList())
@@ -298,6 +300,16 @@ class MagicRepository(private val context: Context) {
           File(debugPipelineDir, name).exists()
         }
       count to debugPipelineDir.absolutePath
+    }
+
+  /**
+   * Exports all-52 verification `report.json` strictly inside app-private `filesDir/reports/`
+   * (never MediaStore).
+   */
+  suspend fun exportAll52Report(report: PipelineVerifier.All52VerificationReport): File =
+    withContext(Dispatchers.IO) {
+      val outFile = File(reportsDir, "report.json")
+      PipelineVerifier.exportReportJson(report, outFile)
     }
 
   /**
