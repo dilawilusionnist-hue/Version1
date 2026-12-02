@@ -62,6 +62,9 @@ data class InstagramSettings(
   }
 }
 
+fun sanitizeInstagramToken(raw: String): String =
+  raw.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
+
 sealed interface InstagramConnectionTestResult {
   data object Idle : InstagramConnectionTestResult
 
@@ -69,7 +72,10 @@ sealed interface InstagramConnectionTestResult {
 
   data class Success(val message: String) : InstagramConnectionTestResult
 
-  data class Failure(val message: String) : InstagramConnectionTestResult
+  data class Failure(
+    val message: String,
+    val rawDetail: String? = null,
+  ) : InstagramConnectionTestResult
 }
 
 sealed interface InstagramPublishState {
@@ -99,6 +105,7 @@ sealed interface InstagramApiResult<out T> {
     val message: String,
     val httpStatus: Int? = null,
     val apiErrorCode: Int? = null,
+    val rawDetail: String? = null,
   ) : InstagramApiResult<Nothing>
 }
 

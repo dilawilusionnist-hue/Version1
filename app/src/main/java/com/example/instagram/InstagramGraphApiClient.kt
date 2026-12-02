@@ -45,32 +45,32 @@ class InstagramGraphApiClient(
 
   /**
    * Test Instagram connection:
-   * `GET https://graph.instagram.com/v26.0/me?fields=user_id,username` with
-   * `Authorization: Bearer <token>`.
+   * `GET https://graph.instagram.com/v26.0/me?fields=user_id,username&access_token=<token>`
+   * with token URL-encoded as query parameter.
    */
   suspend fun testInstagramConnection(accessToken: String): InstagramApiResult<InstagramProfileInfo> =
     withContext(Dispatchers.IO) {
-      val token = accessToken.trim()
-      if (token.isBlank()) {
+      val token = sanitizeInstagramToken(accessToken)
+      if (token.isEmpty()) {
         return@withContext InstagramApiResult.Failure(
           code = InstagramErrorCode.MISSING_INSTAGRAM_CONFIG,
-          message = "Enter an Instagram Access Token first",
+          message = "Access token field is empty",
         )
       }
 
       val url =
         "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/me".toHttpUrl().newBuilder()
           .addQueryParameter("fields", "user_id,username")
+          .addQueryParameter("access_token", token)
           .build()
 
       val req =
         Request.Builder()
           .url(url)
-          .header("Authorization", "Bearer $token")
           .get()
           .build()
 
-      when (val resp = executeJson(req, returnExactError = true)) {
+      when (val resp = executeJson(req, sensitiveToken = token, returnExactError = true)) {
         is InstagramApiResult.Success -> {
           val json = resp.data
           val uid = json.optString("user_id", "").ifBlank { json.optString("id", "") }
@@ -155,15 +155,17 @@ class InstagramGraphApiClient(
         return@withContext InstagramApiResult.Success(settings)
       }
 
+      val cleanToken = sanitizeInstagramToken(settings.instagramAccessToken)
       val refreshUrl =
         "${graphInstagramBaseUrl.trimEnd('/')}/refresh_access_token".toHttpUrl().newBuilder()
           .addQueryParameter("grant_type", "ig_refresh_token")
-          .addQueryParameter("access_token", settings.instagramAccessToken)
+          .addQueryParameter("access_token", cleanToken)
           .build()
 
-      when (val resp = executeJson(Request.Builder().url(refreshUrl).get().build())) {
+      when (val resp = executeJson(Request.Builder().url(refreshUrl).get().build(), sensitiveToken = cleanToken)) {
         is InstagramApiResult.Success -> {
-          val refreshedToken = resp.data.optString("access_token", "").ifBlank { settings.instagramAccessToken }
+          val refreshedToken =
+            sanitizeInstagramToken(resp.data.optString("access_token", "")).ifBlank { cleanToken }
           val expiresInSec = resp.data.optLong("expires_in", SIXTY_DAYS_SEC).coerceAtLeast(60L)
           val refreshedAt = clockMs()
           InstagramApiResult.Success(
@@ -277,10 +279,12 @@ class InstagramGraphApiClient(
 
       val effectiveCaption = captionOverride?.trim()?.takeIf { it.isNotEmpty() } ?: active.defaultCaption.trim()
 
+      val activeToken = sanitizeInstagramToken(active.instagramAccessToken)
       onProgress("Creating Instagram media container")
       val containerForm =
         FormBody.Builder().apply {
           add("image_url", secureUrl)
+          add("access_token", activeToken)
           when (target) {
             InstagramShareTarget.STORY -> add("media_type", "STORIES")
             InstagramShareTarget.FEED -> {
@@ -295,11 +299,11 @@ class InstagramGraphApiClient(
       val createReq =
         Request.Builder()
           .url(createUrl)
-          .header("Authorization", "Bearer ${active.instagramAccessToken}")
+          .header("Authorization", "Bearer $activeToken")
           .post(containerForm)
           .build()
 
-      val createResp = executeJson(createReq)
+      val createResp = executeJson(createReq, sensitiveToken = activeToken)
       val creationId =
         when (createResp) {
           is InstagramApiResult.Success -> createResp.data.optString("id", "")
@@ -317,7 +321,7 @@ class InstagramGraphApiClient(
       val pollResult =
         waitForContainerReady(
           creationId = creationId,
-          accessToken = active.instagramAccessToken,
+          accessToken = activeToken,
           pollIntervalMs = pollIntervalMs,
           maxAttempts = maxPollAttempts,
         )
@@ -329,6 +333,7 @@ class InstagramGraphApiClient(
       val publishBody =
         FormBody.Builder()
           .add("creation_id", creationId)
+          .add("access_token", activeToken)
           .build()
 
       val publishUrl =
@@ -336,11 +341,11 @@ class InstagramGraphApiClient(
       val publishReq =
         Request.Builder()
           .url(publishUrl)
-          .header("Authorization", "Bearer ${active.instagramAccessToken}")
+          .header("Authorization", "Bearer $activeToken")
           .post(publishBody)
           .build()
 
-      when (val publishResp = executeJson(publishReq)) {
+      when (val publishResp = executeJson(publishReq, sensitiveToken = activeToken)) {
         is InstagramApiResult.Success -> {
           val mediaId = publishResp.data.optString("id", "")
           if (mediaId.isBlank()) {
@@ -367,19 +372,21 @@ class InstagramGraphApiClient(
     pollIntervalMs: Long,
     maxAttempts: Int,
   ): InstagramApiResult<Unit> {
+    val cleanToken = sanitizeInstagramToken(accessToken)
     val statusUrl =
       "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/$creationId".toHttpUrl().newBuilder()
         .addQueryParameter("fields", "status_code,status")
+        .addQueryParameter("access_token", cleanToken)
         .build()
 
     for (attempt in 0 until maxAttempts) {
       val req =
         Request.Builder()
           .url(statusUrl)
-          .header("Authorization", "Bearer $accessToken")
+          .header("Authorization", "Bearer $cleanToken")
           .get()
           .build()
-      when (val resp = executeJson(req)) {
+      when (val resp = executeJson(req, sensitiveToken = cleanToken)) {
         is InstagramApiResult.Success -> {
           val statusCode = resp.data.optString("status_code", "").uppercase()
           when (statusCode) {
@@ -417,6 +424,7 @@ class InstagramGraphApiClient(
 
   private fun executeJson(
     request: Request,
+    sensitiveToken: String? = null,
     returnExactError: Boolean = false,
   ): InstagramApiResult<JSONObject> {
     return try {
@@ -430,10 +438,11 @@ class InstagramGraphApiClient(
 
         val errObj = parsed?.optJSONObject("error")
         val apiCode = errObj?.optInt("code", -1)?.takeIf { it >= 0 }
-        val apiMsg =
+        val apiMsgRaw =
           errObj?.optString("error_user_msg", "")?.ifBlank { errObj.optString("message", "") }
             ?: parsed?.optString("error_message", "")?.ifBlank { parsed.optString("error_description", "") }
             ?: rawBody.ifBlank { "HTTP ${response.code}" }
+        val apiMsg = redactToken(apiMsgRaw, sensitiveToken)
 
         val msgLower = apiMsg.lowercase()
         val mappedCode =
@@ -468,24 +477,41 @@ class InstagramGraphApiClient(
             }
           }
 
+        val rawDetail =
+          "HTTP ${response.code} | code=${apiCode?.toString() ?: "none"} | $apiMsg"
+
         InstagramApiResult.Failure(
           code = mappedCode,
           message = message,
           httpStatus = response.code,
           apiErrorCode = apiCode,
+          rawDetail = rawDetail,
         )
       }
     } catch (e: IOException) {
+      val safeMsg = redactToken(e.message ?: "connection failed", sensitiveToken)
       InstagramApiResult.Failure(
         code = InstagramErrorCode.NETWORK_ERROR,
-        message = "Network error: ${e.message ?: "connection failed"}",
+        message = "Network error: $safeMsg",
+        rawDetail = "HTTP none | code=NETWORK_ERROR | $safeMsg",
       )
     } catch (e: Exception) {
+      val safeMsg = redactToken(e.message ?: "Unexpected API error", sensitiveToken)
       InstagramApiResult.Failure(
         code = InstagramErrorCode.API_ERROR,
-        message = e.message ?: "Unexpected API error",
+        message = safeMsg,
+        rawDetail = "HTTP none | code=CLIENT_ERROR | $safeMsg",
       )
     }
+  }
+
+  private fun redactToken(input: String, sensitiveToken: String?): String {
+    var out = input.replace(Regex("access_token=[^&\\s]+"), "access_token=[REDACTED]")
+    val tok = sensitiveToken?.trim().orEmpty()
+    if (tok.isNotEmpty()) {
+      out = out.replace(tok, "[REDACTED]")
+    }
+    return out
   }
 
   companion object {

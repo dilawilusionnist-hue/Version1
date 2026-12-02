@@ -58,6 +58,7 @@
     <string name="option_cloudinary_cloud_label">Cloudinary Cloud Name</string>
     <string name="option_cloudinary_preset_label">Cloudinary Unsigned Upload Preset</string>
     <string name="option_ig_caption_label">Default caption (optional)</string>
+    <string name="action_save_credentials">Save</string>
     <string name="action_test_instagram">Test Instagram</string>
     <string name="action_test_cloudinary">Test Cloudinary</string>
     <string name="instagram_chip_connected">Connected (@%1$s)</string>

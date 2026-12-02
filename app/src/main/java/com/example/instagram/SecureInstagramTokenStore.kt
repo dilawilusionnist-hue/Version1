@@ -35,10 +35,10 @@ class SecureInstagramTokenStore(
     defaultCaption: String,
   ): InstagramSettings {
     val previous = readSettingsSync()
-    val cleanUserId = instagramUserId.trim()
-    val cleanToken = instagramAccessToken.trim()
-    val cleanCloud = cloudinaryCloudName.trim()
-    val cleanPreset = cloudinaryUploadPreset.trim()
+    val cleanUserId = instagramUserId.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
+    val cleanToken = sanitizeInstagramToken(instagramAccessToken)
+    val cleanCloud = cloudinaryCloudName.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
+    val cleanPreset = cloudinaryUploadPreset.trim().replace("\r", "").replace("\n", "")
     val cleanCaption = defaultCaption.trim()
 
     val now = clockMs()
@@ -95,7 +95,7 @@ class SecureInstagramTokenStore(
     expiresAtEpochMs: Long,
   ): InstagramSettings {
     prefs.edit().apply {
-      putString(KEY_IG_ACCESS_TOKEN, newToken.trim())
+      putString(KEY_IG_ACCESS_TOKEN, sanitizeInstagramToken(newToken))
       putLong(KEY_TOKEN_ADDED_AT, addedAtEpochMs)
       putLong(KEY_TOKEN_EXPIRES_AT, expiresAtEpochMs)
     }.apply()
@@ -109,15 +109,15 @@ class SecureInstagramTokenStore(
 
   private fun readSettingsSync(): InstagramSettings =
     InstagramSettings(
-      instagramUserId = prefs.getString(KEY_IG_USER_ID, "").orEmpty(),
-      instagramAccessToken = prefs.getString(KEY_IG_ACCESS_TOKEN, "").orEmpty(),
-      cloudinaryCloudName = prefs.getString(KEY_CLOUDINARY_CLOUD, "").orEmpty(),
-      cloudinaryUploadPreset = prefs.getString(KEY_CLOUDINARY_PRESET, "").orEmpty(),
-      defaultCaption = prefs.getString(KEY_DEFAULT_CAPTION, "").orEmpty(),
+      instagramUserId = prefs.getString(KEY_IG_USER_ID, "").orEmpty().replace(Regex("[\\s\\u00A0\\r\\n]+"), ""),
+      instagramAccessToken = sanitizeInstagramToken(prefs.getString(KEY_IG_ACCESS_TOKEN, "").orEmpty()),
+      cloudinaryCloudName = prefs.getString(KEY_CLOUDINARY_CLOUD, "").orEmpty().trim(),
+      cloudinaryUploadPreset = prefs.getString(KEY_CLOUDINARY_PRESET, "").orEmpty().trim(),
+      defaultCaption = prefs.getString(KEY_DEFAULT_CAPTION, "").orEmpty().trim(),
       tokenAddedAtEpochMs = prefs.getLong(KEY_TOKEN_ADDED_AT, 0L),
       tokenExpiresAtEpochMs = prefs.getLong(KEY_TOKEN_EXPIRES_AT, 0L),
-      verifiedUsername = prefs.getString(KEY_VERIFIED_USERNAME, "").orEmpty(),
-      verifiedAccountType = prefs.getString(KEY_VERIFIED_ACCOUNT_TYPE, "").orEmpty(),
+      verifiedUsername = prefs.getString(KEY_VERIFIED_USERNAME, "").orEmpty().trim(),
+      verifiedAccountType = prefs.getString(KEY_VERIFIED_ACCOUNT_TYPE, "").orEmpty().trim(),
     )
 
   companion object {

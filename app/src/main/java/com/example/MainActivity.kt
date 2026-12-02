@@ -129,6 +129,7 @@ private fun ArcanaAppRoot(
   val instagramSettings by viewModel.instagramSettings.collectAsStateWithLifecycle()
   val instagramTestResult by viewModel.instagramTestResult.collectAsStateWithLifecycle()
   val cloudinaryTestResult by viewModel.cloudinaryTestResult.collectAsStateWithLifecycle()
+  val instagramSaveConfirmation by viewModel.instagramSaveConfirmation.collectAsStateWithLifecycle()
   val instagramPublishState by viewModel.instagramPublishState.collectAsStateWithLifecycle()
   val showHomeGuideIcon by viewModel.showHomeGuideIcon.collectAsStateWithLifecycle()
   val protectGuideWithPasscode by viewModel.protectGuideWithPasscode.collectAsStateWithLifecycle()
@@ -261,6 +262,7 @@ private fun ArcanaAppRoot(
           instagramSettings = instagramSettings,
           instagramTestResult = instagramTestResult,
           cloudinaryTestResult = cloudinaryTestResult,
+          instagramSaveConfirmation = instagramSaveConfirmation,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
           onOpenGuide = { viewModel.openGuide(fromOptions = true) },
@@ -278,15 +280,11 @@ private fun ArcanaAppRoot(
             viewModel.setOnlineModeEnabled(enabled)
             if (enabled) requestPostNotificationsIfNeeded()
           },
-          onSaveInstagramSettings = { userId, token, cloud, preset, caption ->
-            viewModel.saveInstagramPublishingSettings(userId, token, cloud, preset, caption)
+          onSaveInstagramSettings = { userId, token, cloud, preset, caption, explicitSave ->
+            viewModel.saveInstagramPublishingSettings(userId, token, cloud, preset, caption, explicitSave)
           },
-          onTestInstagram = { userId, token, cloud, preset, caption ->
-            viewModel.testInstagramConnection(userId, token, cloud, preset, caption)
-          },
-          onTestCloudinary = { userId, token, cloud, preset, caption ->
-            viewModel.testCloudinaryUpload(userId, token, cloud, preset, caption)
-          },
+          onTestInstagram = { viewModel.testInstagramConnection() },
+          onTestCloudinary = { viewModel.testCloudinaryUpload() },
           onClearInstagramCredentials = { viewModel.clearInstagramCredentials() },
           onSelectInstagramTarget = { target -> viewModel.setInstagramShareTarget(target) },
           onUpdateInstagramProfileLink = { link -> viewModel.setInstagramProfileLink(link) },

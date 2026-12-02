@@ -71,16 +71,24 @@ class InstagramIntegrationTest {
   }
 
   @Test
-  fun `testInstagramConnection hits v26 me endpoint with bearer auth and returns profile or exact error`(): Unit =
+  fun `testInstagramConnection sends url-encoded access_token query param, skips API when empty, and exposes raw error without token`(): Unit =
     runBlocking {
       val client = newClient()
+
+      // Empty or whitespace-only token must fail locally with 0 API calls
+      val emptyRes = client.testInstagramConnection("  \n \r  ")
+      assertTrue(emptyRes is InstagramApiResult.Failure)
+      assertEquals("Access token field is empty", (emptyRes as InstagramApiResult.Failure).message)
+      assertEquals(0, server.requestCount)
+
       server.enqueue(
         MockResponse()
           .setResponseCode(200)
           .setBody("""{"user_id":"17841400001","username":"the_dw_magic","account_type":"MEDIA_CREATOR"}"""),
       )
 
-      val ok = client.testInstagramConnection("ig_long_lived_token_123")
+      // Token with accidental spaces & line breaks must be trimmed/stripped cleanly and passed via query param
+      val ok = client.testInstagramConnection("  ig_long_lived_\ntoken+123 \r\n ")
       assertTrue(ok is InstagramApiResult.Success)
       val profile = (ok as InstagramApiResult.Success).data
       assertEquals("17841400001", profile.userId)
@@ -90,20 +98,28 @@ class InstagramIntegrationTest {
       val req = server.takeRequest()
       assertEquals("/v26.0/me", req.requestUrl!!.encodedPath)
       assertEquals("user_id,username", req.requestUrl!!.queryParameter("fields"))
-      assertEquals("Bearer ig_long_lived_token_123", req.getHeader("Authorization"))
+      assertEquals("ig_long_lived_token+123", req.requestUrl!!.queryParameter("access_token"))
+      assertTrue(
+        "Token '+' must be URL-encoded inside raw query",
+        req.requestUrl!!.encodedQuery!!.contains("access_token=ig_long_lived_token%2B123"),
+      )
 
-      // Error returns exact Meta message when non-expired error
+      // API error exposes raw HTTP status, code, and message below friendly error, redacting token
       server.enqueue(
         MockResponse()
           .setResponseCode(400)
-          .setBody("""{"error":{"message":"Unsupported get request. Object does not exist.","code":100}}"""),
+          .setBody("""{"error":{"message":"Unsupported get request. Object does not exist. ig_secret_tok","code":100}}"""),
       )
-      val errRes = client.testInstagramConnection("ig_long_lived_token_123")
+      val errRes = client.testInstagramConnection("ig_secret_tok")
       assertTrue(errRes is InstagramApiResult.Failure)
-      assertEquals(
-        "Unsupported get request. Object does not exist.",
-        (errRes as InstagramApiResult.Failure).message,
-      )
+      val failure = errRes as InstagramApiResult.Failure
+      assertFalse(failure.message.contains("ig_secret_tok"))
+      val rawDetail = failure.rawDetail
+      assertNotNull(rawDetail)
+      assertTrue(rawDetail!!.contains("HTTP 400"))
+      assertTrue(rawDetail.contains("100"))
+      assertTrue(rawDetail.contains("Unsupported get request. Object does not exist."))
+      assertFalse(rawDetail.contains("ig_secret_tok"))
     }
 
   @Test
@@ -444,5 +460,32 @@ class InstagramIntegrationTest {
     assertTrue(vm.destination.value is AppDestination.Guide)
     vm.closeGuide()
     assertEquals(AppDestination.Options, vm.destination.value)
+  }
+
+  @Test
+  fun `viewmodel save confirmation shows only token length and test rejects empty saved token`() {
+    val vm = MagicViewModel(ApplicationProvider.getApplicationContext())
+    vm.clearInstagramCredentials()
+    vm.testInstagramConnection()
+
+    val emptyResult = vm.instagramTestResult.value
+    assertTrue(emptyResult is com.example.instagram.InstagramConnectionTestResult.Failure)
+    assertEquals(
+      "Access token field is empty",
+      (emptyResult as com.example.instagram.InstagramConnectionTestResult.Failure).message,
+    )
+
+    vm.saveInstagramPublishingSettings(
+      instagramUserId = " 178414001 ",
+      instagramAccessToken = " tok_abc\n123 \r\n ",
+      cloudinaryCloudName = " my_cloud ",
+      cloudinaryUploadPreset = " my_preset ",
+      defaultCaption = " Cap ",
+      explicitSave = true,
+    )
+    assertEquals("tok_abc123", vm.instagramSettings.value.instagramAccessToken)
+    assertEquals("Token saved: 10 chars", vm.instagramSaveConfirmation.value)
+    assertEquals("Saved (Token saved: 10 chars)", vm.statusBanner.value)
+    vm.clearInstagramCredentials()
   }
 }

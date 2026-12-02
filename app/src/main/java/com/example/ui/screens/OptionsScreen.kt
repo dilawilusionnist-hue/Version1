@@ -82,6 +82,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -93,6 +94,7 @@ import com.example.data.InstagramShareTarget
 import com.example.instagram.InstagramConnectionTestResult
 import com.example.instagram.InstagramGraphApiClient
 import com.example.instagram.InstagramSettings
+import com.example.instagram.sanitizeInstagramToken
 import com.example.model.GalleryPhoto
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonSuit
@@ -123,6 +125,7 @@ fun OptionsScreen(
   instagramSettings: InstagramSettings = InstagramSettings(),
   instagramTestResult: InstagramConnectionTestResult = InstagramConnectionTestResult.Idle,
   cloudinaryTestResult: InstagramConnectionTestResult = InstagramConnectionTestResult.Idle,
+  instagramSaveConfirmation: String? = null,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
   onOpenGuide: () -> Unit = {},
@@ -143,21 +146,10 @@ fun OptionsScreen(
     cloudinaryCloudName: String,
     cloudinaryUploadPreset: String,
     defaultCaption: String,
-  ) -> Unit = { _, _, _, _, _ -> },
-  onTestInstagram: (
-    instagramUserId: String,
-    instagramAccessToken: String,
-    cloudinaryCloudName: String,
-    cloudinaryUploadPreset: String,
-    defaultCaption: String,
-  ) -> Unit = { _, _, _, _, _ -> },
-  onTestCloudinary: (
-    instagramUserId: String,
-    instagramAccessToken: String,
-    cloudinaryCloudName: String,
-    cloudinaryUploadPreset: String,
-    defaultCaption: String,
-  ) -> Unit = { _, _, _, _, _ -> },
+    explicitSave: Boolean,
+  ) -> Unit = { _, _, _, _, _, _ -> },
+  onTestInstagram: () -> Unit = {},
+  onTestCloudinary: () -> Unit = {},
   onClearInstagramCredentials: () -> Unit = {},
   onSelectInstagramTarget: (InstagramShareTarget) -> Unit = {},
   onUpdateInstagramProfileLink: (String) -> Unit = {},
@@ -194,22 +186,31 @@ fun OptionsScreen(
 
   val clipboard = LocalClipboardManager.current
 
-  var igUserIdDraft by remember(instagramSettings.instagramUserId) {
-    mutableStateOf(instagramSettings.instagramUserId)
-  }
-  var igTokenDraft by remember(instagramSettings.instagramAccessToken) {
-    mutableStateOf(instagramSettings.instagramAccessToken)
-  }
-  var cloudNameDraft by remember(instagramSettings.cloudinaryCloudName) {
-    mutableStateOf(instagramSettings.cloudinaryCloudName)
-  }
-  var cloudPresetDraft by remember(instagramSettings.cloudinaryUploadPreset) {
-    mutableStateOf(instagramSettings.cloudinaryUploadPreset)
-  }
-  var captionDraft by remember(instagramSettings.defaultCaption) {
-    mutableStateOf(instagramSettings.defaultCaption)
-  }
+  var igUserIdDraft by remember { mutableStateOf(instagramSettings.instagramUserId) }
+  var igTokenDraft by remember { mutableStateOf(instagramSettings.instagramAccessToken) }
+  var cloudNameDraft by remember { mutableStateOf(instagramSettings.cloudinaryCloudName) }
+  var cloudPresetDraft by remember { mutableStateOf(instagramSettings.cloudinaryUploadPreset) }
+  var captionDraft by remember { mutableStateOf(instagramSettings.defaultCaption) }
   var tokenVisible by remember { mutableStateOf(false) }
+
+  // Sync only when saved credentials change externally (clear, token refresh, or initial load)
+  LaunchedEffect(instagramSettings) {
+    if (igUserIdDraft.replace(Regex("[\\s\\u00A0\\r\\n]+"), "") != instagramSettings.instagramUserId) {
+      igUserIdDraft = instagramSettings.instagramUserId
+    }
+    if (sanitizeInstagramToken(igTokenDraft) != instagramSettings.instagramAccessToken) {
+      igTokenDraft = instagramSettings.instagramAccessToken
+    }
+    if (cloudNameDraft.replace(Regex("[\\s\\u00A0\\r\\n]+"), "") != instagramSettings.cloudinaryCloudName) {
+      cloudNameDraft = instagramSettings.cloudinaryCloudName
+    }
+    if (cloudPresetDraft.trim() != instagramSettings.cloudinaryUploadPreset) {
+      cloudPresetDraft = instagramSettings.cloudinaryUploadPreset
+    }
+    if (captionDraft.trim() != instagramSettings.defaultCaption) {
+      captionDraft = instagramSettings.defaultCaption
+    }
+  }
 
   var igLinkDraft by remember(instagramProfileLink) { mutableStateOf(instagramProfileLink) }
   var showSecretGuide by remember { mutableStateOf(false) }
@@ -898,15 +899,17 @@ fun OptionsScreen(
                 cloud: String = cloudNameDraft,
                 preset: String = cloudPresetDraft,
                 caption: String = captionDraft,
+                explicitSave: Boolean = false,
               ) {
-                onSaveInstagramSettings(userId, token, cloud, preset, caption)
+                onSaveInstagramSettings(userId, token, cloud, preset, caption, explicitSave)
               }
 
               OutlinedTextField(
                 value = igUserIdDraft,
                 onValueChange = { v ->
-                  igUserIdDraft = v
-                  persistDrafts(userId = v)
+                  val cleanId = v.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
+                  igUserIdDraft = cleanId
+                  persistDrafts(userId = cleanId)
                 },
                 label = { Text(stringResource(R.string.option_ig_user_id_label), fontSize = 12.sp) },
                 singleLine = true,
@@ -920,8 +923,9 @@ fun OptionsScreen(
               OutlinedTextField(
                 value = igTokenDraft,
                 onValueChange = { v ->
-                  igTokenDraft = v
-                  persistDrafts(token = v)
+                  val cleaned = sanitizeInstagramToken(v)
+                  igTokenDraft = cleaned
+                  persistDrafts(token = cleaned)
                 },
                 label = { Text(stringResource(R.string.option_ig_access_token_label), fontSize = 12.sp) },
                 singleLine = true,
@@ -942,11 +946,10 @@ fun OptionsScreen(
                     }
                     IconButton(
                       onClick = {
-                        val pasted = clipboard.getText()?.text?.trim().orEmpty()
-                        if (pasted.isNotEmpty()) {
-                          igTokenDraft = pasted
-                          persistDrafts(token = pasted)
-                        }
+                        val rawClipboard = clipboard.getText()?.text.orEmpty()
+                        val cleaned = sanitizeInstagramToken(rawClipboard)
+                        igTokenDraft = cleaned
+                        persistDrafts(token = cleaned, explicitSave = true)
                       },
                       modifier = Modifier.size(44.dp).testTag("options_ig_token_paste_button"),
                     ) {
@@ -963,6 +966,30 @@ fun OptionsScreen(
                 modifier = Modifier.fillMaxWidth().testTag("options_ig_token_input"),
               )
 
+              // Saved token length indicator (never displays token value)
+              val savedTokenLen = instagramSettings.instagramAccessToken.length
+              Spacer(modifier = Modifier.height(6.dp))
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().testTag("options_ig_token_length_text"),
+              ) {
+                Icon(
+                  imageVector =
+                    if (savedTokenLen > 0) Icons.Rounded.CheckCircle else Icons.Rounded.Key,
+                  contentDescription = null,
+                  tint = if (savedTokenLen > 0) green else MutedText,
+                  modifier = Modifier.size(14.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text =
+                    if (savedTokenLen > 0) "Token saved: $savedTokenLen chars"
+                    else "Access token field is empty",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (savedTokenLen > 0) green else MutedText,
+                )
+              }
+
               // Token expiry & < 7 days warning readout
               val expiryMs = instagramSettings.effectiveExpiresAtEpochMs
               if (instagramSettings.instagramAccessToken.isNotBlank() && expiryMs > 0L) {
@@ -974,7 +1001,7 @@ fun OptionsScreen(
                   remember(expiryMs) {
                     SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(expiryMs))
                   }
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                   verticalAlignment = Alignment.CenterVertically,
                   modifier = Modifier.fillMaxWidth().testTag("options_ig_token_expiry_text"),
@@ -1011,8 +1038,9 @@ fun OptionsScreen(
               OutlinedTextField(
                 value = cloudNameDraft,
                 onValueChange = { v ->
-                  cloudNameDraft = v
-                  persistDrafts(cloud = v)
+                  val cleanCloud = v.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
+                  cloudNameDraft = cleanCloud
+                  persistDrafts(cloud = cleanCloud)
                 },
                 label = { Text(stringResource(R.string.option_cloudinary_cloud_label), fontSize = 12.sp) },
                 singleLine = true,
@@ -1053,20 +1081,65 @@ fun OptionsScreen(
 
               Spacer(modifier = Modifier.height(12.dp))
 
-              // Test Instagram & Test Cloudinary buttons
+              // Explicit Save button with inline confirmation
+              OutlinedButton(
+                onClick = {
+                  persistDrafts(
+                    userId = igUserIdDraft,
+                    token = sanitizeInstagramToken(igTokenDraft),
+                    cloud = cloudNameDraft,
+                    preset = cloudPresetDraft,
+                    caption = captionDraft,
+                    explicitSave = true,
+                  )
+                },
+                border = BorderStroke(1.dp, ChampagneGold),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("options_save_instagram_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.SaveAlt,
+                  contentDescription = null,
+                  tint = ChampagneGold,
+                  modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = stringResource(R.string.action_save_credentials),
+                  color = ChampagneGold,
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
+
+              if (!instagramSaveConfirmation.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                  text = "Saved · $instagramSaveConfirmation",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = green,
+                  modifier = Modifier.testTag("options_save_instagram_confirmation"),
+                )
+              }
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              // Test Instagram & Test Cloudinary buttons (read directly from saved credentials)
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 Button(
                   onClick = {
-                    onTestInstagram(
-                      igUserIdDraft,
-                      igTokenDraft,
-                      cloudNameDraft,
-                      cloudPresetDraft,
-                      captionDraft,
+                    persistDrafts(
+                      userId = igUserIdDraft,
+                      token = sanitizeInstagramToken(igTokenDraft),
+                      cloud = cloudNameDraft,
+                      preset = cloudPresetDraft,
+                      caption = captionDraft,
+                      explicitSave = false,
                     )
+                    onTestInstagram()
                   },
                   enabled = instagramTestResult !is InstagramConnectionTestResult.Testing,
                   colors =
@@ -1095,13 +1168,15 @@ fun OptionsScreen(
 
                 OutlinedButton(
                   onClick = {
-                    onTestCloudinary(
-                      igUserIdDraft,
-                      igTokenDraft,
-                      cloudNameDraft,
-                      cloudPresetDraft,
-                      captionDraft,
+                    persistDrafts(
+                      userId = igUserIdDraft,
+                      token = sanitizeInstagramToken(igTokenDraft),
+                      cloud = cloudNameDraft,
+                      preset = cloudPresetDraft,
+                      caption = captionDraft,
+                      explicitSave = false,
                     )
+                    onTestCloudinary()
                   },
                   enabled = cloudinaryTestResult !is InstagramConnectionTestResult.Testing,
                   border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.7f)),
@@ -1126,43 +1201,75 @@ fun OptionsScreen(
                 }
               }
 
-              // Inline test result feedback
-              if (instagramTestResult !is InstagramConnectionTestResult.Idle &&
-                instagramTestResult !is InstagramConnectionTestResult.Testing
-              ) {
-                val ok = instagramTestResult is InstagramConnectionTestResult.Success
-                val msg =
-                  when (instagramTestResult) {
-                    is InstagramConnectionTestResult.Success -> instagramTestResult.message
-                    is InstagramConnectionTestResult.Failure -> instagramTestResult.message
-                    else -> ""
+              // Inline test result feedback (+ raw HTTP status, code, message below friendly error)
+              when (val igRes = instagramTestResult) {
+                is InstagramConnectionTestResult.Success -> {
+                  Spacer(modifier = Modifier.height(6.dp))
+                  Text(
+                    text = "Instagram: ${igRes.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = green,
+                    modifier = Modifier.testTag("options_test_instagram_result"),
+                  )
+                }
+                is InstagramConnectionTestResult.Failure -> {
+                  Spacer(modifier = Modifier.height(6.dp))
+                  Text(
+                    text = "Instagram: ${igRes.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CrimsonSuit,
+                    modifier = Modifier.testTag("options_test_instagram_result"),
+                  )
+                  if (!igRes.rawDetail.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = igRes.rawDetail,
+                      style =
+                        MaterialTheme.typography.labelSmall.copy(
+                          fontFamily = FontFamily.Monospace,
+                        ),
+                      color = MutedText,
+                      modifier = Modifier.testTag("options_test_instagram_raw_error"),
+                    )
                   }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                  text = "Instagram: $msg",
-                  style = MaterialTheme.typography.bodySmall,
-                  color = if (ok) green else CrimsonSuit,
-                  modifier = Modifier.testTag("options_test_instagram_result"),
-                )
+                }
+                InstagramConnectionTestResult.Idle,
+                InstagramConnectionTestResult.Testing -> Unit
               }
 
-              if (cloudinaryTestResult !is InstagramConnectionTestResult.Idle &&
-                cloudinaryTestResult !is InstagramConnectionTestResult.Testing
-              ) {
-                val ok = cloudinaryTestResult is InstagramConnectionTestResult.Success
-                val msg =
-                  when (cloudinaryTestResult) {
-                    is InstagramConnectionTestResult.Success -> cloudinaryTestResult.message
-                    is InstagramConnectionTestResult.Failure -> cloudinaryTestResult.message
-                    else -> ""
+              when (val cldRes = cloudinaryTestResult) {
+                is InstagramConnectionTestResult.Success -> {
+                  Spacer(modifier = Modifier.height(4.dp))
+                  Text(
+                    text = "Cloudinary: ${cldRes.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = green,
+                    modifier = Modifier.testTag("options_test_cloudinary_result"),
+                  )
+                }
+                is InstagramConnectionTestResult.Failure -> {
+                  Spacer(modifier = Modifier.height(4.dp))
+                  Text(
+                    text = "Cloudinary: ${cldRes.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CrimsonSuit,
+                    modifier = Modifier.testTag("options_test_cloudinary_result"),
+                  )
+                  if (!cldRes.rawDetail.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = cldRes.rawDetail,
+                      style =
+                        MaterialTheme.typography.labelSmall.copy(
+                          fontFamily = FontFamily.Monospace,
+                        ),
+                      color = MutedText,
+                      modifier = Modifier.testTag("options_test_cloudinary_raw_error"),
+                    )
                   }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                  text = "Cloudinary: $msg",
-                  style = MaterialTheme.typography.bodySmall,
-                  color = if (ok) green else CrimsonSuit,
-                  modifier = Modifier.testTag("options_test_cloudinary_result"),
-                )
+                }
+                InstagramConnectionTestResult.Idle,
+                InstagramConnectionTestResult.Testing -> Unit
               }
 
               if (igUserIdDraft.isNotBlank() ||

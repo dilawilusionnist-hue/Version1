@@ -20,6 +20,7 @@ import com.example.instagram.InstagramPublishState
 import com.example.instagram.InstagramPublishWorker
 import com.example.instagram.InstagramSettings
 import com.example.instagram.SecureInstagramTokenStore
+import com.example.instagram.sanitizeInstagramToken
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
@@ -232,6 +233,9 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   val cloudinaryTestResult: StateFlow<InstagramConnectionTestResult> =
     _cloudinaryTestResult.asStateFlow()
 
+  private val _instagramSaveConfirmation = MutableStateFlow<String?>(null)
+  val instagramSaveConfirmation: StateFlow<String?> = _instagramSaveConfirmation.asStateFlow()
+
   private val _instagramPublishState =
     MutableStateFlow<InstagramPublishState>(InstagramPublishState.Idle)
   val instagramPublishState: StateFlow<InstagramPublishState> = _instagramPublishState.asStateFlow()
@@ -368,34 +372,40 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     cloudinaryCloudName: String,
     cloudinaryUploadPreset: String,
     defaultCaption: String,
-  ) {
-    instagramTokenStore.saveSettings(
-      instagramUserId = instagramUserId,
-      instagramAccessToken = instagramAccessToken,
-      cloudinaryCloudName = cloudinaryCloudName,
-      cloudinaryUploadPreset = cloudinaryUploadPreset,
-      defaultCaption = defaultCaption,
-    )
-  }
-
-  fun testInstagramConnection(
-    userIdDraft: String,
-    tokenDraft: String,
-    cloudDraft: String,
-    presetDraft: String,
-    captionDraft: String,
+    explicitSave: Boolean = false,
   ) {
     val saved =
       instagramTokenStore.saveSettings(
-        instagramUserId = userIdDraft,
-        instagramAccessToken = tokenDraft,
-        cloudinaryCloudName = cloudDraft,
-        cloudinaryUploadPreset = presetDraft,
-        defaultCaption = captionDraft,
+        instagramUserId = instagramUserId,
+        instagramAccessToken = instagramAccessToken,
+        cloudinaryCloudName = cloudinaryCloudName,
+        cloudinaryUploadPreset = cloudinaryUploadPreset,
+        defaultCaption = defaultCaption,
       )
+    val tokenLen = saved.instagramAccessToken.length
+    val lengthSummary =
+      if (tokenLen > 0) "Token saved: $tokenLen chars"
+      else "Access token field is empty"
+    _instagramSaveConfirmation.value = lengthSummary
+    if (explicitSave) {
+      _instagramTestResult.value = InstagramConnectionTestResult.Idle
+      _statusBanner.value = "Saved ($lengthSummary)"
+    }
+  }
+
+  fun testInstagramConnection() {
+    // Always read directly from saved EncryptedSharedPreferences credentials, never from stale UI drafts
+    val saved = instagramTokenStore.getSettings()
+    val token = sanitizeInstagramToken(saved.instagramAccessToken)
+    if (token.isEmpty()) {
+      val msg = "Access token field is empty"
+      _instagramTestResult.value = InstagramConnectionTestResult.Failure(message = msg)
+      _statusBanner.value = msg
+      return
+    }
     _instagramTestResult.value = InstagramConnectionTestResult.Testing
     viewModelScope.launch {
-      when (val res = instagramApi.testInstagramConnection(saved.instagramAccessToken)) {
+      when (val res = instagramApi.testInstagramConnection(token)) {
         is InstagramApiResult.Success -> {
           val info = res.data
           val acctType = info.accountType.ifBlank { "Instagram" }
@@ -413,28 +423,20 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           _statusBanner.value = "Instagram connected: @$displayUser"
         }
         is InstagramApiResult.Failure -> {
-          _instagramTestResult.value = InstagramConnectionTestResult.Failure(res.message)
+          _instagramTestResult.value =
+            InstagramConnectionTestResult.Failure(
+              message = res.message,
+              rawDetail = res.rawDetail,
+            )
           _statusBanner.value = res.message
         }
       }
     }
   }
 
-  fun testCloudinaryUpload(
-    userIdDraft: String,
-    tokenDraft: String,
-    cloudDraft: String,
-    presetDraft: String,
-    captionDraft: String,
-  ) {
-    val saved =
-      instagramTokenStore.saveSettings(
-        instagramUserId = userIdDraft,
-        instagramAccessToken = tokenDraft,
-        cloudinaryCloudName = cloudDraft,
-        cloudinaryUploadPreset = presetDraft,
-        defaultCaption = captionDraft,
-      )
+  fun testCloudinaryUpload() {
+    // Always read directly from saved EncryptedSharedPreferences credentials
+    val saved = instagramTokenStore.getSettings()
     _cloudinaryTestResult.value = InstagramConnectionTestResult.Testing
     viewModelScope.launch {
       val res =
@@ -449,7 +451,11 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           _statusBanner.value = "Cloudinary test: OK"
         }
         is InstagramApiResult.Failure -> {
-          _cloudinaryTestResult.value = InstagramConnectionTestResult.Failure(res.message)
+          _cloudinaryTestResult.value =
+            InstagramConnectionTestResult.Failure(
+              message = res.message,
+              rawDetail = res.rawDetail,
+            )
           _statusBanner.value = res.message
         }
       }
@@ -460,6 +466,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     instagramTokenStore.clearAll()
     _instagramTestResult.value = InstagramConnectionTestResult.Idle
     _cloudinaryTestResult.value = InstagramConnectionTestResult.Idle
+    _instagramSaveConfirmation.value = null
     _instagramPublishState.value = InstagramPublishState.Idle
     _statusBanner.value = "Cleared Instagram publishing settings"
   }
