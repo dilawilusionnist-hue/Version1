@@ -42,6 +42,8 @@ credentials = "1.5.0"
 googleid = "1.1.1"
 opencv = "4.12.0"
 mediapipeTasksVision = "0.10.29"
+securityCrypto = "1.1.0"
+workRuntime = "2.10.1"
 
 
 [libraries]
@@ -99,6 +101,9 @@ androidx-credentials-play-services = { group = "androidx.credentials", name = "c
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
 opencv = { group = "org.opencv", name = "opencv", version.ref = "opencv" }
 mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediapipeTasksVision" }
+androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
+androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workRuntime" }
+androidx-work-testing = { group = "androidx.work", name = "work-testing", version.ref = "workRuntime" }
 
 
 [plugins]

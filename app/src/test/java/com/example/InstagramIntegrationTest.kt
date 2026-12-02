@@ -1,17 +1,19 @@
 package com.example
 
 import android.content.Context
-import android.net.Uri
-import android.util.Base64
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.InstagramShareTarget
+import com.example.guide.GuideContentRepository
+import com.example.guide.GuideLanguage
 import com.example.instagram.InstagramApiResult
-import com.example.instagram.InstagramAuthSession
 import com.example.instagram.InstagramErrorCode
 import com.example.instagram.InstagramGraphApiClient
-import com.example.instagram.InstagramOAuthConfig
+import com.example.instagram.InstagramImagePreparer
+import com.example.instagram.InstagramSettings
 import com.example.instagram.SecureInstagramTokenStore
-import com.example.instagram.TokenCipherEngine
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.viewmodel.AppDestination
@@ -19,17 +21,15 @@ import com.example.viewmodel.MagicViewModel
 import com.example.viewmodel.PerformanceStage
 import java.io.File
 import java.io.FileOutputStream
-import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.abs
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -60,145 +60,171 @@ class InstagramIntegrationTest {
     server.shutdown()
   }
 
-  private fun testConfig(
-    appId: String = "test_ig_app_id",
-    appSecret: String = "test_ig_app_secret",
-    cloudinaryCloud: String = "demo_cloud",
-    cloudinaryPreset: String = "unsigned_preset",
-    imgbbKey: String = "",
-  ) = InstagramOAuthConfig(
-    appId = appId,
-    appSecret = appSecret,
-    redirectUri = InstagramOAuthConfig.DEFAULT_REDIRECT_URI,
-    cloudinaryCloudName = cloudinaryCloud,
-    cloudinaryUploadPreset = cloudinaryPreset,
-    imgbbApiKey = imgbbKey,
-  )
-
-  private fun newClient(config: InstagramOAuthConfig = testConfig()): InstagramGraphApiClient {
+  private fun newClient(clockMs: () -> Long = { 1_700_000_000_000L }): InstagramGraphApiClient {
     val baseUrl = server.url("/").toString().trimEnd('/')
     return InstagramGraphApiClient(
-      config = config,
       httpClient = OkHttpClient(),
-      oauthAuthorizeBaseUrl = "$baseUrl/oauth/authorize",
-      apiInstagramBaseUrl = baseUrl,
       graphInstagramBaseUrl = baseUrl,
       cloudinaryBaseUrl = baseUrl,
-      imgbbUploadUrl = "$baseUrl/1/upload",
-      clockMs = { 1_700_000_000_000L },
+      clockMs = clockMs,
     )
   }
 
   @Test
-  fun `oauth authorize url, csrf state validation, and code exchange work against Instagram API`(): Unit =
+  fun `testInstagramConnection hits v26 me endpoint with bearer auth and returns profile or exact error`(): Unit =
     runBlocking {
       val client = newClient()
-      val state = "csrf_state_token_123"
-      val authUri = client.buildAuthorizeUri(state)
-      assertNotNull(authUri)
-      assertEquals("test_ig_app_id", authUri!!.getQueryParameter("client_id"))
-      assertEquals(InstagramOAuthConfig.DEFAULT_REDIRECT_URI, authUri.getQueryParameter("redirect_uri"))
-      assertEquals("code", authUri.getQueryParameter("response_type"))
-      assertEquals(state, authUri.getQueryParameter("state"))
-      assertEquals(
-        "instagram_business_basic,instagram_business_content_publish",
-        authUri.getQueryParameter("scope"),
-      )
-
-      // Wrong state rejected
-      val badStateUri = Uri.parse("mindprint://instagram-oauth?code=ABC#_&state=wrong")
-      val badParsed = client.parseOAuthCallback(badStateUri, state)
-      assertNull(badParsed.code)
-      assertEquals(InstagramErrorCode.INVALID_STATE, badParsed.errorCode)
-
-      // Cancelled rejected cleanly
-      val cancelUri = Uri.parse("mindprint://instagram-oauth?error=access_denied&state=$state")
-      val cancelParsed = client.parseOAuthCallback(cancelUri, state)
-      assertNull(cancelParsed.code)
-      assertEquals(InstagramErrorCode.AUTH_CANCELLED, cancelParsed.errorCode)
-
-      // Valid callback strips trailing "#_"
-      val okUri = Uri.parse("mindprint://instagram-oauth?code=AQBxCode123%23_&state=$state")
-      val okParsed = client.parseOAuthCallback(okUri, state)
-      assertEquals("AQBxCode123", okParsed.code)
-
-      // Short-lived -> Long-lived -> /me
-      server.enqueue(
-        MockResponse()
-          .setResponseCode(200)
-          .setBody("""{"access_token":"short_tok","user_id":"17841400001"}"""),
-      )
-      server.enqueue(
-        MockResponse()
-          .setResponseCode(200)
-          .setBody("""{"access_token":"long_lived_tok_60d","token_type":"bearer","expires_in":5184000}"""),
-      )
       server.enqueue(
         MockResponse()
           .setResponseCode(200)
           .setBody("""{"user_id":"17841400001","username":"the_dw_magic","account_type":"MEDIA_CREATOR"}"""),
       )
 
-      val res = client.exchangeCodeForSession(okParsed.code!!)
-      assertTrue(res is InstagramApiResult.Success)
-      val session = (res as InstagramApiResult.Success).data
-      assertEquals("long_lived_tok_60d", session.accessToken)
-      assertEquals("17841400001", session.userId)
-      assertEquals("the_dw_magic", session.username)
-      assertEquals("MEDIA_CREATOR", session.accountType)
-      assertTrue(session.isProfessionalAccount)
-      assertFalse(session.isExpired(1_700_000_000_000L))
+      val ok = client.testInstagramConnection("ig_long_lived_token_123")
+      assertTrue(ok is InstagramApiResult.Success)
+      val profile = (ok as InstagramApiResult.Success).data
+      assertEquals("17841400001", profile.userId)
+      assertEquals("the_dw_magic", profile.username)
+      assertEquals("MEDIA_CREATOR", profile.accountType)
 
-      // Verify requests hit the expected endpoints
-      val req1 = server.takeRequest()
-      assertEquals("/oauth/access_token", req1.requestUrl!!.encodedPath)
-      val req2 = server.takeRequest()
-      assertEquals("/access_token", req2.requestUrl!!.encodedPath)
-      assertEquals("ig_exchange_token", req2.requestUrl!!.queryParameter("grant_type"))
-      val req3 = server.takeRequest()
-      assertEquals("/v22.0/me", req3.requestUrl!!.encodedPath)
+      val req = server.takeRequest()
+      assertEquals("/v26.0/me", req.requestUrl!!.encodedPath)
+      assertEquals("user_id,username", req.requestUrl!!.queryParameter("fields"))
+      assertEquals("Bearer ig_long_lived_token_123", req.getHeader("Authorization"))
+
+      // Error returns exact Meta message when non-expired error
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(400)
+          .setBody("""{"error":{"message":"Unsupported get request. Object does not exist.","code":100}}"""),
+      )
+      val errRes = client.testInstagramConnection("ig_long_lived_token_123")
+      assertTrue(errRes is InstagramApiResult.Failure)
+      assertEquals(
+        "Unsupported get request. Object does not exist.",
+        (errRes as InstagramApiResult.Failure).message,
+      )
     }
 
   @Test
-  fun `personal Instagram account rejected with clear professional account message`(): Unit =
+  fun `testCloudinaryUpload sends multipart jpeg with unsigned preset and parses secure_url`(): Unit =
     runBlocking {
       val client = newClient()
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"access_token":"s","user_id":"11"}"""))
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"access_token":"l","expires_in":3600}"""))
       server.enqueue(
         MockResponse()
           .setResponseCode(200)
-          .setBody("""{"user_id":"11","username":"personal_user","account_type":"PERSONAL"}"""),
+          .setBody("""{"secure_url":"https://res.cloudinary.com/demo/image/upload/v1/ping.jpg"}"""),
       )
 
-      val res = client.exchangeCodeForSession("code123")
-      assertTrue(res is InstagramApiResult.Failure)
+      val ok = client.testCloudinaryUpload("demo_cloud", "unsigned_preset", context.cacheDir)
+      assertTrue(ok is InstagramApiResult.Success)
       assertEquals(
-        InstagramErrorCode.NOT_PROFESSIONAL_ACCOUNT,
-        (res as InstagramApiResult.Failure).code,
+        "https://res.cloudinary.com/demo/image/upload/v1/ping.jpg",
+        (ok as InstagramApiResult.Success).data,
+      )
+      val req = server.takeRequest()
+      assertEquals("/v1_1/demo_cloud/image/upload", req.requestUrl!!.encodedPath)
+      val multipartBody = req.body.readUtf8()
+      assertTrue(multipartBody.contains("unsigned_preset"))
+      assertTrue(multipartBody.contains("image/jpeg"))
+
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(400)
+          .setBody("""{"error":{"message":"Upload preset not found"}}"""),
+      )
+      val fail = client.testCloudinaryUpload("demo_cloud", "bad_preset", context.cacheDir)
+      assertTrue(fail is InstagramApiResult.Failure)
+      assertEquals("Upload preset not found", (fail as InstagramApiResult.Failure).message)
+    }
+
+  @Test
+  fun `refreshTokenIfNeeded refreshes between 24h and 60d and flags expired tokens`(): Unit =
+    runBlocking {
+      val now = 1_700_000_000_000L
+      val client = newClient { now }
+
+      // Fresh token (< 24h) -> skipped
+      val fresh =
+        InstagramSettings(
+          instagramUserId = "1784",
+          instagramAccessToken = "tok_fresh",
+          cloudinaryCloudName = "cloud",
+          cloudinaryUploadPreset = "preset",
+          tokenAddedAtEpochMs = now - 2_000_000L,
+          tokenExpiresAtEpochMs = now + 50L * InstagramSettings.ONE_DAY_MS,
+        )
+      assertFalse(fresh.shouldRefreshToken(now))
+      val freshRes = client.refreshTokenIfNeeded(fresh)
+      assertTrue(freshRes is InstagramApiResult.Success)
+      assertEquals("tok_fresh", (freshRes as InstagramApiResult.Success).data.instagramAccessToken)
+      assertEquals(0, server.requestCount)
+
+      // Token older than 24h and under 60d -> calls ig_refresh_token
+      val dueForRefresh =
+        fresh.copy(
+          instagramAccessToken = "tok_old",
+          tokenAddedAtEpochMs = now - 3L * InstagramSettings.ONE_DAY_MS,
+          tokenExpiresAtEpochMs = now + 57L * InstagramSettings.ONE_DAY_MS,
+        )
+      assertTrue(dueForRefresh.shouldRefreshToken(now))
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody("""{"access_token":"tok_refreshed_60d","token_type":"bearer","expires_in":5184000}"""),
+      )
+      val refreshedRes = client.refreshTokenIfNeeded(dueForRefresh)
+      assertTrue(refreshedRes is InstagramApiResult.Success)
+      val refreshedSettings = (refreshedRes as InstagramApiResult.Success).data
+      assertEquals("tok_refreshed_60d", refreshedSettings.instagramAccessToken)
+      assertEquals(now, refreshedSettings.tokenAddedAtEpochMs)
+      assertEquals(now + 5_184_000_000L, refreshedSettings.tokenExpiresAtEpochMs)
+
+      val req = server.takeRequest()
+      assertEquals("/refresh_access_token", req.requestUrl!!.encodedPath)
+      assertEquals("ig_refresh_token", req.requestUrl!!.queryParameter("grant_type"))
+      assertEquals("tok_old", req.requestUrl!!.queryParameter("access_token"))
+
+      // Expired token -> explicit error message
+      val expired =
+        fresh.copy(
+          tokenAddedAtEpochMs = now - 62L * InstagramSettings.ONE_DAY_MS,
+          tokenExpiresAtEpochMs = now - 2L * InstagramSettings.ONE_DAY_MS,
+        )
+      assertTrue(expired.isExpired(now))
+      val expiredRes = client.refreshTokenIfNeeded(expired)
+      assertTrue(expiredRes is InstagramApiResult.Failure)
+      assertEquals(InstagramErrorCode.TOKEN_EXPIRED, (expiredRes as InstagramApiResult.Failure).code)
+      assertEquals(
+        "Token expired: generate a new one from the Meta dashboard",
+        expiredRes.message,
       )
     }
 
   @Test
-  fun `feed and story two-step publishing uploads image, polls status, and publishes via Graph API`(): Unit =
+  fun `feed and story publishing via v26 Graph API uploads, polls, publishes, and maps errors`(): Unit =
     runBlocking {
-      val client = newClient()
-      val session =
-        InstagramAuthSession(
-          accessToken = "long_tok",
-          userId = "17841400999",
-          username = "dw_creator",
-          accountType = "BUSINESS",
-          expiresAtEpochMs = 1_800_000_000_000L,
-          connectedAtEpochMs = 1_699_000_000_000L,
+      val now = 1_700_000_000_000L
+      val client = newClient { now }
+      val settings =
+        InstagramSettings(
+          instagramUserId = "17841400999",
+          instagramAccessToken = "long_tok",
+          cloudinaryCloudName = "demo_cloud",
+          cloudinaryUploadPreset = "unsigned_preset",
+          defaultCaption = "Default Magic Caption",
+          tokenAddedAtEpochMs = now - 1_000L,
+          tokenExpiresAtEpochMs = now + 59L * InstagramSettings.ONE_DAY_MS,
+          verifiedUsername = "dw_creator",
         )
       val tempPhoto =
         File(context.cacheDir, "ig_publish_test.jpg").apply {
-          FileOutputStream(this).use { it.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())) }
+          FileOutputStream(this).use {
+            it.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+          }
         }
 
       try {
-        // Feed publish: Cloudinary upload -> container create -> IN_PROGRESS -> FINISHED -> media_publish
         server.enqueue(
           MockResponse()
             .setResponseCode(200)
@@ -211,10 +237,9 @@ class InstagramIntegrationTest {
 
         val feedRes =
           client.publishImage(
-            session = session,
-            imageFile = tempPhoto,
+            settings = settings,
+            preparedUploadFile = tempPhoto,
             target = InstagramShareTarget.FEED,
-            caption = "Mind-Print reveal",
             pollIntervalMs = 5L,
           )
         assertTrue(feedRes is InstagramApiResult.Success)
@@ -222,148 +247,155 @@ class InstagramIntegrationTest {
 
         val rUpload = server.takeRequest()
         assertEquals("/v1_1/demo_cloud/image/upload", rUpload.requestUrl!!.encodedPath)
+
         val rCreateFeed = server.takeRequest()
-        assertEquals("/v22.0/17841400999/media", rCreateFeed.requestUrl!!.encodedPath)
-        val feedBody = rCreateFeed.body.readUtf8()
-        assertTrue(feedBody.contains("https%3A%2F%2Fres.cloudinary.com"))
-        assertFalse("Feed post should not force STORIES media_type", feedBody.contains("STORIES"))
+        assertEquals("/v26.0/17841400999/media", rCreateFeed.requestUrl!!.encodedPath)
+        assertEquals("Bearer long_tok", rCreateFeed.getHeader("Authorization"))
+        val feedBody = java.net.URLDecoder.decode(rCreateFeed.body.readUtf8(), "UTF-8")
+        assertTrue(feedBody.contains("https://res.cloudinary.com"))
+        assertTrue(feedBody.contains("Default Magic Caption"))
+        assertFalse(feedBody.contains("STORIES"))
+
         server.takeRequest() // IN_PROGRESS
         server.takeRequest() // FINISHED
         val rPubFeed = server.takeRequest()
-        assertEquals("/v22.0/17841400999/media_publish", rPubFeed.requestUrl!!.encodedPath)
+        assertEquals("/v26.0/17841400999/media_publish", rPubFeed.requestUrl!!.encodedPath)
+        assertEquals("Bearer long_tok", rPubFeed.getHeader("Authorization"))
         assertTrue(rPubFeed.body.readUtf8().contains("creation_feed_1"))
 
-        // Story publish: sends media_type=STORIES
+        // Rate limit / unreachable URL error mapping
         server.enqueue(
           MockResponse()
             .setResponseCode(200)
-            .setBody("""{"secure_url":"https://res.cloudinary.com/demo/image/upload/v1/story.jpg"}"""),
+            .setBody("""{"secure_url":"https://res.cloudinary.com/demo/image/upload/v1/err.jpg"}"""),
         )
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"creation_story_2"}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status_code":"FINISHED"}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"published_story_2"}"""))
-
-        val storyRes =
+        server.enqueue(
+          MockResponse()
+            .setResponseCode(400)
+            .setBody("""{"error":{"message":"Only photo or video accepted; image_url could not be fetched","code":9004}}"""),
+        )
+        val urlErr =
           client.publishImage(
-            session = session,
-            imageFile = tempPhoto,
+            settings = settings,
+            preparedUploadFile = tempPhoto,
             target = InstagramShareTarget.STORY,
-            pollIntervalMs = 5L,
+            pollIntervalMs = 1L,
           )
-        assertTrue(storyRes is InstagramApiResult.Success)
-        assertEquals("published_story_2", (storyRes as InstagramApiResult.Success).data.mediaId)
-        server.takeRequest() // upload
-        val rCreateStory = server.takeRequest()
-        assertTrue(rCreateStory.body.readUtf8().contains("media_type=STORIES"))
+        assertTrue(urlErr is InstagramApiResult.Failure)
+        assertEquals(InstagramErrorCode.IMAGE_URL_UNREACHABLE, (urlErr as InstagramApiResult.Failure).code)
       } finally {
         tempPhoto.delete()
       }
     }
 
   @Test
-  fun `missing image host and expired Graph API token map to explicit actionable errors`(): Unit =
-    runBlocking {
-      val noHostClient =
-        newClient(testConfig(cloudinaryCloud = "", cloudinaryPreset = "", imgbbKey = ""))
-      val session =
-        InstagramAuthSession(
-          accessToken = "tok",
-          userId = "178414",
-          username = "dw",
-          accountType = "BUSINESS",
-          expiresAtEpochMs = 1_800_000_000_000L,
-          connectedAtEpochMs = 1_699_000_000_000L,
-        )
-      val tempPhoto =
-        File(context.cacheDir, "ig_err_test.jpg").apply {
-          FileOutputStream(this).use { it.write(byteArrayOf(1, 2, 3, 4)) }
-        }
-      try {
-        val hostMissingRes =
-          noHostClient.publishImage(session, tempPhoto, InstagramShareTarget.FEED, pollIntervalMs = 1L)
-        assertTrue(hostMissingRes is InstagramApiResult.Failure)
-        assertEquals(InstagramErrorCode.MISSING_IMAGE_HOST, (hostMissingRes as InstagramApiResult.Failure).code)
-
-        // Graph API token expired (error code 190)
-        val client = newClient()
-        server.enqueue(
-          MockResponse()
-            .setResponseCode(200)
-            .setBody("""{"secure_url":"https://res.cloudinary.com/demo/image/upload/v1/ok.jpg"}"""),
-        )
-        server.enqueue(
-          MockResponse()
-            .setResponseCode(401)
-            .setBody("""{"error":{"message":"Session has expired","code":190}}"""),
-        )
-        val expRes = client.publishImage(session, tempPhoto, InstagramShareTarget.FEED, pollIntervalMs = 1L)
-        assertTrue(expRes is InstagramApiResult.Failure)
-        assertEquals(InstagramErrorCode.TOKEN_EXPIRED, (expRes as InstagramApiResult.Failure).code)
-      } finally {
-        tempPhoto.delete()
-      }
+  fun `feed image preparer pads 5 to 7 and 3 to 4 to 4 to 5 upload copy without touching gallery original`() {
+    val galleryDir = File(context.cacheDir, "gallery_untouched_test").apply { mkdirs() }
+    val sourceFile = File(galleryDir, "photo_5x7.jpg")
+    val srcBmp = Bitmap.createBitmap(500, 700, Bitmap.Config.ARGB_8888).apply {
+      eraseColor(Color.rgb(30, 80, 140))
     }
+    FileOutputStream(sourceFile).use { out ->
+      srcBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+    }
+    srcBmp.recycle()
 
-  @Test
-  fun `encrypted token store keeps ciphertext unreadable in DataStore and clears on disconnect`(): Unit =
-    runBlocking {
-      val testCipher =
-        object : TokenCipherEngine {
-          private val key: SecretKey =
-            KeyGenerator.getInstance("AES").apply { init(256, SecureRandom()) }.generateKey()
-
-          override fun encrypt(plainBytes: ByteArray): String {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-            val ct = Base64.encodeToString(cipher.doFinal(plainBytes), Base64.NO_WRAP)
-            return "$iv:$ct"
-          }
-
-          override fun decrypt(encodedPayload: String): ByteArray? {
-            val parts = encodedPayload.split(":")
-            if (parts.size != 2) return null
-            return runCatching {
-              val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-              cipher.init(
-                Cipher.DECRYPT_MODE,
-                key,
-                GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)),
-              )
-              cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP))
-            }.getOrNull()
-          }
-        }
-
-      val store = SecureInstagramTokenStore(context, testCipher)
-      val session =
-        InstagramAuthSession(
-          accessToken = "SUPER_SECRET_IG_TOKEN_XYZ",
-          userId = "99887766",
-          username = "mentalist_dw",
-          accountType = "CREATOR",
-          expiresAtEpochMs = 1_900_000_000_000L,
-          connectedAtEpochMs = 1_700_000_000_000L,
-        )
-      assertTrue(store.saveSession(session))
-
-      val rawCipher = store.readRawStoredCiphertextForTest()
-      assertNotNull(rawCipher)
-      assertFalse(
-        "Raw DataStore value must never contain plaintext access token",
-        rawCipher!!.contains("SUPER_SECRET_IG_TOKEN_XYZ"),
+    val originalBytes = sourceFile.readBytes()
+    val prepared =
+      InstagramImagePreparer.prepareUploadCopy(
+        sourceFile = sourceFile,
+        cacheDir = context.cacheDir,
+        target = InstagramShareTarget.FEED,
       )
+    try {
+      assertNotNull(prepared)
+      assertTrue(prepared!!.length() in 1L until InstagramImagePreparer.MAX_UPLOAD_BYTES)
 
-      val loaded = store.getSession()
-      assertEquals(session, loaded)
-      assertEquals(session, store.sessionFlow.first())
+      val preparedBmp = BitmapFactory.decodeFile(prepared.absolutePath)
+      assertNotNull(preparedBmp)
+      val ratio = preparedBmp!!.width.toFloat() / preparedBmp.height.toFloat()
+      assertTrue("Expected 4:5 ratio ~0.80, got $ratio", abs(ratio - 0.80f) < 0.02f)
+      preparedBmp.recycle()
 
-      store.clearSession()
-      assertNull(store.getSession())
+      // Original gallery file must stay byte-for-byte untouched
+      assertArrayEquals(originalBytes, sourceFile.readBytes())
+    } finally {
+      prepared?.delete()
+      sourceFile.delete()
+      galleryDir.delete()
     }
+  }
 
   @Test
-  fun `after unlock background reveal stage always gates Result in both Offline and Online modes`() {
+  fun `instagram settings store persists fields, warns under 7 days, and clears cleanly`() {
+    val prefs = context.getSharedPreferences("test_ig_prefs_${System.nanoTime()}", Context.MODE_PRIVATE)
+    var clock = 1_700_000_000_000L
+    val store = SecureInstagramTokenStore(context, clockMs = { clock }, prefsOverride = prefs)
+
+    val saved =
+      store.saveSettings(
+        instagramUserId = " 1784001 ",
+        instagramAccessToken = " secret_tok_abc ",
+        cloudinaryCloudName = " my_cloud ",
+        cloudinaryUploadPreset = " my_preset ",
+        defaultCaption = " Mind-Print #magic ",
+      )
+    assertEquals("1784001", saved.instagramUserId)
+    assertEquals("secret_tok_abc", saved.instagramAccessToken)
+    assertEquals("my_cloud", saved.cloudinaryCloudName)
+    assertEquals("my_preset", saved.cloudinaryUploadPreset)
+    assertEquals("Mind-Print #magic", saved.defaultCaption)
+    assertTrue(saved.isConfigured)
+    assertFalse(saved.isExpiringSoon(clock))
+
+    // 55 days later -> 5 days remaining -> warning triggers
+    val fiftyFiveDaysLater = clock + 55L * InstagramSettings.ONE_DAY_MS
+    assertTrue(saved.isExpiringSoon(fiftyFiveDaysLater))
+    assertEquals(5, saved.daysRemaining(fiftyFiveDaysLater))
+
+    store.updateVerifiedProfile(username = "dw_stage", accountType = "BUSINESS")
+    assertEquals("dw_stage", store.getSettings().verifiedUsername)
+
+    store.clearAll()
+    val cleared = store.getSettings()
+    assertFalse(cleared.isConfigured)
+    assertEquals("", cleared.instagramAccessToken)
+  }
+
+  @Test
+  fun `guide content covers 12 localized steps and parses steps json overrides`() {
+    assertEquals(12, GuideContentRepository.STEPS.size)
+    GuideContentRepository.STEPS.forEachIndexed { idx, step ->
+      assertEquals(idx + 1, step.number)
+      assertTrue(step.title.en.isNotBlank())
+      assertTrue(step.title.ar.isNotBlank())
+      assertTrue(step.body.en.isNotBlank())
+      assertTrue(step.body.ar.isNotBlank())
+      assertTrue(step.defaultCalloutsEn.isNotEmpty())
+      assertTrue(step.defaultCalloutsAr.isNotEmpty())
+    }
+    assertEquals(GuideLanguage.AR, GuideLanguage.fromCode("ar"))
+    assertEquals(GuideLanguage.EN, GuideLanguage.fromCode("en"))
+
+    val json =
+      """
+      [
+        {
+          "image": "tutorial_04.png",
+          "callouts": [
+            {"x": 50, "y": 25, "label": "Hint Bar"},
+            {"x": 50, "y": 55, "label": "Green Zone"}
+          ]
+        }
+      ]
+      """.trimIndent()
+    val parsed = GuideContentRepository.parseStepsJson(json)
+    assertEquals(2, parsed["tutorial_04.png"]?.size)
+    assertEquals("Hint Bar", parsed["tutorial_04.png"]?.first()?.label)
+  }
+
+  @Test
+  fun `after unlock background reveal stage gates Result and guide passcode lock prompts when enabled`() {
     val vm = MagicViewModel(ApplicationProvider.getApplicationContext())
     val dummyPhoto =
       GalleryPhoto(
@@ -374,10 +406,9 @@ class InstagramIntegrationTest {
       )
     val timings = PipelineTimings(10, 20, 30, 15, 75)
 
-    // AfterUnlockBackground -> Result ONLY when user taps the background
     val field = MagicViewModel::class.java.getDeclaredField("_destination").apply { isAccessible = true }
     @Suppress("UNCHECKED_CAST")
-    val destFlow = field.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<AppDestination>
+    val destFlow = field.get(vm) as MutableStateFlow<AppDestination>
     destFlow.value =
       AppDestination.Performance(PerformanceStage.AfterUnlockBackground(dummyPhoto, timings))
 
@@ -389,5 +420,29 @@ class InstagramIntegrationTest {
       AppDestination.Performance(PerformanceStage.Result(dummyPhoto, timings)),
       vm.destination.value,
     )
+
+    // Guide opens directly by default (protectGuideWithPasscode = false)
+    assertNull(vm.statusBanner.value)
+    vm.openGuide(fromOptions = false)
+    assertTrue(vm.destination.value is AppDestination.Guide)
+    vm.closeGuide()
+    assertEquals(AppDestination.Home, vm.destination.value)
+
+    // When protectGuideWithPasscode is ON, openGuide triggers passcode dialog first
+    vm.setProtectGuideWithPasscode(true)
+    val deadline = System.currentTimeMillis() + 3_000L
+    while (!vm.protectGuideWithPasscode.value && System.currentTimeMillis() < deadline) {
+      org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      Thread.sleep(20)
+    }
+    assertTrue("Expected protectGuideWithPasscode to emit true", vm.protectGuideWithPasscode.value)
+
+    vm.openGuide(fromOptions = true)
+    assertTrue(vm.showGuidePasscodePrompt.value)
+    vm.onGuidePasscodeUnlocked()
+    assertFalse(vm.showGuidePasscodePrompt.value)
+    assertTrue(vm.destination.value is AppDestination.Guide)
+    vm.closeGuide()
+    assertEquals(AppDestination.Options, vm.destination.value)
   }
 }

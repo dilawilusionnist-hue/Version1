@@ -1,10 +1,10 @@
 package com.example.instagram
 
-import android.net.Uri
+import android.graphics.Bitmap
 import com.example.data.InstagramShareTarget
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -19,351 +19,287 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONObject
 
 /**
- * Official Meta Instagram API with Instagram Login (`v22.0`) client.
+ * Meta Instagram Graph API (`v26.0`) & Cloudinary unsigned upload client.
  *
- * Implements:
- * - OAuth 2.0 authorization URL generation + CSRF `state` callback validation
- * - Short-lived token exchange (`api.instagram.com/oauth/access_token`)
- * - 60-day long-lived token exchange & refresh (`graph.instagram.com`)
- * - Authenticated user profile lookup (`me?fields=user_id,username,account_type`)
- * - Public HTTPS image staging via Cloudinary / ImgBB (required because Meta Graph API
- *   photo publishing accepts only a publicly reachable `https://` `image_url`)
- * - 2-step media container create -> status poll -> `media_publish` for both Feed and Story
+ * Security notes:
+ * - Never attaches HTTP logging interceptors or prints tokens to Logcat.
+ * - Sends `Authorization: Bearer <token>` on `/v26.0` endpoints.
  */
 class InstagramGraphApiClient(
-  private val config: InstagramOAuthConfig = InstagramOAuthConfig(),
   private val httpClient: OkHttpClient = defaultOkHttpClient(),
-  private val oauthAuthorizeBaseUrl: String = DEFAULT_AUTHORIZE_URL,
-  private val apiInstagramBaseUrl: String = DEFAULT_API_INSTAGRAM_BASE_URL,
   private val graphInstagramBaseUrl: String = DEFAULT_GRAPH_INSTAGRAM_BASE_URL,
   private val cloudinaryBaseUrl: String = DEFAULT_CLOUDINARY_BASE_URL,
-  private val imgbbUploadUrl: String = DEFAULT_IMGBB_UPLOAD_URL,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
 
-  data class ParsedOAuthCallback(
-    val code: String?,
-    val errorCode: InstagramErrorCode? = null,
-    val errorMessage: String? = null,
+  data class InstagramProfileInfo(
+    val userId: String,
+    val username: String,
+    val accountType: String,
   )
 
-  fun buildAuthorizeUri(state: String): Uri? {
-    if (!config.isOAuthConfigured) return null
-    val url =
-      oauthAuthorizeBaseUrl.toHttpUrl().newBuilder()
-        .addQueryParameter("enable_fb_login", "0")
-        .addQueryParameter("force_authentication", "1")
-        .addQueryParameter("client_id", config.appId)
-        .addQueryParameter("redirect_uri", config.redirectUri)
-        .addQueryParameter("response_type", "code")
-        .addQueryParameter("scope", OAUTH_SCOPES)
-        .addQueryParameter("state", state)
-        .build()
-        .toString()
-    return Uri.parse(url)
-  }
+  data class PublishedMediaOutcome(
+    val mediaId: String,
+    val updatedSettings: InstagramSettings,
+  )
 
-  fun parseOAuthCallback(
-    callbackUri: Uri,
-    expectedState: String?,
-  ): ParsedOAuthCallback {
-    val err = callbackUri.getQueryParameter("error")
-    if (!err.isNullOrBlank()) {
-      val desc = callbackUri.getQueryParameter("error_description") ?: callbackUri.getQueryParameter("error_reason") ?: err
-      val isCancelled = err.equals("access_denied", ignoreCase = true)
-      return ParsedOAuthCallback(
-        code = null,
-        errorCode = if (isCancelled) InstagramErrorCode.AUTH_CANCELLED else InstagramErrorCode.API_ERROR,
-        errorMessage = if (isCancelled) "Instagram sign-in cancelled" else desc,
-      )
-    }
-
-    val returnedState = callbackUri.getQueryParameter("state").orEmpty()
-    if (expectedState.isNullOrBlank() ||
-      returnedState.isBlank() ||
-      !MessageDigest.isEqual(expectedState.toByteArray(Charsets.UTF_8), returnedState.toByteArray(Charsets.UTF_8))
-    ) {
-      return ParsedOAuthCallback(
-        code = null,
-        errorCode = InstagramErrorCode.INVALID_STATE,
-        errorMessage = "OAuth state mismatch — please try connecting again",
-      )
-    }
-
-    // Meta web OAuth appends "#_" to the authorization code if not stripped automatically
-    val rawCode = callbackUri.getQueryParameter("code").orEmpty().trim()
-    val cleanCode = rawCode.removeSuffix("#_").trim()
-    if (cleanCode.isBlank()) {
-      return ParsedOAuthCallback(
-        code = null,
-        errorCode = InstagramErrorCode.API_ERROR,
-        errorMessage = "Missing authorization code from Instagram",
-      )
-    }
-    return ParsedOAuthCallback(code = cleanCode)
-  }
-
-  suspend fun exchangeCodeForSession(code: String): InstagramApiResult<InstagramAuthSession> =
+  /**
+   * Test Instagram connection:
+   * `GET https://graph.instagram.com/v26.0/me?fields=user_id,username` with
+   * `Authorization: Bearer <token>`.
+   */
+  suspend fun testInstagramConnection(accessToken: String): InstagramApiResult<InstagramProfileInfo> =
     withContext(Dispatchers.IO) {
-      if (!config.isOAuthConfigured) {
+      val token = accessToken.trim()
+      if (token.isBlank()) {
         return@withContext InstagramApiResult.Failure(
-          code = InstagramErrorCode.MISSING_OAUTH_CREDENTIALS,
-          message = "Configure INSTAGRAM_APP_ID & INSTAGRAM_APP_SECRET in Secrets to connect Instagram",
+          code = InstagramErrorCode.MISSING_INSTAGRAM_CONFIG,
+          message = "Enter an Instagram Access Token first",
         )
       }
 
-      // 1) Exchange authorization code for short-lived token
-      val shortBody =
-        FormBody.Builder()
-          .add("client_id", config.appId)
-          .add("client_secret", config.appSecret)
-          .add("grant_type", "authorization_code")
-          .add("redirect_uri", config.redirectUri)
-          .add("code", code)
-          .build()
-
-      val shortReq =
-        Request.Builder()
-          .url("${apiInstagramBaseUrl.trimEnd('/')}/oauth/access_token")
-          .post(shortBody)
-          .build()
-
-      val shortResp = executeJson(shortReq)
-      val shortJson =
-        when (shortResp) {
-          is InstagramApiResult.Success -> shortResp.data
-          is InstagramApiResult.Failure -> return@withContext shortResp
-        }
-
-      val shortToken = shortJson.optString("access_token", "")
-      val shortUserId = shortJson.optString("user_id", "")
-      if (shortToken.isBlank()) {
-        return@withContext InstagramApiResult.Failure(
-          code = InstagramErrorCode.API_ERROR,
-          message = "Instagram token response missing access_token",
-        )
-      }
-
-      // 2) Exchange short-lived token for 60-day long-lived token
-      val exchangeUrl =
-        "${graphInstagramBaseUrl.trimEnd('/')}/access_token".toHttpUrl().newBuilder()
-          .addQueryParameter("grant_type", "ig_exchange_token")
-          .addQueryParameter("client_secret", config.appSecret)
-          .addQueryParameter("access_token", shortToken)
-          .build()
-
-      val longResp = executeJson(Request.Builder().url(exchangeUrl).get().build())
-      val (finalToken, expiresInSec) =
-        when (longResp) {
-          is InstagramApiResult.Success -> {
-            val lt = longResp.data.optString("access_token", "").ifBlank { shortToken }
-            val exp = longResp.data.optLong("expires_in", SIXTY_DAYS_SEC)
-            lt to exp
-          }
-          is InstagramApiResult.Failure -> return@withContext longResp
-        }
-
-      // 3) Fetch user profile & verify account type
-      val meUrl =
+      val url =
         "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/me".toHttpUrl().newBuilder()
-          .addQueryParameter("fields", "user_id,username,account_type")
-          .addQueryParameter("access_token", finalToken)
+          .addQueryParameter("fields", "user_id,username")
           .build()
 
-      val meResp = executeJson(Request.Builder().url(meUrl).get().build())
-      val meJson =
-        when (meResp) {
-          is InstagramApiResult.Success -> meResp.data
-          is InstagramApiResult.Failure -> return@withContext meResp
+      val req =
+        Request.Builder()
+          .url(url)
+          .header("Authorization", "Bearer $token")
+          .get()
+          .build()
+
+      when (val resp = executeJson(req, returnExactError = true)) {
+        is InstagramApiResult.Success -> {
+          val json = resp.data
+          val uid = json.optString("user_id", "").ifBlank { json.optString("id", "") }
+          val uname = json.optString("username", "")
+          val acctType = json.optString("account_type", "")
+          InstagramApiResult.Success(
+            InstagramProfileInfo(
+              userId = uid,
+              username = uname,
+              accountType = acctType,
+            ),
+          )
         }
+        is InstagramApiResult.Failure -> resp
+      }
+    }
 
-      val userId = meJson.optString("user_id", "").ifBlank { meJson.optString("id", shortUserId) }
-      val username = meJson.optString("username", "")
-      val accountType = meJson.optString("account_type", "")
-      val now = clockMs()
-      val session =
-        InstagramAuthSession(
-          accessToken = finalToken,
-          userId = userId,
-          username = username,
-          accountType = accountType,
-          expiresAtEpochMs = now + expiresInSec * 1000L,
-          connectedAtEpochMs = now,
-        )
-
-      if (accountType.equals("PERSONAL", ignoreCase = true)) {
+  /**
+   * Test Cloudinary unsigned upload by sending a tiny generated 16x16 JPEG to
+   * `POST https://api.cloudinary.com/v1_1/<cloud_name>/image/upload`.
+   */
+  suspend fun testCloudinaryUpload(
+    cloudName: String,
+    uploadPreset: String,
+    cacheDir: File,
+  ): InstagramApiResult<String> =
+    withContext(Dispatchers.IO) {
+      val cleanCloud = cloudName.trim()
+      val cleanPreset = uploadPreset.trim()
+      if (cleanCloud.isBlank() || cleanPreset.isBlank()) {
         return@withContext InstagramApiResult.Failure(
-          code = InstagramErrorCode.NOT_PROFESSIONAL_ACCOUNT,
-          message =
-            "Instagram publishing requires a Professional (Business or Creator) account. Switch free in Instagram Settings.",
+          code = InstagramErrorCode.MISSING_CLOUDINARY_CONFIG,
+          message = "Enter Cloudinary Cloud Name and Unsigned Upload Preset first",
         )
       }
 
-      InstagramApiResult.Success(session)
+      val tmpFile = File(cacheDir, "cloudinary_ping_${System.nanoTime()}.jpg")
+      return@withContext try {
+        val tinyBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply {
+          eraseColor(android.graphics.Color.WHITE)
+        }
+        try {
+          FileOutputStream(tmpFile).use { out ->
+            tinyBmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+          }
+        } finally {
+          tinyBmp.recycle()
+        }
+
+        uploadToCloudinary(
+          cloudName = cleanCloud,
+          uploadPreset = cleanPreset,
+          imageFile = tmpFile,
+          returnExactError = true,
+        )
+      } finally {
+        runCatching { tmpFile.delete() }
+      }
     }
 
-  suspend fun refreshSessionIfNeeded(session: InstagramAuthSession): InstagramApiResult<InstagramAuthSession> =
+  /**
+   * Refreshes an active long-lived token if it is older than 24 h and younger than 60 days.
+   */
+  suspend fun refreshTokenIfNeeded(
+    settings: InstagramSettings,
+  ): InstagramApiResult<InstagramSettings> =
     withContext(Dispatchers.IO) {
       val now = clockMs()
-      if (session.isExpired(now)) {
+      if (settings.instagramAccessToken.isBlank()) {
+        return@withContext InstagramApiResult.Failure(
+          code = InstagramErrorCode.MISSING_INSTAGRAM_CONFIG,
+          message = "Configure Instagram User ID and Access Token in Options",
+        )
+      }
+      if (settings.isExpired(now)) {
         return@withContext InstagramApiResult.Failure(
           code = InstagramErrorCode.TOKEN_EXPIRED,
-          message = "Instagram session expired — reconnect your account in Options",
+          message = TOKEN_EXPIRED_USER_MESSAGE,
         )
       }
-      if (!session.needsRefresh(now)) {
-        return@withContext InstagramApiResult.Success(session)
+      if (!settings.shouldRefreshToken(now)) {
+        return@withContext InstagramApiResult.Success(settings)
       }
 
       val refreshUrl =
         "${graphInstagramBaseUrl.trimEnd('/')}/refresh_access_token".toHttpUrl().newBuilder()
           .addQueryParameter("grant_type", "ig_refresh_token")
-          .addQueryParameter("access_token", session.accessToken)
+          .addQueryParameter("access_token", settings.instagramAccessToken)
           .build()
 
       when (val resp = executeJson(Request.Builder().url(refreshUrl).get().build())) {
         is InstagramApiResult.Success -> {
-          val nextToken = resp.data.optString("access_token", session.accessToken)
-          val expiresIn = resp.data.optLong("expires_in", SIXTY_DAYS_SEC)
+          val refreshedToken = resp.data.optString("access_token", "").ifBlank { settings.instagramAccessToken }
+          val expiresInSec = resp.data.optLong("expires_in", SIXTY_DAYS_SEC).coerceAtLeast(60L)
+          val refreshedAt = clockMs()
           InstagramApiResult.Success(
-            session.copy(
-              accessToken = nextToken,
-              expiresAtEpochMs = clockMs() + expiresIn * 1000L,
+            settings.copy(
+              instagramAccessToken = refreshedToken,
+              tokenAddedAtEpochMs = refreshedAt,
+              tokenExpiresAtEpochMs = refreshedAt + expiresInSec * 1000L,
             ),
           )
         }
         is InstagramApiResult.Failure -> {
           if (resp.code == InstagramErrorCode.TOKEN_EXPIRED) resp
-          else InstagramApiResult.Success(session)
+          else InstagramApiResult.Success(settings)
         }
       }
     }
 
-  suspend fun uploadImageToHttpsHost(imageFile: File): InstagramApiResult<String> =
+  suspend fun uploadToCloudinary(
+    cloudName: String,
+    uploadPreset: String,
+    imageFile: File,
+    returnExactError: Boolean = false,
+  ): InstagramApiResult<String> =
     withContext(Dispatchers.IO) {
+      val cleanCloud = cloudName.trim()
+      val cleanPreset = uploadPreset.trim()
+      if (cleanCloud.isBlank() || cleanPreset.isBlank()) {
+        return@withContext InstagramApiResult.Failure(
+          code = InstagramErrorCode.MISSING_CLOUDINARY_CONFIG,
+          message = "Configure Cloudinary Cloud Name & Unsigned Upload Preset in Options",
+        )
+      }
       if (!imageFile.exists() || !imageFile.isFile || imageFile.length() == 0L) {
         return@withContext InstagramApiResult.Failure(
           code = InstagramErrorCode.API_ERROR,
-          message = "Processed photo file is missing",
+          message = "Prepared upload JPEG is missing",
         )
       }
 
-      if (config.hasCloudinaryHost) {
-        val url =
-          "${cloudinaryBaseUrl.trimEnd('/')}/v1_1/${config.cloudinaryCloudName}/image/upload"
-        val body =
-          MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("upload_preset", config.cloudinaryUploadPreset)
-            .addFormDataPart(
-              "file",
-              imageFile.name,
-              imageFile.asRequestBody("image/jpeg".toMediaType()),
-            )
-            .build()
-        val req = Request.Builder().url(url).post(body).build()
-        return@withContext when (val res = executeJson(req)) {
-          is InstagramApiResult.Success -> {
-            val secureUrl = res.data.optString("secure_url", "").ifBlank { res.data.optString("url", "") }
-            if (secureUrl.startsWith("https://", ignoreCase = true)) {
-              InstagramApiResult.Success(secureUrl)
-            } else {
-              InstagramApiResult.Failure(
-                code = InstagramErrorCode.API_ERROR,
-                message = "Image host did not return a valid HTTPS URL",
-              )
-            }
-          }
-          is InstagramApiResult.Failure -> res
-        }
-      }
+      val url = "${cloudinaryBaseUrl.trimEnd('/')}/v1_1/$cleanCloud/image/upload"
+      val body =
+        MultipartBody.Builder()
+          .setType(MultipartBody.FORM)
+          .addFormDataPart("upload_preset", cleanPreset)
+          .addFormDataPart(
+            "file",
+            imageFile.name,
+            imageFile.asRequestBody("image/jpeg".toMediaType()),
+          )
+          .build()
 
-      if (config.hasImgbbHost) {
-        val body =
-          MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("key", config.imgbbApiKey)
-            .addFormDataPart("expiration", "600")
-            .addFormDataPart(
-              "image",
-              imageFile.name,
-              imageFile.asRequestBody("image/jpeg".toMediaType()),
+      when (val res = executeJson(Request.Builder().url(url).post(body).build(), returnExactError = returnExactError)) {
+        is InstagramApiResult.Success -> {
+          val secureUrl = res.data.optString("secure_url", "").ifBlank { res.data.optString("url", "") }
+          if (secureUrl.startsWith("https://", ignoreCase = true)) {
+            InstagramApiResult.Success(secureUrl)
+          } else {
+            InstagramApiResult.Failure(
+              code = InstagramErrorCode.IMAGE_URL_UNREACHABLE,
+              message = "Cloudinary did not return a valid HTTPS image URL",
             )
-            .build()
-        val req = Request.Builder().url(imgbbUploadUrl).post(body).build()
-        return@withContext when (val res = executeJson(req)) {
-          is InstagramApiResult.Success -> {
-            val dataObj = res.data.optJSONObject("data")
-            val secureUrl =
-              dataObj?.optString("url", "")?.ifBlank { dataObj.optString("display_url", "") }.orEmpty()
-            if (secureUrl.startsWith("https://", ignoreCase = true)) {
-              InstagramApiResult.Success(secureUrl)
-            } else {
-              InstagramApiResult.Failure(
-                code = InstagramErrorCode.API_ERROR,
-                message = "Image host did not return a valid HTTPS URL",
-              )
-            }
           }
-          is InstagramApiResult.Failure -> res
         }
+        is InstagramApiResult.Failure -> res
       }
-
-      InstagramApiResult.Failure(
-        code = InstagramErrorCode.MISSING_IMAGE_HOST,
-        message =
-          "Configure Cloudinary (CLOUDINARY_CLOUD_NAME & CLOUDINARY_UPLOAD_PRESET) or IMGBB_API_KEY in Secrets to publish photos via Meta Graph API",
-      )
     }
 
   suspend fun publishImage(
-    session: InstagramAuthSession,
-    imageFile: File,
+    settings: InstagramSettings,
+    preparedUploadFile: File,
     target: InstagramShareTarget,
-    caption: String? = null,
-    pollIntervalMs: Long = 1_000L,
-    maxPollAttempts: Int = 20,
+    captionOverride: String? = null,
+    pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+    maxPollAttempts: Int = DEFAULT_MAX_POLL_ATTEMPTS,
     onProgress: (String) -> Unit = {},
   ): InstagramApiResult<PublishedMediaOutcome> =
     withContext(Dispatchers.IO) {
-      val refreshedRes = refreshSessionIfNeeded(session)
-      val activeSession =
+      if (!settings.hasInstagramCredentials) {
+        return@withContext InstagramApiResult.Failure(
+          code = InstagramErrorCode.MISSING_INSTAGRAM_CONFIG,
+          message = "Enter Instagram User ID and Access Token in Options",
+        )
+      }
+      if (!settings.hasCloudinaryCredentials) {
+        return@withContext InstagramApiResult.Failure(
+          code = InstagramErrorCode.MISSING_CLOUDINARY_CONFIG,
+          message = "Enter Cloudinary Cloud Name and Upload Preset in Options",
+        )
+      }
+
+      val refreshedRes = refreshTokenIfNeeded(settings)
+      val active =
         when (refreshedRes) {
           is InstagramApiResult.Success -> refreshedRes.data
           is InstagramApiResult.Failure -> return@withContext refreshedRes
         }
 
-      if (!activeSession.isProfessionalAccount && activeSession.accountType.equals("PERSONAL", ignoreCase = true)) {
-        return@withContext InstagramApiResult.Failure(
-          code = InstagramErrorCode.NOT_PROFESSIONAL_ACCOUNT,
-          message = "Instagram Graph API requires a Business or Creator account",
-        )
-      }
-
-      onProgress("Uploading photo to HTTPS host")
-      val imageUrl =
-        when (val uploadRes = uploadImageToHttpsHost(imageFile)) {
+      onProgress("Uploading photo to Cloudinary")
+      val secureUrl =
+        when (
+          val uploadRes =
+            uploadToCloudinary(
+              cloudName = active.cloudinaryCloudName,
+              uploadPreset = active.cloudinaryUploadPreset,
+              imageFile = preparedUploadFile,
+            )
+        ) {
           is InstagramApiResult.Success -> uploadRes.data
           is InstagramApiResult.Failure -> return@withContext uploadRes
         }
 
+      val effectiveCaption = captionOverride?.trim()?.takeIf { it.isNotEmpty() } ?: active.defaultCaption.trim()
+
       onProgress("Creating Instagram media container")
       val containerForm =
         FormBody.Builder().apply {
-          add("image_url", imageUrl)
-          add("access_token", activeSession.accessToken)
+          add("image_url", secureUrl)
           when (target) {
             InstagramShareTarget.STORY -> add("media_type", "STORIES")
             InstagramShareTarget.FEED -> {
-              if (!caption.isNullOrBlank()) {
-                add("caption", caption.trim())
+              if (effectiveCaption.isNotBlank()) {
+                add("caption", effectiveCaption)
               }
             }
           }
         }.build()
 
-      val createUrl = "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/${activeSession.userId}/media"
-      val createResp = executeJson(Request.Builder().url(createUrl).post(containerForm).build())
+      val createUrl = "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/${active.instagramUserId}/media"
+      val createReq =
+        Request.Builder()
+          .url(createUrl)
+          .header("Authorization", "Bearer ${active.instagramAccessToken}")
+          .post(containerForm)
+          .build()
+
+      val createResp = executeJson(createReq)
       val creationId =
         when (createResp) {
           is InstagramApiResult.Success -> createResp.data.optString("id", "")
@@ -373,44 +309,50 @@ class InstagramGraphApiClient(
       if (creationId.isBlank()) {
         return@withContext InstagramApiResult.Failure(
           code = InstagramErrorCode.MEDIA_CONTAINER_FAILED,
-          message = "Instagram did not return a media container ID",
+          message = "Instagram did not return a container ID",
         )
       }
 
-      onProgress("Waiting for Instagram processing")
-      val readyResult =
+      onProgress("Processing on Instagram")
+      val pollResult =
         waitForContainerReady(
           creationId = creationId,
-          accessToken = activeSession.accessToken,
+          accessToken = active.instagramAccessToken,
           pollIntervalMs = pollIntervalMs,
           maxAttempts = maxPollAttempts,
         )
-      if (readyResult is InstagramApiResult.Failure) {
-        return@withContext readyResult
+      if (pollResult is InstagramApiResult.Failure) {
+        return@withContext pollResult
       }
 
       onProgress("Publishing to Instagram")
       val publishBody =
         FormBody.Builder()
           .add("creation_id", creationId)
-          .add("access_token", activeSession.accessToken)
           .build()
-      val publishUrl = "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/${activeSession.userId}/media_publish"
-      val publishResp = executeJson(Request.Builder().url(publishUrl).post(publishBody).build())
 
-      when (publishResp) {
+      val publishUrl =
+        "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/${active.instagramUserId}/media_publish"
+      val publishReq =
+        Request.Builder()
+          .url(publishUrl)
+          .header("Authorization", "Bearer ${active.instagramAccessToken}")
+          .post(publishBody)
+          .build()
+
+      when (val publishResp = executeJson(publishReq)) {
         is InstagramApiResult.Success -> {
           val mediaId = publishResp.data.optString("id", "")
           if (mediaId.isBlank()) {
             InstagramApiResult.Failure(
               code = InstagramErrorCode.API_ERROR,
-              message = "Instagram publish response missing media ID",
+              message = "Instagram did not return a published media ID",
             )
           } else {
             InstagramApiResult.Success(
               PublishedMediaOutcome(
                 mediaId = mediaId,
-                updatedSession = activeSession,
+                updatedSettings = active,
               ),
             )
           }
@@ -428,27 +370,33 @@ class InstagramGraphApiClient(
     val statusUrl =
       "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/$creationId".toHttpUrl().newBuilder()
         .addQueryParameter("fields", "status_code,status")
-        .addQueryParameter("access_token", accessToken)
         .build()
 
     for (attempt in 0 until maxAttempts) {
-      val resp = executeJson(Request.Builder().url(statusUrl).get().build())
-      when (resp) {
+      val req =
+        Request.Builder()
+          .url(statusUrl)
+          .header("Authorization", "Bearer $accessToken")
+          .get()
+          .build()
+      when (val resp = executeJson(req)) {
         is InstagramApiResult.Success -> {
           val statusCode = resp.data.optString("status_code", "").uppercase()
           when (statusCode) {
             "FINISHED", "PUBLISHED" -> return InstagramApiResult.Success(Unit)
             "ERROR", "EXPIRED" -> {
               val detail = resp.data.optString("status", statusCode)
+              val isUrlErr =
+                detail.contains("url", ignoreCase = true) ||
+                  detail.contains("fetch", ignoreCase = true) ||
+                  detail.contains("download", ignoreCase = true) ||
+                  detail.contains("uri", ignoreCase = true)
               return InstagramApiResult.Failure(
-                code = InstagramErrorCode.MEDIA_CONTAINER_FAILED,
-                message = "Instagram media processing failed: $detail",
+                code = if (isUrlErr) InstagramErrorCode.IMAGE_URL_UNREACHABLE else InstagramErrorCode.MEDIA_CONTAINER_FAILED,
+                message =
+                  if (isUrlErr) "Image URL not reachable by Instagram ($detail)"
+                  else "Instagram media processing failed: $detail",
               )
-            }
-            "IN_PROGRESS", "" -> {
-              if (attempt < maxAttempts - 1) {
-                delay(pollIntervalMs)
-              }
             }
             else -> {
               if (attempt < maxAttempts - 1) {
@@ -463,11 +411,14 @@ class InstagramGraphApiClient(
 
     return InstagramApiResult.Failure(
       code = InstagramErrorCode.MEDIA_CONTAINER_FAILED,
-      message = "Instagram media container timed out while processing",
+      message = "Instagram container processing timed out (60s)",
     )
   }
 
-  private fun executeJson(request: Request): InstagramApiResult<JSONObject> {
+  private fun executeJson(
+    request: Request,
+    returnExactError: Boolean = false,
+  ): InstagramApiResult<JSONObject> {
     return try {
       httpClient.newCall(request).execute().use { response ->
         val rawBody = response.body?.string().orEmpty()
@@ -484,25 +435,42 @@ class InstagramGraphApiClient(
             ?: parsed?.optString("error_message", "")?.ifBlank { parsed.optString("error_description", "") }
             ?: rawBody.ifBlank { "HTTP ${response.code}" }
 
+        val msgLower = apiMsg.lowercase()
         val mappedCode =
           when {
             apiCode == 190 || response.code == 401 -> InstagramErrorCode.TOKEN_EXPIRED
-            apiCode == 10 || apiCode == 200 || response.code == 403 -> InstagramErrorCode.MISSING_PERMISSIONS
+            apiCode == 4 || apiCode == 17 || apiCode == 32 || apiCode == 613 || response.code == 429 ->
+              InstagramErrorCode.RATE_LIMIT
+            apiCode == 10 || apiCode == 200 || response.code == 403 ->
+              InstagramErrorCode.MISSING_PERMISSIONS
+            apiCode == 9004 ||
+              msgLower.contains("image_url") ||
+              msgLower.contains("media uri") ||
+              msgLower.contains("could not be fetched") ||
+              msgLower.contains("url is not reachable") ->
+              InstagramErrorCode.IMAGE_URL_UNREACHABLE
             else -> InstagramErrorCode.API_ERROR
           }
 
-        val friendlyMessage =
-          when (mappedCode) {
-            InstagramErrorCode.TOKEN_EXPIRED ->
-              "Instagram session expired or revoked — reconnect in Options"
-            InstagramErrorCode.MISSING_PERMISSIONS ->
-              "Missing Instagram publish permission — reconnect and grant publishing access"
-            else -> apiMsg.ifBlank { "Instagram API error (${response.code})" }
+        val message =
+          if (returnExactError && mappedCode != InstagramErrorCode.TOKEN_EXPIRED) {
+            apiMsg
+          } else {
+            when (mappedCode) {
+              InstagramErrorCode.TOKEN_EXPIRED -> TOKEN_EXPIRED_USER_MESSAGE
+              InstagramErrorCode.MISSING_PERMISSIONS ->
+                "Missing permission: grant Instagram publishing permissions ($apiMsg)"
+              InstagramErrorCode.RATE_LIMIT ->
+                "Instagram rate limit reached ($apiMsg). Try again later."
+              InstagramErrorCode.IMAGE_URL_UNREACHABLE ->
+                "Image URL not reachable by Instagram ($apiMsg)"
+              else -> apiMsg.ifBlank { "Instagram API error (HTTP ${response.code})" }
+            }
           }
 
         InstagramApiResult.Failure(
           code = mappedCode,
-          message = friendlyMessage,
+          message = message,
           httpStatus = response.code,
           apiErrorCode = apiCode,
         )
@@ -510,31 +478,26 @@ class InstagramGraphApiClient(
     } catch (e: IOException) {
       InstagramApiResult.Failure(
         code = InstagramErrorCode.NETWORK_ERROR,
-        message = "Network error communicating with Instagram: ${e.message ?: "offline"}",
+        message = "Network error: ${e.message ?: "connection failed"}",
       )
     } catch (e: Exception) {
       InstagramApiResult.Failure(
         code = InstagramErrorCode.API_ERROR,
-        message = e.message ?: "Unexpected Instagram API error",
+        message = e.message ?: "Unexpected API error",
       )
     }
   }
 
-  data class PublishedMediaOutcome(
-    val mediaId: String,
-    val updatedSession: InstagramAuthSession,
-  )
-
   companion object {
-    const val GRAPH_API_VERSION = "v22.0"
-    const val OAUTH_SCOPES = "instagram_business_basic,instagram_business_content_publish"
+    const val GRAPH_API_VERSION = "v26.0"
+    const val TOKEN_EXPIRED_USER_MESSAGE =
+      "Token expired: generate a new one from the Meta dashboard"
+    const val DEFAULT_POLL_INTERVAL_MS = 2_000L
+    const val DEFAULT_MAX_POLL_ATTEMPTS = 30 // 30 * 2s = 60s timeout
     private const val SIXTY_DAYS_SEC = 5_184_000L
 
-    private const val DEFAULT_AUTHORIZE_URL = "https://www.instagram.com/oauth/authorize"
-    private const val DEFAULT_API_INSTAGRAM_BASE_URL = "https://api.instagram.com"
     private const val DEFAULT_GRAPH_INSTAGRAM_BASE_URL = "https://graph.instagram.com"
     private const val DEFAULT_CLOUDINARY_BASE_URL = "https://api.cloudinary.com"
-    private const val DEFAULT_IMGBB_UPLOAD_URL = "https://api.imgbb.com/1/upload"
 
     fun defaultOkHttpClient(): OkHttpClient =
       OkHttpClient.Builder()

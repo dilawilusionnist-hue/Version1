@@ -66,10 +66,12 @@ import com.example.ui.theme.SilverText
 @Composable
 fun HomeScreen(
   onlineModeEnabled: Boolean = false,
+  showGuideIcon: Boolean = true,
   onToggleOnlineMode: (Boolean) -> Unit = {},
   onPerformanceClick: () -> Unit,
   onOptionsClick: () -> Unit,
   onOpenAssetGallery: () -> Unit,
+  onOpenGuide: () -> Unit = {},
 ) {
   Box(
     modifier =
@@ -95,6 +97,31 @@ fun HomeScreen(
         .statusBarsPadding()
         .navigationBarsPadding(),
   ) {
+    if (showGuideIcon) {
+      Surface(
+        shape = CircleShape,
+        color = ObsidianCardElevated.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+        modifier =
+          Modifier
+            .align(Alignment.TopEnd)
+            .padding(top = 12.dp, end = 16.dp)
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onOpenGuide)
+            .testTag("home_guide_button"),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Text(
+            text = "?",
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            color = ChampagneGold,
+          )
+        }
+      }
+    }
+
     BoxWithConstraints(
       modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
       contentAlignment = Alignment.Center,

@@ -127,6 +127,18 @@ class MagicRepository(private val context: Context) {
   val instagramProfileLink: Flow<String> =
     context.dataStore.data.map { prefs -> prefs[KEY_INSTAGRAM_PROFILE_LINK] ?: "" }
 
+  val showHomeGuideIcon: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_SHOW_HOME_GUIDE_ICON] ?: true }
+
+  val protectGuideWithPasscode: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_PROTECT_GUIDE_PASSCODE] ?: false }
+
+  val guideDontShowAgain: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_GUIDE_DONT_SHOW_AGAIN] ?: false }
+
+  val guideLanguageCode: Flow<String?> =
+    context.dataStore.data.map { prefs -> prefs[KEY_GUIDE_LANGUAGE] }
+
   init {
     refreshGallerySync()
   }
@@ -160,6 +172,23 @@ class MagicRepository(private val context: Context) {
   suspend fun setInstagramProfileLink(rawLink: String) {
     val cleaned = rawLink.trim()
     context.dataStore.edit { prefs -> prefs[KEY_INSTAGRAM_PROFILE_LINK] = cleaned }
+  }
+
+  suspend fun setShowHomeGuideIcon(show: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_SHOW_HOME_GUIDE_ICON] = show }
+  }
+
+  suspend fun setProtectGuideWithPasscode(protect: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_PROTECT_GUIDE_PASSCODE] = protect }
+  }
+
+  suspend fun setGuideDontShowAgain(dontShow: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_GUIDE_DONT_SHOW_AGAIN] = dontShow }
+  }
+
+  suspend fun setGuideLanguageCode(code: String) {
+    val normalized = if (code.equals("ar", ignoreCase = true)) "ar" else "en"
+    context.dataStore.edit { prefs -> prefs[KEY_GUIDE_LANGUAGE] = normalized }
   }
 
   suspend fun refreshGallery() = withContext(Dispatchers.IO) { refreshGallerySync() }
@@ -643,6 +672,10 @@ class MagicRepository(private val context: Context) {
     private val KEY_ONLINE_MODE_ENABLED = booleanPreferencesKey("online_mode_enabled")
     private val KEY_INSTAGRAM_TARGET = stringPreferencesKey("instagram_share_target")
     private val KEY_INSTAGRAM_PROFILE_LINK = stringPreferencesKey("instagram_profile_link")
+    private val KEY_SHOW_HOME_GUIDE_ICON = booleanPreferencesKey("show_home_guide_icon")
+    private val KEY_PROTECT_GUIDE_PASSCODE = booleanPreferencesKey("protect_guide_passcode")
+    private val KEY_GUIDE_DONT_SHOW_AGAIN = booleanPreferencesKey("guide_dont_show_again")
+    private val KEY_GUIDE_LANGUAGE = stringPreferencesKey("guide_language_code")
 
     internal fun formatGalleryFileName(timestampMillis: Long): String {
       val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)

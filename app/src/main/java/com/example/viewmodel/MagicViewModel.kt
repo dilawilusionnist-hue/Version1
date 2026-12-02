@@ -5,16 +5,20 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.ExistingWorkPolicy
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.InstagramShareTarget
 import com.example.data.MagicRepository
+import com.example.guide.GuideLanguage
 import com.example.instagram.InstagramApiResult
-import com.example.instagram.InstagramAuthSession
-import com.example.instagram.InstagramErrorCode
+import com.example.instagram.InstagramConnectionTestResult
 import com.example.instagram.InstagramGraphApiClient
-import com.example.instagram.InstagramOAuthConfig
 import com.example.instagram.InstagramPublishState
+import com.example.instagram.InstagramPublishWorker
+import com.example.instagram.InstagramSettings
 import com.example.instagram.SecureInstagramTokenStore
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
@@ -32,11 +36,14 @@ import com.example.model.ProcessingProgressStage
 import com.example.ui.screens.CapturedCameraPayload
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -47,6 +54,8 @@ sealed interface AppDestination {
   data class Performance(val stage: PerformanceStage) : AppDestination
 
   data object Options : AppDestination
+
+  data class Guide(val isAutoLaunch: Boolean = false) : AppDestination
 
   data class Gallery(
     val fromPerformance: Boolean = false,
@@ -111,8 +120,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   private val repository = MagicRepository(application.applicationContext)
   private val instagramTokenStore = SecureInstagramTokenStore(application.applicationContext)
-  private val instagramConfig = InstagramOAuthConfig()
-  private val instagramApi = InstagramGraphApiClient(config = instagramConfig)
+  private val instagramApi = InstagramGraphApiClient()
 
   private val _destination = MutableStateFlow<AppDestination>(AppDestination.Home)
   val destination: StateFlow<AppDestination> = _destination.asStateFlow()
@@ -182,28 +190,54 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       initialValue = "",
     )
 
-  val instagramAuthSession: StateFlow<InstagramAuthSession?> =
-    instagramTokenStore.sessionFlow.stateIn(
+  val showHomeGuideIcon: StateFlow<Boolean> =
+    repository.showHomeGuideIcon.stateIn(
       scope = viewModelScope,
       started = SharingStarted.Eagerly,
-      initialValue = null,
+      initialValue = true,
     )
 
-  private val _instagramAuthInProgress = MutableStateFlow(false)
-  val instagramAuthInProgress: StateFlow<Boolean> = _instagramAuthInProgress.asStateFlow()
+  val protectGuideWithPasscode: StateFlow<Boolean> =
+    repository.protectGuideWithPasscode.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = false,
+    )
 
-  private val _pendingInstagramOAuthUri = MutableStateFlow<Uri?>(null)
-  val pendingInstagramOAuthUri: StateFlow<Uri?> = _pendingInstagramOAuthUri.asStateFlow()
+  val guideDontShowAgain: StateFlow<Boolean> =
+    repository.guideDontShowAgain.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = false,
+    )
+
+  val guideLanguage: StateFlow<GuideLanguage> =
+    repository.guideLanguageCode
+      .map { GuideLanguage.fromCode(it) }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = GuideLanguage.defaultForDevice(),
+      )
+
+  val instagramSettings: StateFlow<InstagramSettings> = instagramTokenStore.settingsFlow
+
+  private val _instagramTestResult =
+    MutableStateFlow<InstagramConnectionTestResult>(InstagramConnectionTestResult.Idle)
+  val instagramTestResult: StateFlow<InstagramConnectionTestResult> =
+    _instagramTestResult.asStateFlow()
+
+  private val _cloudinaryTestResult =
+    MutableStateFlow<InstagramConnectionTestResult>(InstagramConnectionTestResult.Idle)
+  val cloudinaryTestResult: StateFlow<InstagramConnectionTestResult> =
+    _cloudinaryTestResult.asStateFlow()
 
   private val _instagramPublishState =
     MutableStateFlow<InstagramPublishState>(InstagramPublishState.Idle)
   val instagramPublishState: StateFlow<InstagramPublishState> = _instagramPublishState.asStateFlow()
 
-  val isInstagramOAuthConfigured: Boolean
-    get() = instagramConfig.isOAuthConfigured
-
-  val isInstagramImageHostConfigured: Boolean
-    get() = instagramConfig.isImageHostConfigured
+  private val _showGuidePasscodePrompt = MutableStateFlow(false)
+  val showGuidePasscodePrompt: StateFlow<Boolean> = _showGuidePasscodePrompt.asStateFlow()
 
   private val _pinDigits = MutableStateFlow("")
   val pinDigits: StateFlow<String> = _pinDigits.asStateFlow()
@@ -232,6 +266,8 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   private var isProcessingReveal = false
   private var didStartupPreload = false
   private var lastSourceFromGallery = false
+  private var workObserverJob: Job? = null
+  private var guideReturnDestination: AppDestination = AppDestination.Home
 
   val shouldInterceptVolumeDown: Boolean
     get() {
@@ -246,11 +282,20 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     didStartupPreload = true
     val appCtx = getApplication<Application>()
     CardAssetLoader.preloadAllInBackground(appCtx)
+    InstagramPublishWorker.ensureNotificationChannel(appCtx)
     viewModelScope.launch(Dispatchers.IO) {
       runCatching { OpenCvInitializer.ensureLoaded() }
       runCatching { MediaPipeHandSegmenter.warmUp(appCtx) }
       if (BuildConfig.DEBUG) {
         _assetValidationSummary.value = CardAssetValidator.validateAllInDebug(appCtx)
+      }
+    }
+    // Open Introduction guide once automatically on first launch unless "Don't show again" was checked
+    viewModelScope.launch {
+      val dontShow = repository.guideDontShowAgain.first()
+      if (!dontShow && _destination.value is AppDestination.Home) {
+        guideReturnDestination = AppDestination.Home
+        _destination.value = AppDestination.Guide(isAutoLaunch = true)
       }
     }
   }
@@ -279,76 +324,144 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch { repository.setInstagramProfileLink(link) }
   }
 
-  fun beginInstagramOAuthConnect() {
-    if (!instagramConfig.isOAuthConfigured) {
-      _statusBanner.value =
-        "Set INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET in Secrets to sign in with Instagram"
-      return
+  fun setShowHomeGuideIcon(show: Boolean) {
+    viewModelScope.launch { repository.setShowHomeGuideIcon(show) }
+  }
+
+  fun setProtectGuideWithPasscode(protect: Boolean) {
+    viewModelScope.launch { repository.setProtectGuideWithPasscode(protect) }
+  }
+
+  fun setGuideDontShowAgain(dontShow: Boolean) {
+    viewModelScope.launch { repository.setGuideDontShowAgain(dontShow) }
+  }
+
+  fun setGuideLanguage(lang: GuideLanguage) {
+    viewModelScope.launch { repository.setGuideLanguageCode(lang.code) }
+  }
+
+  fun openGuide(fromOptions: Boolean = false) {
+    guideReturnDestination = if (fromOptions) AppDestination.Options else AppDestination.Home
+    if (protectGuideWithPasscode.value) {
+      _showGuidePasscodePrompt.value = true
+    } else {
+      _destination.value = AppDestination.Guide(isAutoLaunch = false)
     }
+  }
+
+  fun onGuidePasscodeUnlocked() {
+    _showGuidePasscodePrompt.value = false
+    _destination.value = AppDestination.Guide(isAutoLaunch = false)
+  }
+
+  fun dismissGuidePasscodePrompt() {
+    _showGuidePasscodePrompt.value = false
+  }
+
+  fun closeGuide() {
+    _destination.value = guideReturnDestination
+  }
+
+  fun saveInstagramPublishingSettings(
+    instagramUserId: String,
+    instagramAccessToken: String,
+    cloudinaryCloudName: String,
+    cloudinaryUploadPreset: String,
+    defaultCaption: String,
+  ) {
+    instagramTokenStore.saveSettings(
+      instagramUserId = instagramUserId,
+      instagramAccessToken = instagramAccessToken,
+      cloudinaryCloudName = cloudinaryCloudName,
+      cloudinaryUploadPreset = cloudinaryUploadPreset,
+      defaultCaption = defaultCaption,
+    )
+  }
+
+  fun testInstagramConnection(
+    userIdDraft: String,
+    tokenDraft: String,
+    cloudDraft: String,
+    presetDraft: String,
+    captionDraft: String,
+  ) {
+    val saved =
+      instagramTokenStore.saveSettings(
+        instagramUserId = userIdDraft,
+        instagramAccessToken = tokenDraft,
+        cloudinaryCloudName = cloudDraft,
+        cloudinaryUploadPreset = presetDraft,
+        defaultCaption = captionDraft,
+      )
+    _instagramTestResult.value = InstagramConnectionTestResult.Testing
     viewModelScope.launch {
-      val state = instagramTokenStore.createAndStoreOAuthState()
-      val uri = instagramApi.buildAuthorizeUri(state)
-      if (uri != null) {
-        _instagramAuthInProgress.value = true
-        _pendingInstagramOAuthUri.value = uri
-      } else {
-        _statusBanner.value = "Could not build Instagram authorization URL"
+      when (val res = instagramApi.testInstagramConnection(saved.instagramAccessToken)) {
+        is InstagramApiResult.Success -> {
+          val info = res.data
+          val acctType = info.accountType.ifBlank { "Instagram" }
+          val displayUser = info.username.ifBlank { info.userId }
+          instagramTokenStore.updateVerifiedProfile(
+            userId = info.userId,
+            username = info.username,
+            accountType = acctType,
+          )
+          if (instagramProfileLink.value.isBlank() && info.username.isNotBlank()) {
+            repository.setInstagramProfileLink("@${info.username}")
+          }
+          val msg = "@$displayUser - $acctType"
+          _instagramTestResult.value = InstagramConnectionTestResult.Success(msg)
+          _statusBanner.value = "Instagram connected: @$displayUser"
+        }
+        is InstagramApiResult.Failure -> {
+          _instagramTestResult.value = InstagramConnectionTestResult.Failure(res.message)
+          _statusBanner.value = res.message
+        }
       }
     }
   }
 
-  fun consumePendingInstagramOAuthUri() {
-    _pendingInstagramOAuthUri.value = null
-  }
-
-  fun handleInstagramOAuthCallback(callbackUri: Uri) {
-    val scheme = callbackUri.scheme.orEmpty()
-    val host = callbackUri.host.orEmpty()
-    val expectedUri = Uri.parse(instagramConfig.redirectUri)
-    if (!scheme.equals(expectedUri.scheme, ignoreCase = true) ||
-      (expectedUri.host != null && !host.equals(expectedUri.host, ignoreCase = true))
-    ) {
-      return
-    }
-
+  fun testCloudinaryUpload(
+    userIdDraft: String,
+    tokenDraft: String,
+    cloudDraft: String,
+    presetDraft: String,
+    captionDraft: String,
+  ) {
+    val saved =
+      instagramTokenStore.saveSettings(
+        instagramUserId = userIdDraft,
+        instagramAccessToken = tokenDraft,
+        cloudinaryCloudName = cloudDraft,
+        cloudinaryUploadPreset = presetDraft,
+        defaultCaption = captionDraft,
+      )
+    _cloudinaryTestResult.value = InstagramConnectionTestResult.Testing
     viewModelScope.launch {
-      _instagramAuthInProgress.value = true
-      try {
-        val expectedState = instagramTokenStore.consumePendingOAuthState()
-        val parsed = instagramApi.parseOAuthCallback(callbackUri, expectedState)
-        if (parsed.code == null) {
-          _statusBanner.value = parsed.errorMessage ?: "Instagram connection failed"
-          return@launch
+      val res =
+        instagramApi.testCloudinaryUpload(
+          cloudName = saved.cloudinaryCloudName,
+          uploadPreset = saved.cloudinaryUploadPreset,
+          cacheDir = getApplication<Application>().cacheDir,
+        )
+      when (res) {
+        is InstagramApiResult.Success -> {
+          _cloudinaryTestResult.value = InstagramConnectionTestResult.Success("OK — upload succeeded")
+          _statusBanner.value = "Cloudinary test: OK"
         }
-
-        when (val result = instagramApi.exchangeCodeForSession(parsed.code)) {
-          is InstagramApiResult.Success -> {
-            val saved = instagramTokenStore.saveSession(result.data)
-            if (saved) {
-              if (instagramProfileLink.value.isBlank() && result.data.username.isNotBlank()) {
-                repository.setInstagramProfileLink("@${result.data.username}")
-              }
-              _statusBanner.value = "Connected Instagram: @${result.data.username}"
-            } else {
-              _statusBanner.value = "Could not securely store Instagram session"
-            }
-          }
-          is InstagramApiResult.Failure -> {
-            _statusBanner.value = result.message
-          }
+        is InstagramApiResult.Failure -> {
+          _cloudinaryTestResult.value = InstagramConnectionTestResult.Failure(res.message)
+          _statusBanner.value = res.message
         }
-      } finally {
-        _instagramAuthInProgress.value = false
       }
     }
   }
 
-  fun disconnectInstagram() {
-    viewModelScope.launch {
-      instagramTokenStore.clearSession()
-      _instagramPublishState.value = InstagramPublishState.Idle
-      _statusBanner.value = "Disconnected Instagram account"
-    }
+  fun clearInstagramCredentials() {
+    instagramTokenStore.clearAll()
+    _instagramTestResult.value = InstagramConnectionTestResult.Idle
+    _cloudinaryTestResult.value = InstagramConnectionTestResult.Idle
+    _instagramPublishState.value = InstagramPublishState.Idle
+    _statusBanner.value = "Cleared Instagram publishing settings"
   }
 
   fun openPerformance() {
@@ -452,6 +565,8 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun openOptions() {
     _statusBanner.value = null
+    _instagramTestResult.value = InstagramConnectionTestResult.Idle
+    _cloudinaryTestResult.value = InstagramConnectionTestResult.Idle
     _destination.value = AppDestination.Options
   }
 
@@ -590,7 +705,6 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           isProcessingReveal = false
         }
       } else {
-        // Pre-decode card bitmap right away on background thread
         CardAssetLoader.preDecodeCardAsync(getApplication(), parsedCard)
         viewModelScope.launch {
           isProcessingReveal = true
@@ -620,10 +734,8 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             launchAutoSaveToGallery(finalPhoto)
           }
 
-          // When Online Mode is active, immediately publish silently in the background
-          // while ALWAYS displaying the clean AfterUnlockBackground first.
           if (finalPhoto != null && onlineModeEnabled.value) {
-            publishPhotoToInstagramInBackground(finalPhoto)
+            enqueueInstagramPublish(finalPhoto)
           }
 
           _destination.value =
@@ -636,8 +748,6 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             _destination.value =
               AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
           } else {
-            // Strict reveal rule: ALWAYS show the configured AfterUnlockBackground after PIN unlock
-            // (in both Offline and Online modes) until the user taps the screen to reveal Result.
             _destination.value =
               AppDestination.Performance(
                 PerformanceStage.AfterUnlockBackground(commitResult.photo, commitResult.timings),
@@ -657,83 +767,137 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun triggerManualInstagramPublish(photo: GalleryPhoto) {
-    publishPhotoToInstagramInBackground(photo)
+    enqueueInstagramPublish(photo)
   }
 
-  private fun publishPhotoToInstagramInBackground(photo: GalleryPhoto) {
-    if (_instagramPublishState.value is InstagramPublishState.Publishing) return
-    viewModelScope.launch {
-      val session = instagramTokenStore.getSession()
-      if (session == null) {
-        _instagramPublishState.value =
-          InstagramPublishState.Failed(
-            message = "Instagram not connected — connect your account in Options",
-            authExpired = true,
-            missingConfig = !instagramConfig.isOAuthConfigured,
-          )
-        return@launch
-      }
-      if (session.isExpired()) {
-        _instagramPublishState.value =
-          InstagramPublishState.Failed(
-            message = "Instagram session expired — reconnect in Options",
-            authExpired = true,
-          )
-        return@launch
-      }
-      if (!instagramConfig.isImageHostConfigured) {
-        _instagramPublishState.value =
-          InstagramPublishState.Failed(
-            message = "Configure Cloudinary or ImgBB image host in Secrets to publish photos",
-            missingConfig = true,
-          )
-        return@launch
-      }
-
-      val target = instagramShareTarget.value
-      _instagramPublishState.value = InstagramPublishState.Publishing("Preparing Instagram upload")
-      val result =
-        instagramApi.publishImage(
-          session = session,
-          imageFile = File(photo.filePath),
-          target = target,
-          onProgress = { step ->
-            _instagramPublishState.value = InstagramPublishState.Publishing(step)
-          },
+  private fun enqueueInstagramPublish(photo: GalleryPhoto) {
+    val settings = instagramTokenStore.getSettings()
+    if (!settings.hasInstagramCredentials) {
+      _instagramPublishState.value =
+        InstagramPublishState.Failed(
+          message = "Enter Instagram User ID & Token in Options",
+          missingConfig = true,
         )
+      return
+    }
+    if (!settings.hasCloudinaryCredentials) {
+      _instagramPublishState.value =
+        InstagramPublishState.Failed(
+          message = "Enter Cloudinary Cloud Name & Preset in Options",
+          missingConfig = true,
+        )
+      return
+    }
+    if (settings.isExpired()) {
+      _instagramPublishState.value =
+        InstagramPublishState.Failed(
+          message = InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE,
+          authExpired = true,
+        )
+      return
+    }
 
-      when (result) {
-        is InstagramApiResult.Success -> {
-          instagramTokenStore.saveSession(result.data.updatedSession)
-          _instagramPublishState.value =
-            InstagramPublishState.Published(
-              mediaId = result.data.mediaId,
-              target = target,
-              username = result.data.updatedSession.username,
-            )
-          _statusBanner.value = "Published to @${result.data.updatedSession.username}"
-        }
-        is InstagramApiResult.Failure -> {
-          if (result.code == InstagramErrorCode.TOKEN_EXPIRED) {
-            instagramTokenStore.clearSession()
+    val target = instagramShareTarget.value
+    val request =
+      InstagramPublishWorker.buildWorkRequest(
+        imagePath = photo.filePath,
+        target = target,
+      )
+    val wm = WorkManager.getInstance(getApplication())
+    wm.enqueueUniqueWork(
+      "mindprint_ig_publish_${photo.id}",
+      ExistingWorkPolicy.REPLACE,
+      request,
+    )
+    _instagramPublishState.value = InstagramPublishState.Publishing("Queued for Instagram")
+
+    workObserverJob?.cancel()
+    workObserverJob =
+      viewModelScope.launch {
+        wm.getWorkInfoByIdFlow(request.id).collect { info ->
+          if (info == null) return@collect
+          when (info.state) {
+            WorkInfo.State.ENQUEUED -> {
+              _instagramPublishState.value =
+                InstagramPublishState.Publishing("Waiting for network…")
+            }
+            WorkInfo.State.RUNNING -> {
+              val step =
+                info.progress.getString(InstagramPublishWorker.KEY_PROGRESS_STEP)
+                  ?: "Publishing to Instagram…"
+              _instagramPublishState.value = InstagramPublishState.Publishing(step)
+            }
+            WorkInfo.State.SUCCEEDED -> {
+              val mediaId = info.outputData.getString(InstagramPublishWorker.KEY_MEDIA_ID).orEmpty()
+              val uname = info.outputData.getString(InstagramPublishWorker.KEY_USERNAME).orEmpty()
+              _instagramPublishState.value =
+                InstagramPublishState.Published(
+                  mediaId = mediaId,
+                  target = target,
+                  username = uname,
+                )
+              _statusBanner.value =
+                if (uname.isNotBlank()) "Published to @$uname" else "Published to Instagram"
+              // Refresh settings state in case worker refreshed token
+              instagramTokenStore.saveSettings(
+                instagramUserId = instagramTokenStore.getSettings().instagramUserId,
+                instagramAccessToken = instagramTokenStore.getSettings().instagramAccessToken,
+                cloudinaryCloudName = instagramTokenStore.getSettings().cloudinaryCloudName,
+                cloudinaryUploadPreset = instagramTokenStore.getSettings().cloudinaryUploadPreset,
+                defaultCaption = instagramTokenStore.getSettings().defaultCaption,
+              )
+            }
+            WorkInfo.State.FAILED,
+            WorkInfo.State.CANCELLED -> {
+              val err =
+                info.outputData.getString(InstagramPublishWorker.KEY_ERROR_MESSAGE)
+                  ?: "Instagram publish failed"
+              val expired = info.outputData.getBoolean(InstagramPublishWorker.KEY_AUTH_EXPIRED, false)
+              val missing = info.outputData.getBoolean(InstagramPublishWorker.KEY_MISSING_CONFIG, false)
+              _instagramPublishState.value =
+                InstagramPublishState.Failed(
+                  message = err,
+                  authExpired = expired,
+                  missingConfig = missing,
+                )
+              _statusBanner.value = err
+            }
+            WorkInfo.State.BLOCKED -> {
+              _instagramPublishState.value = InstagramPublishState.Publishing("Waiting to publish…")
+            }
           }
-          _instagramPublishState.value =
-            InstagramPublishState.Failed(
-              message = result.message,
-              authExpired =
-                result.code == InstagramErrorCode.TOKEN_EXPIRED ||
-                  result.code == InstagramErrorCode.MISSING_PERMISSIONS,
-              missingConfig =
-                result.code == InstagramErrorCode.MISSING_IMAGE_HOST ||
-                  result.code == InstagramErrorCode.MISSING_OAUTH_CREDENTIALS,
-            )
         }
+      }
+  }
+
+  fun preparePhotoForSharing(
+    photo: GalleryPhoto,
+    onReady: (Uri) -> Unit,
+  ) {
+    viewModelScope.launch {
+      if (!repository.hasAlreadySavedToGallery(photo.id)) {
+        val outcome =
+          repository.savePhotoToDevicePictures(
+            photoId = photo.id,
+            filePath = photo.filePath,
+            timestampMillis = photo.timestampMillis,
+          )
+        if (outcome.success && !outcome.alreadySaved) {
+          _statusBanner.value = getApplication<Application>().getString(R.string.saved_to_gallery)
+        } else if (outcome.requiresStoragePermission) {
+          _pendingLegacyGallerySavePhoto.value = photo
+        } else if (!outcome.success && outcome.errorMessage != null) {
+          _statusBanner.value = outcome.errorMessage
+        }
+      }
+      val uri = runCatching { repository.getShareableUri(photo.filePath) }.getOrNull()
+      if (uri != null) {
+        onReady(uri)
+      } else {
+        _statusBanner.value = "Could not share photo"
       }
     }
   }
-
-  fun getShareablePhotoUri(filePath: String): Uri? =
-    runCatching { repository.getShareableUri(filePath) }.getOrNull()
 
   fun showStatusMessage(message: String) {
     _statusBanner.value = message
@@ -782,29 +946,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun saveAndSharePhoto(photo: GalleryPhoto, onShareReady: (Uri) -> Unit) {
-    viewModelScope.launch {
-      if (!repository.hasAlreadySavedToGallery(photo.id)) {
-        val outcome =
-          repository.savePhotoToDevicePictures(
-            photoId = photo.id,
-            filePath = photo.filePath,
-            timestampMillis = photo.timestampMillis,
-          )
-        if (outcome.success && !outcome.alreadySaved) {
-          _statusBanner.value = getApplication<Application>().getString(R.string.saved_to_gallery)
-        } else if (outcome.requiresStoragePermission) {
-          _pendingLegacyGallerySavePhoto.value = photo
-        } else if (!outcome.success && outcome.errorMessage != null) {
-          _statusBanner.value = outcome.errorMessage
-        }
-      }
-      val uri = runCatching { repository.getShareableUri(photo.filePath) }.getOrNull()
-      if (uri != null) {
-        onShareReady(uri)
-      } else {
-        _statusBanner.value = "Could not share photo"
-      }
-    }
+    preparePhotoForSharing(photo, onShareReady)
   }
 
   fun exportDebugPipelineImages() {

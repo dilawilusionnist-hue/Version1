@@ -31,20 +31,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wallpaper
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,16 +78,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.InstagramShareTarget
-import com.example.instagram.InstagramAuthSession
+import com.example.instagram.InstagramConnectionTestResult
+import com.example.instagram.InstagramGraphApiClient
+import com.example.instagram.InstagramSettings
 import com.example.model.GalleryPhoto
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonSuit
@@ -93,6 +103,9 @@ import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianCardElevated
 import com.example.ui.theme.SilverText
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun OptionsScreen(
@@ -103,14 +116,18 @@ fun OptionsScreen(
   autoCaptureEnabled: Boolean,
   autoSaveToGallery: Boolean,
   onlineModeEnabled: Boolean = false,
+  showHomeGuideIcon: Boolean = true,
+  protectGuideWithPasscode: Boolean = false,
   instagramShareTarget: InstagramShareTarget = InstagramShareTarget.FEED,
   instagramProfileLink: String = "",
-  instagramSession: InstagramAuthSession? = null,
-  instagramAuthInProgress: Boolean = false,
-  isInstagramOAuthConfigured: Boolean = false,
-  isInstagramImageHostConfigured: Boolean = false,
+  instagramSettings: InstagramSettings = InstagramSettings(),
+  instagramTestResult: InstagramConnectionTestResult = InstagramConnectionTestResult.Idle,
+  cloudinaryTestResult: InstagramConnectionTestResult = InstagramConnectionTestResult.Idle,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
+  onOpenGuide: () -> Unit = {},
+  onToggleShowHomeGuideIcon: (Boolean) -> Unit = {},
+  onToggleProtectGuideWithPasscode: (Boolean) -> Unit = {},
   onPickLockBackground: (android.net.Uri) -> Unit,
   onResetLockBackground: () -> Unit,
   onPickAfterUnlockBackground: (android.net.Uri) -> Unit = {},
@@ -120,10 +137,30 @@ fun OptionsScreen(
   onToggleAutoCapture: (Boolean) -> Unit,
   onToggleAutoSaveToGallery: (Boolean) -> Unit,
   onToggleOnlineMode: (Boolean) -> Unit = {},
+  onSaveInstagramSettings: (
+    instagramUserId: String,
+    instagramAccessToken: String,
+    cloudinaryCloudName: String,
+    cloudinaryUploadPreset: String,
+    defaultCaption: String,
+  ) -> Unit = { _, _, _, _, _ -> },
+  onTestInstagram: (
+    instagramUserId: String,
+    instagramAccessToken: String,
+    cloudinaryCloudName: String,
+    cloudinaryUploadPreset: String,
+    defaultCaption: String,
+  ) -> Unit = { _, _, _, _, _ -> },
+  onTestCloudinary: (
+    instagramUserId: String,
+    instagramAccessToken: String,
+    cloudinaryCloudName: String,
+    cloudinaryUploadPreset: String,
+    defaultCaption: String,
+  ) -> Unit = { _, _, _, _, _ -> },
+  onClearInstagramCredentials: () -> Unit = {},
   onSelectInstagramTarget: (InstagramShareTarget) -> Unit = {},
   onUpdateInstagramProfileLink: (String) -> Unit = {},
-  onConnectInstagram: () -> Unit = {},
-  onDisconnectInstagram: () -> Unit = {},
   onOpenInstagramProfile: (String) -> Unit = {},
   onResetLastPerformancePhoto: () -> Unit,
   onBack: () -> Unit,
@@ -155,9 +192,40 @@ fun OptionsScreen(
       if (uris.isNotEmpty()) onAddGalleryPhotos(uris)
     }
 
-  var igLinkDraft by remember(instagramProfileLink) { mutableStateOf(instagramProfileLink) }
+  val clipboard = LocalClipboardManager.current
 
+  var igUserIdDraft by remember(instagramSettings.instagramUserId) {
+    mutableStateOf(instagramSettings.instagramUserId)
+  }
+  var igTokenDraft by remember(instagramSettings.instagramAccessToken) {
+    mutableStateOf(instagramSettings.instagramAccessToken)
+  }
+  var cloudNameDraft by remember(instagramSettings.cloudinaryCloudName) {
+    mutableStateOf(instagramSettings.cloudinaryCloudName)
+  }
+  var cloudPresetDraft by remember(instagramSettings.cloudinaryUploadPreset) {
+    mutableStateOf(instagramSettings.cloudinaryUploadPreset)
+  }
+  var captionDraft by remember(instagramSettings.defaultCaption) {
+    mutableStateOf(instagramSettings.defaultCaption)
+  }
+  var tokenVisible by remember { mutableStateOf(false) }
+
+  var igLinkDraft by remember(instagramProfileLink) { mutableStateOf(instagramProfileLink) }
   var showSecretGuide by remember { mutableStateOf(false) }
+
+  val fieldColors =
+    OutlinedTextFieldDefaults.colors(
+      focusedTextColor = SilverText,
+      unfocusedTextColor = SilverText,
+      focusedBorderColor = ChampagneGold,
+      unfocusedBorderColor = ObsidianBorder,
+      focusedContainerColor = ObsidianCardElevated,
+      unfocusedContainerColor = ObsidianCardElevated,
+      cursorColor = ChampagneGold,
+      focusedLabelColor = ChampagneGold,
+      unfocusedLabelColor = MutedText,
+    )
 
   Box(
     modifier =
@@ -204,6 +272,129 @@ fun OptionsScreen(
           modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth(),
           verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+          // 0. Introduction / How to use guide (AT TOP of Settings)
+          Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = ObsidianCard,
+            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+          ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+              Button(
+                onClick = onOpenGuide,
+                colors =
+                  ButtonDefaults.buttonColors(
+                    containerColor = ChampagneGold,
+                    contentColor = ObsidianBg,
+                  ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp).testTag("options_guide_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                  contentDescription = null,
+                  modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = stringResource(R.string.option_guide_button_title),
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 15.sp,
+                )
+              }
+
+              Spacer(modifier = Modifier.height(6.dp))
+              Text(
+                text = stringResource(R.string.option_guide_button_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MutedText,
+              )
+
+              Spacer(modifier = Modifier.height(14.dp))
+              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.6f))
+              Spacer(modifier = Modifier.height(12.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                  Text(
+                    text = stringResource(R.string.option_show_home_guide_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = SilverText,
+                  )
+                  Spacer(modifier = Modifier.height(2.dp))
+                  Text(
+                    text = stringResource(R.string.option_show_home_guide_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedText,
+                  )
+                }
+                Switch(
+                  checked = showHomeGuideIcon,
+                  onCheckedChange = onToggleShowHomeGuideIcon,
+                  colors =
+                    SwitchDefaults.colors(
+                      checkedThumbColor = ObsidianBg,
+                      checkedTrackColor = ChampagneGold,
+                      uncheckedThumbColor = SilverText,
+                      uncheckedTrackColor = ObsidianCardElevated,
+                      uncheckedBorderColor = ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_show_home_guide_switch"),
+                )
+              }
+
+              Spacer(modifier = Modifier.height(12.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = ChampagneGold,
+                    modifier = Modifier.size(18.dp),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Column {
+                    Text(
+                      text = stringResource(R.string.option_protect_guide_title),
+                      style = MaterialTheme.typography.titleSmall,
+                      color = SilverText,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = stringResource(R.string.option_protect_guide_desc),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MutedText,
+                    )
+                  }
+                }
+                Switch(
+                  checked = protectGuideWithPasscode,
+                  onCheckedChange = onToggleProtectGuideWithPasscode,
+                  colors =
+                    SwitchDefaults.colors(
+                      checkedThumbColor = ObsidianBg,
+                      checkedTrackColor = ChampagneGold,
+                      uncheckedThumbColor = SilverText,
+                      uncheckedTrackColor = ObsidianCardElevated,
+                      uncheckedBorderColor = ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_protect_guide_switch"),
+                )
+              }
+            }
+          }
+
           // 1. Unlock screen background image & After unlock background image
           Surface(
             shape = RoundedCornerShape(22.dp),
@@ -480,7 +671,7 @@ fun OptionsScreen(
             }
           }
 
-          // 2b. Auto Capture, Auto-Save & Official Instagram Auto-Publish
+          // 3. Camera Capture & Gallery Auto-Save toggles
           Surface(
             shape = RoundedCornerShape(22.dp),
             color = ObsidianCard,
@@ -580,9 +771,78 @@ fun OptionsScreen(
                   modifier = Modifier.testTag("options_auto_save_switch"),
                 )
               }
+            }
+          }
 
-              Spacer(modifier = Modifier.height(14.dp))
-              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.6f))
+          // 4. Instagram publishing (in-app EncryptedSharedPreferences settings + Test buttons)
+          Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = ObsidianCard,
+            border = BorderStroke(1.dp, ObsidianBorder),
+          ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+              val isConfigured = instagramSettings.isConfigured && !instagramSettings.isExpired()
+              val isVerified = instagramSettings.verifiedUsername.isNotBlank() && isConfigured
+              val green = Color(0xFF22C55E)
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = stringResource(R.string.option_instagram_section_title),
+                  style = MaterialTheme.typography.titleMedium,
+                  color = SilverText,
+                )
+
+                Surface(
+                  shape = RoundedCornerShape(50),
+                  color =
+                    if (isVerified) green.copy(alpha = 0.16f)
+                    else ObsidianCardElevated,
+                  border =
+                    BorderStroke(
+                      1.dp,
+                      if (isVerified) green.copy(alpha = 0.7f) else ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_instagram_status_chip"),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (isVerified) Icons.Rounded.CheckCircle else Icons.Rounded.Public,
+                      contentDescription = "Instagram configuration status",
+                      tint = if (isVerified) green else MutedText,
+                      modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                      text =
+                        when {
+                          isVerified ->
+                            stringResource(
+                              R.string.instagram_chip_connected,
+                              instagramSettings.verifiedUsername,
+                            )
+                          isConfigured ->
+                            stringResource(
+                              R.string.instagram_chip_connected,
+                              instagramSettings.instagramUserId,
+                            )
+                          else -> stringResource(R.string.instagram_chip_not_configured)
+                        },
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      color = if (isConfigured) green else MutedText,
+                    )
+                  }
+                }
+              }
+
               Spacer(modifier = Modifier.height(14.dp))
 
               Row(
@@ -597,7 +857,7 @@ fun OptionsScreen(
                   Icon(
                     imageVector = Icons.Rounded.Public,
                     contentDescription = null,
-                    tint = if (onlineModeEnabled) Color(0xFF22C55E) else ChampagneGold,
+                    tint = if (onlineModeEnabled) green else ChampagneGold,
                     modifier = Modifier.size(20.dp),
                   )
                   Spacer(modifier = Modifier.width(10.dp))
@@ -621,7 +881,7 @@ fun OptionsScreen(
                   colors =
                     SwitchDefaults.colors(
                       checkedThumbColor = ObsidianBg,
-                      checkedTrackColor = Color(0xFF22C55E),
+                      checkedTrackColor = green,
                       uncheckedThumbColor = SilverText,
                       uncheckedTrackColor = ObsidianCardElevated,
                       uncheckedBorderColor = ObsidianBorder,
@@ -630,257 +890,414 @@ fun OptionsScreen(
                 )
               }
 
-              // Real Instagram OAuth Account Status & Controls
-              val isConnected = instagramSession != null && !instagramSession.isExpired()
-              val isExpired = instagramSession != null && instagramSession.isExpired()
-              val statusColor =
-                when {
-                  isConnected -> Color(0xFF22C55E)
-                  isExpired -> CrimsonSuit
-                  else -> MutedText
+              Spacer(modifier = Modifier.height(14.dp))
+
+              fun persistDrafts(
+                userId: String = igUserIdDraft,
+                token: String = igTokenDraft,
+                cloud: String = cloudNameDraft,
+                preset: String = cloudPresetDraft,
+                caption: String = captionDraft,
+              ) {
+                onSaveInstagramSettings(userId, token, cloud, preset, caption)
+              }
+
+              OutlinedTextField(
+                value = igUserIdDraft,
+                onValueChange = { v ->
+                  igUserIdDraft = v
+                  persistDrafts(userId = v)
+                },
+                label = { Text(stringResource(R.string.option_ig_user_id_label), fontSize = 12.sp) },
+                singleLine = true,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("options_ig_user_id_input"),
+              )
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              OutlinedTextField(
+                value = igTokenDraft,
+                onValueChange = { v ->
+                  igTokenDraft = v
+                  persistDrafts(token = v)
+                },
+                label = { Text(stringResource(R.string.option_ig_access_token_label), fontSize = 12.sp) },
+                singleLine = true,
+                visualTransformation =
+                  if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = { tokenVisible = !tokenVisible },
+                      modifier = Modifier.size(44.dp).testTag("options_ig_token_visibility_button"),
+                    ) {
+                      Icon(
+                        imageVector =
+                          if (tokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (tokenVisible) "Hide token" else "Show token",
+                        tint = MutedText,
+                      )
+                    }
+                    IconButton(
+                      onClick = {
+                        val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                        if (pasted.isNotEmpty()) {
+                          igTokenDraft = pasted
+                          persistDrafts(token = pasted)
+                        }
+                      },
+                      modifier = Modifier.size(44.dp).testTag("options_ig_token_paste_button"),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.ContentPaste,
+                        contentDescription = "Paste token",
+                        tint = ChampagneGold,
+                      )
+                    }
+                  }
+                },
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("options_ig_token_input"),
+              )
+
+              // Token expiry & < 7 days warning readout
+              val expiryMs = instagramSettings.effectiveExpiresAtEpochMs
+              if (instagramSettings.instagramAccessToken.isNotBlank() && expiryMs > 0L) {
+                val now = System.currentTimeMillis()
+                val expired = instagramSettings.isExpired(now)
+                val warnSoon = instagramSettings.isExpiringSoon(now)
+                val daysLeft = instagramSettings.daysRemaining(now)
+                val formattedDate =
+                  remember(expiryMs) {
+                    SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(expiryMs))
+                  }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  modifier = Modifier.fillMaxWidth().testTag("options_ig_token_expiry_text"),
+                ) {
+                  if (expired || warnSoon) {
+                    Icon(
+                      imageVector = Icons.Rounded.WarningAmber,
+                      contentDescription = null,
+                      tint = if (expired) CrimsonSuit else ChampagneGold,
+                      modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                  }
+                  Text(
+                    text =
+                      when {
+                        expired -> InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE
+                        warnSoon -> "Token expires on $formattedDate ($daysLeft day(s) left — renew soon)"
+                        else -> "Token expires on $formattedDate ($daysLeft days remaining)"
+                      },
+                    style = MaterialTheme.typography.labelSmall,
+                    color =
+                      when {
+                        expired -> CrimsonSuit
+                        warnSoon -> ChampagneGold
+                        else -> MutedText
+                      },
+                  )
+                }
+              }
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              OutlinedTextField(
+                value = cloudNameDraft,
+                onValueChange = { v ->
+                  cloudNameDraft = v
+                  persistDrafts(cloud = v)
+                },
+                label = { Text(stringResource(R.string.option_cloudinary_cloud_label), fontSize = 12.sp) },
+                singleLine = true,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("options_cloudinary_cloud_input"),
+              )
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              OutlinedTextField(
+                value = cloudPresetDraft,
+                onValueChange = { v ->
+                  cloudPresetDraft = v
+                  persistDrafts(preset = v)
+                },
+                label = { Text(stringResource(R.string.option_cloudinary_preset_label), fontSize = 12.sp) },
+                singleLine = true,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("options_cloudinary_preset_input"),
+              )
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              OutlinedTextField(
+                value = captionDraft,
+                onValueChange = { v ->
+                  captionDraft = v
+                  persistDrafts(caption = v)
+                },
+                label = { Text(stringResource(R.string.option_ig_caption_label), fontSize = 12.sp) },
+                maxLines = 2,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("options_ig_caption_input"),
+              )
+
+              Spacer(modifier = Modifier.height(12.dp))
+
+              // Test Instagram & Test Cloudinary buttons
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Button(
+                  onClick = {
+                    onTestInstagram(
+                      igUserIdDraft,
+                      igTokenDraft,
+                      cloudNameDraft,
+                      cloudPresetDraft,
+                      captionDraft,
+                    )
+                  },
+                  enabled = instagramTestResult !is InstagramConnectionTestResult.Testing,
+                  colors =
+                    ButtonDefaults.buttonColors(
+                      containerColor = ChampagneGold,
+                      contentColor = ObsidianBg,
+                    ),
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.weight(1f).height(48.dp).testTag("options_test_instagram_button"),
+                ) {
+                  if (instagramTestResult is InstagramConnectionTestResult.Testing) {
+                    CircularProgressIndicator(
+                      color = ObsidianBg,
+                      strokeWidth = 2.dp,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  } else {
+                    Text(
+                      text = stringResource(R.string.action_test_instagram),
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                    )
+                  }
                 }
 
-              Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = ObsidianCardElevated,
-                border =
-                  BorderStroke(
-                    1.dp,
-                    if (isConnected) Color(0xFF22C55E).copy(alpha = 0.55f) else ObsidianBorder,
-                  ),
-                modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                OutlinedButton(
+                  onClick = {
+                    onTestCloudinary(
+                      igUserIdDraft,
+                      igTokenDraft,
+                      cloudNameDraft,
+                      cloudPresetDraft,
+                      captionDraft,
+                    )
+                  },
+                  enabled = cloudinaryTestResult !is InstagramConnectionTestResult.Testing,
+                  border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.7f)),
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.weight(1f).height(48.dp).testTag("options_test_cloudinary_button"),
+                ) {
+                  if (cloudinaryTestResult is InstagramConnectionTestResult.Testing) {
+                    CircularProgressIndicator(
+                      color = ChampagneGold,
+                      strokeWidth = 2.dp,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  } else {
+                    Text(
+                      text = stringResource(R.string.action_test_cloudinary),
+                      color = ChampagneGold,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                    )
+                  }
+                }
+              }
+
+              // Inline test result feedback
+              if (instagramTestResult !is InstagramConnectionTestResult.Idle &&
+                instagramTestResult !is InstagramConnectionTestResult.Testing
               ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                  Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                      imageVector = if (isConnected) Icons.Rounded.CheckCircle else Icons.Rounded.Public,
-                      contentDescription = "Instagram account status",
-                      tint = statusColor,
-                      modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                      text =
-                        when {
-                          isConnected ->
-                            stringResource(
-                              R.string.instagram_status_connected,
-                              instagramSession.username.ifBlank { instagramSession.userId },
-                              instagramSession.accountType.ifBlank { "Professional" },
-                            )
-                          isExpired -> stringResource(R.string.instagram_status_expired)
-                          else -> stringResource(R.string.instagram_status_disconnected)
-                        },
-                      style = MaterialTheme.typography.bodySmall,
-                      color = if (isConnected || isExpired) SilverText else MutedText,
-                      fontWeight = if (isConnected) FontWeight.SemiBold else FontWeight.Normal,
-                      modifier = Modifier.testTag("options_instagram_status_text"),
-                    )
+                val ok = instagramTestResult is InstagramConnectionTestResult.Success
+                val msg =
+                  when (instagramTestResult) {
+                    is InstagramConnectionTestResult.Success -> instagramTestResult.message
+                    is InstagramConnectionTestResult.Failure -> instagramTestResult.message
+                    else -> ""
                   }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                  text = "Instagram: $msg",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (ok) green else CrimsonSuit,
+                  modifier = Modifier.testTag("options_test_instagram_result"),
+                )
+              }
 
-                  if (!isInstagramOAuthConfigured || !isInstagramImageHostConfigured) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    val missingParts = buildList {
-                      if (!isInstagramOAuthConfigured) add("INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET")
-                      if (!isInstagramImageHostConfigured) add("Cloudinary or ImgBB image host")
-                    }
-                    Text(
-                      text = "Setup needed in Secrets: ${missingParts.joinToString(" + ")}",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = ChampagneGold.copy(alpha = 0.9f),
-                    )
+              if (cloudinaryTestResult !is InstagramConnectionTestResult.Idle &&
+                cloudinaryTestResult !is InstagramConnectionTestResult.Testing
+              ) {
+                val ok = cloudinaryTestResult is InstagramConnectionTestResult.Success
+                val msg =
+                  when (cloudinaryTestResult) {
+                    is InstagramConnectionTestResult.Success -> cloudinaryTestResult.message
+                    is InstagramConnectionTestResult.Failure -> cloudinaryTestResult.message
+                    else -> ""
                   }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                  text = "Cloudinary: $msg",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (ok) green else CrimsonSuit,
+                  modifier = Modifier.testTag("options_test_cloudinary_result"),
+                )
+              }
 
-                  Spacer(modifier = Modifier.height(10.dp))
+              if (igUserIdDraft.isNotBlank() ||
+                igTokenDraft.isNotBlank() ||
+                cloudNameDraft.isNotBlank() ||
+                cloudPresetDraft.isNotBlank()
+              ) {
+                Spacer(modifier = Modifier.height(8.dp))
+                TextButton(
+                  onClick = onClearInstagramCredentials,
+                  modifier = Modifier.height(44.dp).testTag("options_clear_instagram_button"),
+                ) {
+                  Text(
+                    text = stringResource(R.string.option_instagram_clear),
+                    color = CrimsonSuit,
+                    fontSize = 12.sp,
+                  )
+                }
+              }
 
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  ) {
-                    Button(
-                      onClick = onConnectInstagram,
-                      enabled = !instagramAuthInProgress,
-                      colors =
-                        ButtonDefaults.buttonColors(
-                          containerColor = ChampagneGold,
-                          contentColor = ObsidianBg,
+              Spacer(modifier = Modifier.height(10.dp))
+              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.6f))
+              Spacer(modifier = Modifier.height(12.dp))
+
+              // Feed / Story destination selector
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                listOf(
+                  InstagramShareTarget.FEED to stringResource(R.string.instagram_target_feed),
+                  InstagramShareTarget.STORY to stringResource(R.string.instagram_target_story),
+                ).forEach { (target, label) ->
+                  val selected = instagramShareTarget == target
+                  val shape = RoundedCornerShape(12.dp)
+                  Surface(
+                    shape = shape,
+                    color =
+                      if (selected) green.copy(alpha = 0.16f)
+                      else ObsidianCardElevated,
+                    border =
+                      BorderStroke(
+                        1.dp,
+                        if (selected) green else ObsidianBorder,
+                      ),
+                    modifier =
+                      Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(shape)
+                        .clickable { onSelectInstagramTarget(target) }
+                        .testTag(
+                          if (target == InstagramShareTarget.FEED) "options_ig_target_feed"
+                          else "options_ig_target_story",
                         ),
-                      shape = RoundedCornerShape(12.dp),
-                      modifier =
-                        Modifier
-                          .weight(1f)
-                          .height(48.dp)
-                          .testTag("options_instagram_oauth_button"),
-                    ) {
-                      if (instagramAuthInProgress) {
-                        CircularProgressIndicator(
-                          color = ObsidianBg,
-                          strokeWidth = 2.dp,
-                          modifier = Modifier.size(18.dp),
-                        )
-                      } else {
-                        Text(
-                          text =
-                            if (isConnected || isExpired) stringResource(R.string.option_instagram_reconnect)
-                            else stringResource(R.string.option_instagram_connect),
-                          fontWeight = FontWeight.SemiBold,
-                        )
-                      }
-                    }
-
-                    if (instagramSession != null) {
-                      OutlinedButton(
-                        onClick = onDisconnectInstagram,
-                        border = BorderStroke(1.dp, CrimsonSuit.copy(alpha = 0.65f)),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier =
-                          Modifier
-                            .height(48.dp)
-                            .testTag("options_instagram_disconnect_button"),
-                      ) {
-                        Icon(
-                          imageVector = Icons.Rounded.LinkOff,
-                          contentDescription = stringResource(R.string.option_instagram_disconnect),
-                          tint = CrimsonSuit,
-                          modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                          text = stringResource(R.string.option_instagram_disconnect),
-                          color = CrimsonSuit,
-                        )
-                      }
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Text(
+                        text = label,
+                        color = if (selected) green else SilverText,
+                        style = MaterialTheme.typography.labelLarge,
+                      )
                     }
                   }
                 }
               }
 
-              Column(modifier = Modifier.fillMaxWidth().padding(top = 14.dp)) {
-                Text(
-                  text = stringResource(R.string.option_instagram_link_label),
-                  style = MaterialTheme.typography.labelMedium,
-                  color = ChampagneGold,
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                  OutlinedTextField(
-                    value = igLinkDraft,
-                    onValueChange = { updated ->
-                      igLinkDraft = updated
-                      onUpdateInstagramProfileLink(updated)
-                    },
-                    placeholder = {
-                      Text(
-                        text = stringResource(R.string.option_instagram_link_hint),
-                        fontSize = 12.sp,
-                        color = MutedText.copy(alpha = 0.7f),
-                      )
-                    },
-                    leadingIcon = {
-                      Icon(
-                        imageVector = Icons.Rounded.Link,
-                        contentDescription = null,
-                        tint = ChampagneGold,
-                        modifier = Modifier.size(18.dp),
-                      )
-                    },
-                    singleLine = true,
-                    colors =
-                      OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = SilverText,
-                        unfocusedTextColor = SilverText,
-                        focusedBorderColor = ChampagneGold,
-                        unfocusedBorderColor = ObsidianBorder,
-                        focusedContainerColor = ObsidianCardElevated,
-                        unfocusedContainerColor = ObsidianCardElevated,
-                        cursorColor = ChampagneGold,
-                      ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier =
-                      Modifier
-                        .weight(1f)
-                        .testTag("options_instagram_link_input"),
-                  )
-                  OutlinedButton(
-                    onClick = {
-                      onUpdateInstagramProfileLink(igLinkDraft)
-                      onOpenInstagramProfile(igLinkDraft)
-                    },
-                    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier =
-                      Modifier
-                        .height(52.dp)
-                        .testTag("options_instagram_connect_button"),
-                  ) {
-                    Icon(
-                      imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                      contentDescription = stringResource(R.string.option_instagram_open_profile),
-                      tint = ChampagneGold,
-                      modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
+              Spacer(modifier = Modifier.height(14.dp))
+
+              // Profile link quick open
+              Text(
+                text = stringResource(R.string.option_instagram_link_label),
+                style = MaterialTheme.typography.labelMedium,
+                color = ChampagneGold,
+              )
+              Spacer(modifier = Modifier.height(6.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                OutlinedTextField(
+                  value = igLinkDraft,
+                  onValueChange = { updated ->
+                    igLinkDraft = updated
+                    onUpdateInstagramProfileLink(updated)
+                  },
+                  placeholder = {
                     Text(
-                      text = stringResource(R.string.option_instagram_open_profile),
-                      color = ChampagneGold,
-                      fontWeight = FontWeight.SemiBold,
+                      text = stringResource(R.string.option_instagram_link_hint),
                       fontSize = 12.sp,
+                      color = MutedText.copy(alpha = 0.7f),
                     )
-                  }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  },
+                  leadingIcon = {
+                    Icon(
+                      imageVector = Icons.Rounded.Link,
+                      contentDescription = null,
+                      tint = ChampagneGold,
+                      modifier = Modifier.size(18.dp),
+                    )
+                  },
+                  singleLine = true,
+                  colors = fieldColors,
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.weight(1f).testTag("options_instagram_link_input"),
+                )
+                OutlinedButton(
+                  onClick = {
+                    onUpdateInstagramProfileLink(igLinkDraft)
+                    onOpenInstagramProfile(igLinkDraft)
+                  },
+                  border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.height(52.dp).testTag("options_instagram_connect_button"),
                 ) {
-                  listOf(
-                    InstagramShareTarget.FEED to stringResource(R.string.instagram_target_feed),
-                    InstagramShareTarget.STORY to stringResource(R.string.instagram_target_story),
-                  ).forEach { (target, label) ->
-                    val selected = instagramShareTarget == target
-                    val shape = RoundedCornerShape(12.dp)
-                    Surface(
-                      shape = shape,
-                      color =
-                        if (selected) Color(0xFF22C55E).copy(alpha = 0.16f)
-                        else ObsidianCardElevated,
-                      border =
-                        BorderStroke(
-                          1.dp,
-                          if (selected) Color(0xFF22C55E) else ObsidianBorder,
-                        ),
-                      modifier =
-                        Modifier
-                          .weight(1f)
-                          .height(48.dp)
-                          .clip(shape)
-                          .clickable { onSelectInstagramTarget(target) }
-                          .testTag(
-                            if (target == InstagramShareTarget.FEED) "options_ig_target_feed"
-                            else "options_ig_target_story",
-                          ),
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Text(
-                          text = label,
-                          color = if (selected) Color(0xFF22C55E) else SilverText,
-                          style = MaterialTheme.typography.labelLarge,
-                        )
-                      }
-                    }
-                  }
+                  Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = stringResource(R.string.option_instagram_open_profile),
+                    tint = ChampagneGold,
+                    modifier = Modifier.size(17.dp),
+                  )
+                  Spacer(modifier = Modifier.width(5.dp))
+                  Text(
+                    text = stringResource(R.string.option_instagram_open_profile),
+                    color = ChampagneGold,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                  )
                 }
               }
             }
           }
 
-          // 3. Reset & Delete Last Performance Photo
+          // 5. Reset & Delete Last Performance Photo
           Surface(
             shape = RoundedCornerShape(22.dp),
             color = ObsidianCard,
@@ -930,7 +1347,7 @@ fun OptionsScreen(
             }
           }
 
-          // 4. Collapsible Secret Passcode & Stage Reference (hidden unless expanded)
+          // 6. Collapsible Secret Passcode & Stage Reference
           Surface(
             shape = RoundedCornerShape(22.dp),
             color = ObsidianCard,

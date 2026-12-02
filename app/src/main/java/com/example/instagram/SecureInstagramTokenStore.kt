@@ -1,181 +1,159 @@
 package com.example.instagram
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
-import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
-import java.security.KeyStore
-import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
-import org.json.JSONObject
-
-private val Context.igSecureDataStore: DataStore<Preferences> by
-  preferencesDataStore(name = "arcana_ig_secure_prefs")
-
-interface TokenCipherEngine {
-  fun encrypt(plainBytes: ByteArray): String
-
-  fun decrypt(encodedPayload: String): ByteArray?
-}
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Hardware-backed Android Keystore AES-256-GCM encryption for storing Meta Instagram OAuth tokens.
+ * Stores Instagram User ID, Access Token, Cloudinary credentials, default caption, and token dates
+ * in Android Keystore-backed [EncryptedSharedPreferences]. Excluded from Android backups via
+ * `backup_rules.xml` and `data_extraction_rules.xml`. Never logs tokens.
  */
-class AndroidKeystoreTokenCipher(
-  private val keyAlias: String = DEFAULT_KEY_ALIAS,
-) : TokenCipherEngine {
+class SecureInstagramTokenStore(
+  context: Context,
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+  prefsOverride: SharedPreferences? = null,
+) {
 
-  private fun getOrCreateKey(): SecretKey {
-    val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-    val existing = keyStore.getKey(keyAlias, null) as? SecretKey
-    if (existing != null) return existing
+  private val prefs: SharedPreferences =
+    prefsOverride ?: createEncryptedPrefs(context.applicationContext)
 
-    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-    val spec =
-      KeyGenParameterSpec.Builder(
-        keyAlias,
-        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-      )
-        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-        .setKeySize(256)
-        .setRandomizedEncryptionRequired(true)
-        .build()
-    generator.init(spec)
-    return generator.generateKey()
+  private val _settingsFlow = MutableStateFlow(readSettingsSync())
+  val settingsFlow: StateFlow<InstagramSettings> = _settingsFlow.asStateFlow()
+
+  fun getSettings(): InstagramSettings = readSettingsSync()
+
+  fun saveSettings(
+    instagramUserId: String,
+    instagramAccessToken: String,
+    cloudinaryCloudName: String,
+    cloudinaryUploadPreset: String,
+    defaultCaption: String,
+  ): InstagramSettings {
+    val previous = readSettingsSync()
+    val cleanUserId = instagramUserId.trim()
+    val cleanToken = instagramAccessToken.trim()
+    val cleanCloud = cloudinaryCloudName.trim()
+    val cleanPreset = cloudinaryUploadPreset.trim()
+    val cleanCaption = defaultCaption.trim()
+
+    val now = clockMs()
+    val tokenChanged = cleanToken != previous.instagramAccessToken
+    val nextAddedAt =
+      when {
+        cleanToken.isBlank() -> 0L
+        tokenChanged || previous.tokenAddedAtEpochMs <= 0L -> now
+        else -> previous.tokenAddedAtEpochMs
+      }
+    val nextExpiresAt =
+      when {
+        cleanToken.isBlank() -> 0L
+        tokenChanged || previous.tokenExpiresAtEpochMs <= 0L -> nextAddedAt + InstagramSettings.SIXTY_DAYS_MS
+        else -> previous.tokenExpiresAtEpochMs
+      }
+    val nextUsername = if (tokenChanged || cleanUserId != previous.instagramUserId) "" else previous.verifiedUsername
+    val nextAccountType = if (tokenChanged || cleanUserId != previous.instagramUserId) "" else previous.verifiedAccountType
+
+    prefs.edit().apply {
+      putString(KEY_IG_USER_ID, cleanUserId)
+      putString(KEY_IG_ACCESS_TOKEN, cleanToken)
+      putString(KEY_CLOUDINARY_CLOUD, cleanCloud)
+      putString(KEY_CLOUDINARY_PRESET, cleanPreset)
+      putString(KEY_DEFAULT_CAPTION, cleanCaption)
+      putLong(KEY_TOKEN_ADDED_AT, nextAddedAt)
+      putLong(KEY_TOKEN_EXPIRES_AT, nextExpiresAt)
+      putString(KEY_VERIFIED_USERNAME, nextUsername)
+      putString(KEY_VERIFIED_ACCOUNT_TYPE, nextAccountType)
+    }.apply()
+
+    return readSettingsSync().also { _settingsFlow.value = it }
   }
 
-  override fun encrypt(plainBytes: ByteArray): String {
-    val cipher = Cipher.getInstance(TRANSFORMATION)
-    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-    val iv = cipher.iv
-    val encrypted = cipher.doFinal(plainBytes)
-    val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
-    val ctB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
-    return "$ivB64:$ctB64"
+  fun updateVerifiedProfile(
+    userId: String? = null,
+    username: String,
+    accountType: String,
+  ): InstagramSettings {
+    val current = readSettingsSync()
+    prefs.edit().apply {
+      if (!userId.isNullOrBlank() && current.instagramUserId.isBlank()) {
+        putString(KEY_IG_USER_ID, userId.trim())
+      }
+      putString(KEY_VERIFIED_USERNAME, username.trim())
+      putString(KEY_VERIFIED_ACCOUNT_TYPE, accountType.trim())
+    }.apply()
+    return readSettingsSync().also { _settingsFlow.value = it }
   }
 
-  override fun decrypt(encodedPayload: String): ByteArray? {
-    val parts = encodedPayload.split(":")
-    if (parts.size != 2) return null
-    return runCatching {
-      val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-      val ciphertext = Base64.decode(parts[1], Base64.NO_WRAP)
-      val cipher = Cipher.getInstance(TRANSFORMATION)
-      cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-      cipher.doFinal(ciphertext)
-    }.getOrNull()
+  fun updateRefreshedToken(
+    newToken: String,
+    addedAtEpochMs: Long,
+    expiresAtEpochMs: Long,
+  ): InstagramSettings {
+    prefs.edit().apply {
+      putString(KEY_IG_ACCESS_TOKEN, newToken.trim())
+      putLong(KEY_TOKEN_ADDED_AT, addedAtEpochMs)
+      putLong(KEY_TOKEN_EXPIRES_AT, expiresAtEpochMs)
+    }.apply()
+    return readSettingsSync().also { _settingsFlow.value = it }
   }
+
+  fun clearAll(): InstagramSettings {
+    prefs.edit().clear().apply()
+    return readSettingsSync().also { _settingsFlow.value = it }
+  }
+
+  private fun readSettingsSync(): InstagramSettings =
+    InstagramSettings(
+      instagramUserId = prefs.getString(KEY_IG_USER_ID, "").orEmpty(),
+      instagramAccessToken = prefs.getString(KEY_IG_ACCESS_TOKEN, "").orEmpty(),
+      cloudinaryCloudName = prefs.getString(KEY_CLOUDINARY_CLOUD, "").orEmpty(),
+      cloudinaryUploadPreset = prefs.getString(KEY_CLOUDINARY_PRESET, "").orEmpty(),
+      defaultCaption = prefs.getString(KEY_DEFAULT_CAPTION, "").orEmpty(),
+      tokenAddedAtEpochMs = prefs.getLong(KEY_TOKEN_ADDED_AT, 0L),
+      tokenExpiresAtEpochMs = prefs.getLong(KEY_TOKEN_EXPIRES_AT, 0L),
+      verifiedUsername = prefs.getString(KEY_VERIFIED_USERNAME, "").orEmpty(),
+      verifiedAccountType = prefs.getString(KEY_VERIFIED_ACCOUNT_TYPE, "").orEmpty(),
+    )
 
   companion object {
-    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-    private const val DEFAULT_KEY_ALIAS = "mindprint_instagram_token_aes_key"
-    private const val TRANSFORMATION = "AES/GCM/NoPadding"
-    private const val GCM_TAG_BITS = 128
-  }
-}
+    const val PREFS_FILE_NAME = "mindprint_instagram_secure_prefs"
 
-class SecureInstagramTokenStore(
-  private val context: Context,
-  private val cipherEngine: TokenCipherEngine = AndroidKeystoreTokenCipher(),
-) {
-  private val secureRandom = SecureRandom()
+    private const val KEY_IG_USER_ID = "ig_user_id"
+    private const val KEY_IG_ACCESS_TOKEN = "ig_access_token"
+    private const val KEY_CLOUDINARY_CLOUD = "cloudinary_cloud_name"
+    private const val KEY_CLOUDINARY_PRESET = "cloudinary_upload_preset"
+    private const val KEY_DEFAULT_CAPTION = "default_caption"
+    private const val KEY_TOKEN_ADDED_AT = "token_added_at_epoch_ms"
+    private const val KEY_TOKEN_EXPIRES_AT = "token_expires_at_epoch_ms"
+    private const val KEY_VERIFIED_USERNAME = "verified_username"
+    private const val KEY_VERIFIED_ACCOUNT_TYPE = "verified_account_type"
 
-  val sessionFlow: Flow<InstagramAuthSession?> =
-    context.igSecureDataStore.data.map { prefs ->
-      val encrypted = prefs[KEY_ENCRYPTED_SESSION] ?: return@map null
-      decodeEncryptedSession(encrypted)
-    }
-
-  suspend fun getSession(): InstagramAuthSession? {
-    val encrypted = context.igSecureDataStore.data.first()[KEY_ENCRYPTED_SESSION] ?: return null
-    return decodeEncryptedSession(encrypted)
-  }
-
-  suspend fun saveSession(session: InstagramAuthSession): Boolean {
-    val json = serializeSession(session)
-    val encrypted = runCatching { cipherEngine.encrypt(json.toByteArray(Charsets.UTF_8)) }.getOrNull()
-      ?: return false
-    context.igSecureDataStore.edit { prefs ->
-      prefs[KEY_ENCRYPTED_SESSION] = encrypted
-    }
-    return true
-  }
-
-  suspend fun clearSession() {
-    context.igSecureDataStore.edit { prefs ->
-      prefs.remove(KEY_ENCRYPTED_SESSION)
-      prefs.remove(KEY_PENDING_OAUTH_STATE)
-    }
-  }
-
-  suspend fun createAndStoreOAuthState(): String {
-    val bytes = ByteArray(24)
-    secureRandom.nextBytes(bytes)
-    val state = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
-    context.igSecureDataStore.edit { prefs ->
-      prefs[KEY_PENDING_OAUTH_STATE] = state
-    }
-    return state
-  }
-
-  suspend fun consumePendingOAuthState(): String? {
-    val current = context.igSecureDataStore.data.first()[KEY_PENDING_OAUTH_STATE]
-    if (current != null) {
-      context.igSecureDataStore.edit { prefs ->
-        prefs.remove(KEY_PENDING_OAUTH_STATE)
+    fun createEncryptedPrefs(context: Context): SharedPreferences {
+      return try {
+        val masterKey =
+          MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+          context,
+          PREFS_FILE_NAME,
+          masterKey,
+          EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+          EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+      } catch (e: Exception) {
+        // Robolectric JVM lacks the AndroidKeyStore provider; real devices always enforce EncryptedSharedPreferences
+        if ("robolectric".equals(android.os.Build.FINGERPRINT, ignoreCase = true)) {
+          context.getSharedPreferences("${PREFS_FILE_NAME}_robolectric_test", Context.MODE_PRIVATE)
+        } else {
+          throw e
+        }
       }
     }
-    return current
-  }
-
-  internal suspend fun readRawStoredCiphertextForTest(): String? =
-    context.igSecureDataStore.data.first()[KEY_ENCRYPTED_SESSION]
-
-  private fun decodeEncryptedSession(encoded: String): InstagramAuthSession? {
-    val decrypted = cipherEngine.decrypt(encoded) ?: return null
-    return deserializeSession(String(decrypted, Charsets.UTF_8))
-  }
-
-  companion object {
-    private val KEY_ENCRYPTED_SESSION = stringPreferencesKey("ig_encrypted_session_v1")
-    private val KEY_PENDING_OAUTH_STATE = stringPreferencesKey("ig_pending_oauth_state")
-
-    internal fun serializeSession(session: InstagramAuthSession): String =
-      JSONObject()
-        .put("accessToken", session.accessToken)
-        .put("userId", session.userId)
-        .put("username", session.username)
-        .put("accountType", session.accountType)
-        .put("expiresAtEpochMs", session.expiresAtEpochMs)
-        .put("connectedAtEpochMs", session.connectedAtEpochMs)
-        .toString()
-
-    internal fun deserializeSession(rawJson: String): InstagramAuthSession? =
-      runCatching {
-        val obj = JSONObject(rawJson)
-        val token = obj.optString("accessToken", "")
-        val uid = obj.optString("userId", "")
-        if (token.isBlank() || uid.isBlank()) return@runCatching null
-        InstagramAuthSession(
-          accessToken = token,
-          userId = uid,
-          username = obj.optString("username", ""),
-          accountType = obj.optString("accountType", ""),
-          expiresAtEpochMs = obj.optLong("expiresAtEpochMs", 0L),
-          connectedAtEpochMs = obj.optLong("connectedAtEpochMs", 0L),
-        )
-      }.getOrNull()
   }
 }

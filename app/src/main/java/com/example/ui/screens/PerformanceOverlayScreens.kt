@@ -432,11 +432,14 @@ fun ResultScreen(
   photo: GalleryPhoto,
   timings: PipelineTimings?,
   statusMessage: String?,
-  instagramConnected: Boolean = false,
+  onlineModeEnabled: Boolean = false,
+  instagramConfigured: Boolean = false,
   instagramPublishState: com.example.instagram.InstagramPublishState =
     com.example.instagram.InstagramPublishState.Idle,
   onClearStatus: () -> Unit,
   onPublishToInstagram: (GalleryPhoto) -> Unit = {},
+  onShareToInstagramFeed: (GalleryPhoto) -> Unit = {},
+  onShareToInstagramStory: (GalleryPhoto) -> Unit = {},
   onSaveAndShare: (GalleryPhoto) -> Unit,
   onExportDebugImages: () -> Unit = {},
   onRetake: () -> Unit,
@@ -654,30 +657,32 @@ fun ResultScreen(
           }
           Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
             OutlinedButton(
               onClick = onRetake,
               border = BorderStroke(1.dp, ObsidianBorder),
               shape = RoundedCornerShape(14.dp),
-              modifier = Modifier.weight(1f).height(52.dp).testTag("result_retake_button"),
+              modifier = Modifier.weight(0.95f).height(52.dp).testTag("result_retake_button"),
             ) {
               Icon(
                 imageVector = Icons.Rounded.CameraAlt,
                 contentDescription = null,
                 tint = SilverText,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
               )
-              Spacer(modifier = Modifier.width(6.dp))
+              Spacer(modifier = Modifier.width(4.dp))
               Text(
                 text = stringResource(R.string.action_retake),
                 color = SilverText,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
+                maxLines = 1,
               )
             }
 
-            if (instagramConnected || instagramPublishState is com.example.instagram.InstagramPublishState.Failed) {
+            if (onlineModeEnabled || instagramConfigured || instagramPublishState is com.example.instagram.InstagramPublishState.Failed) {
               val isBusy = instagramPublishState is com.example.instagram.InstagramPublishState.Publishing
               val isRetry = instagramPublishState is com.example.instagram.InstagramPublishState.Failed
               OutlinedButton(
@@ -685,13 +690,43 @@ fun ResultScreen(
                 enabled = !isBusy,
                 border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1f).height(52.dp).testTag("result_publish_instagram_button"),
+                modifier = Modifier.weight(1.05f).height(52.dp).testTag("result_publish_instagram_button"),
               ) {
                 Text(
                   text =
                     if (isRetry) stringResource(R.string.action_retry_instagram)
-                    else stringResource(R.string.action_post_instagram),
+                    else stringResource(R.string.action_publish_now),
                   color = Color(0xFF22C55E),
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                )
+              }
+            } else {
+              OutlinedButton(
+                onClick = { onShareToInstagramFeed(photo) },
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(0.75f).height(52.dp).testTag("result_share_ig_feed_button"),
+              ) {
+                Text(
+                  text = stringResource(R.string.action_share_feed_short),
+                  color = ChampagneGold,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                )
+              }
+
+              OutlinedButton(
+                onClick = { onShareToInstagramStory(photo) },
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(0.75f).height(52.dp).testTag("result_share_ig_story_button"),
+              ) {
+                Text(
+                  text = stringResource(R.string.action_share_story_short),
+                  color = ChampagneGold,
                   fontSize = 12.sp,
                   fontWeight = FontWeight.SemiBold,
                   maxLines = 1,
@@ -712,11 +747,12 @@ fun ResultScreen(
               Icon(
                 imageVector = Icons.Rounded.Share,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
               )
-              Spacer(modifier = Modifier.width(6.dp))
+              Spacer(modifier = Modifier.width(4.dp))
               Text(
                 text = stringResource(R.string.action_save_share),
+                fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
               )

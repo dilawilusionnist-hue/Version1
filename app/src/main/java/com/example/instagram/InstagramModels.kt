@@ -1,69 +1,75 @@
 package com.example.instagram
 
-import com.example.BuildConfig
 import com.example.data.InstagramShareTarget
 
-data class InstagramOAuthConfig(
-  val appId: String = cleanSecret(BuildConfig.INSTAGRAM_APP_ID),
-  val appSecret: String = cleanSecret(BuildConfig.INSTAGRAM_APP_SECRET),
-  val redirectUri: String = cleanSecret(BuildConfig.INSTAGRAM_REDIRECT_URI).ifBlank { DEFAULT_REDIRECT_URI },
-  val cloudinaryCloudName: String = cleanSecret(BuildConfig.CLOUDINARY_CLOUD_NAME),
-  val cloudinaryUploadPreset: String = cleanSecret(BuildConfig.CLOUDINARY_UPLOAD_PRESET),
-  val imgbbApiKey: String = cleanSecret(BuildConfig.IMGBB_API_KEY),
+data class InstagramSettings(
+  val instagramUserId: String = "",
+  val instagramAccessToken: String = "",
+  val cloudinaryCloudName: String = "",
+  val cloudinaryUploadPreset: String = "",
+  val defaultCaption: String = "",
+  val tokenAddedAtEpochMs: Long = 0L,
+  val tokenExpiresAtEpochMs: Long = 0L,
+  val verifiedUsername: String = "",
+  val verifiedAccountType: String = "",
 ) {
-  val isOAuthConfigured: Boolean
-    get() = appId.isNotBlank() && appSecret.isNotBlank() && redirectUri.isNotBlank()
+  val hasInstagramCredentials: Boolean
+    get() = instagramUserId.isNotBlank() && instagramAccessToken.isNotBlank()
 
-  val hasCloudinaryHost: Boolean
+  val hasCloudinaryCredentials: Boolean
     get() = cloudinaryCloudName.isNotBlank() && cloudinaryUploadPreset.isNotBlank()
 
-  val hasImgbbHost: Boolean
-    get() = imgbbApiKey.isNotBlank()
+  val isConfigured: Boolean
+    get() = hasInstagramCredentials && hasCloudinaryCredentials
 
-  val isImageHostConfigured: Boolean
-    get() = hasCloudinaryHost || hasImgbbHost
+  val effectiveExpiresAtEpochMs: Long
+    get() =
+      when {
+        instagramAccessToken.isBlank() -> 0L
+        tokenExpiresAtEpochMs > 0L -> tokenExpiresAtEpochMs
+        tokenAddedAtEpochMs > 0L -> tokenAddedAtEpochMs + SIXTY_DAYS_MS
+        else -> 0L
+      }
+
+  fun isExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+    if (instagramAccessToken.isBlank()) return true
+    val exp = effectiveExpiresAtEpochMs
+    return exp > 0L && nowEpochMs >= exp
+  }
+
+  fun daysRemaining(nowEpochMs: Long = System.currentTimeMillis()): Int {
+    val exp = effectiveExpiresAtEpochMs
+    if (exp <= 0L || nowEpochMs >= exp) return 0
+    return ((exp - nowEpochMs) / ONE_DAY_MS).toInt()
+  }
+
+  fun isExpiringSoon(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+    val exp = effectiveExpiresAtEpochMs
+    if (exp <= 0L || isExpired(nowEpochMs)) return false
+    return (exp - nowEpochMs) < SEVEN_DAYS_MS
+  }
+
+  fun shouldRefreshToken(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+    if (instagramAccessToken.isBlank() || tokenAddedAtEpochMs <= 0L) return false
+    val ageMs = nowEpochMs - tokenAddedAtEpochMs
+    return ageMs > ONE_DAY_MS && ageMs < SIXTY_DAYS_MS && !isExpired(nowEpochMs)
+  }
 
   companion object {
-    const val DEFAULT_REDIRECT_URI = "mindprint://instagram-oauth"
-
-    fun cleanSecret(raw: String): String {
-      val trimmed = raw.trim()
-      return if (
-        trimmed.isEmpty() ||
-          trimmed.startsWith("YOUR_", ignoreCase = true) ||
-          trimmed.startsWith("MY_", ignoreCase = true)
-      ) {
-        ""
-      } else {
-        trimmed
-      }
-    }
+    const val ONE_DAY_MS: Long = 24L * 60L * 60L * 1000L
+    const val SEVEN_DAYS_MS: Long = 7L * ONE_DAY_MS
+    const val SIXTY_DAYS_MS: Long = 60L * ONE_DAY_MS
   }
 }
 
-data class InstagramAuthSession(
-  val accessToken: String,
-  val userId: String,
-  val username: String,
-  val accountType: String,
-  val expiresAtEpochMs: Long,
-  val connectedAtEpochMs: Long,
-) {
-  fun isExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
-    accessToken.isBlank() || userId.isBlank() || (expiresAtEpochMs > 0L && nowEpochMs >= expiresAtEpochMs - 60_000L)
+sealed interface InstagramConnectionTestResult {
+  data object Idle : InstagramConnectionTestResult
 
-  fun needsRefresh(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
-    !isExpired(nowEpochMs) && expiresAtEpochMs > 0L && (expiresAtEpochMs - nowEpochMs) <= SEVEN_DAYS_MS
+  data object Testing : InstagramConnectionTestResult
 
-  val isProfessionalAccount: Boolean
-    get() =
-      accountType.equals("BUSINESS", ignoreCase = true) ||
-        accountType.equals("MEDIA_CREATOR", ignoreCase = true) ||
-        accountType.equals("CREATOR", ignoreCase = true)
+  data class Success(val message: String) : InstagramConnectionTestResult
 
-  companion object {
-    private const val SEVEN_DAYS_MS = 7L * 24L * 60L * 60L * 1000L
-  }
+  data class Failure(val message: String) : InstagramConnectionTestResult
 }
 
 sealed interface InstagramPublishState {
@@ -97,13 +103,12 @@ sealed interface InstagramApiResult<out T> {
 }
 
 enum class InstagramErrorCode {
-  MISSING_OAUTH_CREDENTIALS,
-  MISSING_IMAGE_HOST,
-  INVALID_STATE,
-  AUTH_CANCELLED,
+  MISSING_INSTAGRAM_CONFIG,
+  MISSING_CLOUDINARY_CONFIG,
   TOKEN_EXPIRED,
   MISSING_PERMISSIONS,
-  NOT_PROFESSIONAL_ACCOUNT,
+  IMAGE_URL_UNREACHABLE,
+  RATE_LIMIT,
   MEDIA_CONTAINER_FAILED,
   NETWORK_ERROR,
   API_ERROR,
