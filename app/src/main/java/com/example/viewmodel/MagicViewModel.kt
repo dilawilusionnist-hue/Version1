@@ -845,14 +845,8 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
                 )
               _statusBanner.value =
                 if (uname.isNotBlank()) "Published to @$uname" else "Published to Instagram"
-              // Refresh settings state in case worker refreshed token
-              instagramTokenStore.saveSettings(
-                instagramUserId = instagramTokenStore.getSettings().instagramUserId,
-                instagramAccessToken = instagramTokenStore.getSettings().instagramAccessToken,
-                cloudinaryCloudName = instagramTokenStore.getSettings().cloudinaryCloudName,
-                cloudinaryUploadPreset = instagramTokenStore.getSettings().cloudinaryUploadPreset,
-                defaultCaption = instagramTokenStore.getSettings().defaultCaption,
-              )
+              // Refresh settings state in case worker refreshed token without mutating stored fields
+              instagramTokenStore.reload()
             }
             WorkInfo.State.FAILED,
             WorkInfo.State.CANCELLED -> {

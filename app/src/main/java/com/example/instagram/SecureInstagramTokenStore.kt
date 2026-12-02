@@ -27,6 +27,8 @@ class SecureInstagramTokenStore(
 
   fun getSettings(): InstagramSettings = readSettingsSync()
 
+  fun reload(): InstagramSettings = readSettingsSync().also { _settingsFlow.value = it }
+
   fun saveSettings(
     instagramUserId: String,
     instagramAccessToken: String,

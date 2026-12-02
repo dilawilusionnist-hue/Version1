@@ -593,7 +593,24 @@ fun ResultScreen(
               )
             }
           }
-          is com.example.instagram.InstagramPublishState.Idle -> Unit
+          is com.example.instagram.InstagramPublishState.Idle -> {
+            if (!onlineModeEnabled && instagramConfigured) {
+              OutlinedButton(
+                onClick = { onPublishToInstagram(photo) },
+                border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.height(48.dp).testTag("result_publish_instagram_button"),
+              ) {
+                Text(
+                  text = stringResource(R.string.action_publish_now),
+                  color = Color(0xFF22C55E),
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                )
+              }
+            }
+          }
         }
 
         Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.56f)) {
@@ -682,7 +699,7 @@ fun ResultScreen(
               )
             }
 
-            if (onlineModeEnabled || instagramConfigured || instagramPublishState is com.example.instagram.InstagramPublishState.Failed) {
+            if (onlineModeEnabled || instagramPublishState is com.example.instagram.InstagramPublishState.Failed) {
               val isBusy = instagramPublishState is com.example.instagram.InstagramPublishState.Publishing
               val isRetry = instagramPublishState is com.example.instagram.InstagramPublishState.Failed
               OutlinedButton(
