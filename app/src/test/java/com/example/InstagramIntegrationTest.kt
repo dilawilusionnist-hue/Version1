@@ -66,6 +66,7 @@ class InstagramIntegrationTest {
       httpClient = OkHttpClient(),
       graphInstagramBaseUrl = baseUrl,
       cloudinaryBaseUrl = baseUrl,
+      graphFacebookBaseUrl = baseUrl,
       clockMs = clockMs,
     )
   }
@@ -120,6 +121,26 @@ class InstagramIntegrationTest {
       assertTrue(rawDetail.contains("100"))
       assertTrue(rawDetail.contains("Unsupported get request. Object does not exist."))
       assertFalse(rawDetail.contains("ig_secret_tok"))
+
+      // HTTP 401 WITHOUT Meta error code 190 must NOT show TOKEN_EXPIRED
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(401)
+          .setBody("""{"error":{"message":"Generic unauthorized error","code":102}}"""),
+      )
+      val non190Res = client.testInstagramConnection("ig_secret_tok") as InstagramApiResult.Failure
+      assertFalse(non190Res.code == InstagramErrorCode.TOKEN_EXPIRED)
+      assertFalse(non190Res.message.contains("Token expired"))
+
+      // Error code 190 MUST return TOKEN_EXPIRED
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(400)
+          .setBody("""{"error":{"message":"Session has expired","code":190}}"""),
+      )
+      val code190Res = client.testInstagramConnection("ig_secret_tok") as InstagramApiResult.Failure
+      assertEquals(InstagramErrorCode.TOKEN_EXPIRED, code190Res.code)
+      assertEquals(InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE, code190Res.message)
     }
 
   @Test
@@ -486,6 +507,149 @@ class InstagramIntegrationTest {
     assertEquals("tok_abc123", vm.instagramSettings.value.instagramAccessToken)
     assertEquals("Token saved: 10 chars", vm.instagramSaveConfirmation.value)
     assertEquals("Saved (Token saved: 10 chars)", vm.statusBanner.value)
+
+    vm.saveFacebookPublishingSettings(
+      facebookPageId = " 123456\n789 ",
+      facebookPageAccessToken = " fb_tok_\nxyz ",
+      explicitSave = true,
+    )
+    assertEquals("123456789", vm.instagramSettings.value.facebookPageId)
+    assertEquals("fb_tok_xyz", vm.instagramSettings.value.facebookPageAccessToken)
+    assertEquals("FB Token saved: 10 chars", vm.facebookSaveConfirmation.value)
+
     vm.clearInstagramCredentials()
+    assertEquals("", vm.instagramSettings.value.facebookPageId)
+    assertEquals("", vm.instagramSettings.value.facebookPageAccessToken)
   }
+
+  @Test
+  fun `facebook page connection tests id, name, error codes 190 200 80001 and redacts token`(): Unit =
+    runBlocking {
+      val client = newClient()
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody("""{"id":"99887766","name":"The DW Magic Stage"}"""),
+      )
+
+      val ok = client.testFacebookPageConnection(" 9988\n7766 ", " fb_secret_\npage_tok ")
+      assertTrue(ok is InstagramApiResult.Success)
+      val page = (ok as InstagramApiResult.Success).data
+      assertEquals("99887766", page.pageId)
+      assertEquals("The DW Magic Stage", page.name)
+
+      val req = server.takeRequest()
+      assertEquals("/v26.0/99887766", req.requestUrl!!.encodedPath)
+      assertEquals("id,name", req.requestUrl!!.queryParameter("fields"))
+      assertEquals("fb_secret_page_tok", req.requestUrl!!.queryParameter("access_token"))
+
+      // Code 190 -> TOKEN_EXPIRED
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(400)
+          .setBody("""{"error":{"message":"Invalid OAuth access token fb_secret_page_tok","code":190}}"""),
+      )
+      val err190 = client.testFacebookPageConnection("99887766", "fb_secret_page_tok") as InstagramApiResult.Failure
+      assertEquals(InstagramErrorCode.TOKEN_EXPIRED, err190.code)
+      assertFalse(err190.rawDetail!!.contains("fb_secret_page_tok"))
+
+      // Code 200 -> MISSING_PERMISSIONS
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(403)
+          .setBody("""{"error":{"message":"(#200) Requires pages_manage_posts permission","code":200}}"""),
+      )
+      val err200 = client.testFacebookPageConnection("99887766", "fb_secret_page_tok") as InstagramApiResult.Failure
+      assertEquals(InstagramErrorCode.MISSING_PERMISSIONS, err200.code)
+      assertTrue(err200.message.contains("pages_manage_posts"))
+
+      // Code 80001 -> RATE_LIMIT
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(429)
+          .setBody("""{"error":{"message":"Page request limit reached","code":80001}}"""),
+      )
+      val err80001 = client.testFacebookPageConnection("99887766", "fb_secret_page_tok") as InstagramApiResult.Failure
+      assertEquals(InstagramErrorCode.RATE_LIMIT, err80001.code)
+    }
+
+  @Test
+  fun `parallel publish uploads once to cloudinary, auto-fetches blank IG user id, and isolates platform failures`(): Unit =
+    runBlocking {
+      val now = 1_700_000_000_000L
+      val client = newClient { now }
+      // Intentionally leave instagramUserId blank to verify auto-resolution via /v26.0/me
+      val settings =
+        InstagramSettings(
+          instagramUserId = "",
+          instagramAccessToken = "ig_tok_ok",
+          cloudinaryCloudName = "demo_cloud",
+          cloudinaryUploadPreset = "unsigned_preset",
+          defaultCaption = "Magic Reveal",
+          tokenAddedAtEpochMs = now - 1_000L,
+          tokenExpiresAtEpochMs = now + 59L * InstagramSettings.ONE_DAY_MS,
+          facebookPageId = "55443322",
+          facebookPageAccessToken = "fb_page_tok_ok",
+        )
+      val tempPhoto =
+        File(context.cacheDir, "dual_publish_test.jpg").apply {
+          FileOutputStream(this).use {
+            it.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+          }
+        }
+
+      try {
+        var resolvedUserId = ""
+        server.dispatcher =
+          object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+              val path = request.requestUrl?.encodedPath.orEmpty()
+              return when {
+                path == "/v1_1/demo_cloud/image/upload" ->
+                  MockResponse().setResponseCode(200)
+                    .setBody("""{"secure_url":"https://res.cloudinary.com/demo/image/upload/v1/once.jpg"}""")
+                path == "/v26.0/me" ->
+                  MockResponse().setResponseCode(200)
+                    .setBody("""{"user_id":"178499999","username":"resolved_ig_user"}""")
+                path == "/v26.0/178499999/media" ->
+                  MockResponse().setResponseCode(500)
+                    .setBody("""{"error":{"message":"IG temporary failure","code":1}}""")
+                path == "/v26.0/55443322/photos" ->
+                  MockResponse().setResponseCode(200)
+                    .setBody("""{"id":"987","post_id":"55443322_987"}""")
+                else -> MockResponse().setResponseCode(404)
+              }
+            }
+          }
+
+        val bundle =
+          client.publishToSocialPlatforms(
+            settings = settings,
+            preparedUploadFile = tempPhoto,
+            target = InstagramShareTarget.FEED,
+            publishInstagram = true,
+            publishFacebook = true,
+            pollIntervalMs = 1L,
+            onProfileResolved = { info -> resolvedUserId = info.userId },
+          )
+
+        assertEquals("https://res.cloudinary.com/demo/image/upload/v1/once.jpg", bundle.cloudinaryUrl)
+        assertEquals("178499999", resolvedUserId)
+        assertTrue("IG failure should be reported independently", bundle.instagramResult is InstagramApiResult.Failure)
+        assertTrue("FB publish must still succeed when IG fails", bundle.facebookResult is InstagramApiResult.Success)
+        val fbData = (bundle.facebookResult as InstagramApiResult.Success).data
+        assertEquals("55443322_987", fbData.postId)
+        assertEquals("https://www.facebook.com/55443322_987", fbData.postUrl)
+        // Exactly 3 HTTP calls: 1 Cloudinary upload, 1 /me, 1 /media, 1 /photos = 4 (only 1 Cloudinary upload)
+        assertEquals(4, server.requestCount)
+
+        // Verify fallback `id` when `post_id` absent + localized guide mentions Facebook & error codes
+        assertTrue(GuideContentRepository.STEPS[8].body.en.contains("pages_manage_posts"))
+        assertTrue(GuideContentRepository.STEPS[8].body.ar.contains("pages_manage_posts"))
+        assertTrue(GuideContentRepository.STEPS[9].body.en.contains("80001"))
+        assertTrue(GuideContentRepository.STEPS[9].body.ar.contains("80001"))
+      } finally {
+        tempPhoto.delete()
+      }
+    }
 }

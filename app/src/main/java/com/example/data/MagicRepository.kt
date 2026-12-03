@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.media.ExifInterface
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -15,7 +14,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.graphics.scale
 import androidx.datastore.core.DataStore
+import androidx.exifinterface.media.ExifInterface
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -116,6 +117,9 @@ class MagicRepository(private val context: Context) {
   val onlineModeEnabled: Flow<Boolean> =
     context.dataStore.data.map { prefs -> prefs[KEY_ONLINE_MODE_ENABLED] ?: false }
 
+  val postToFacebookPage: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_POST_TO_FACEBOOK_PAGE] ?: false }
+
   val instagramShareTarget: Flow<InstagramShareTarget> =
     context.dataStore.data.map { prefs ->
       when (prefs[KEY_INSTAGRAM_TARGET]) {
@@ -163,6 +167,10 @@ class MagicRepository(private val context: Context) {
 
   suspend fun setOnlineModeEnabled(enabled: Boolean) {
     context.dataStore.edit { prefs -> prefs[KEY_ONLINE_MODE_ENABLED] = enabled }
+  }
+
+  suspend fun setPostToFacebookPage(enabled: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_POST_TO_FACEBOOK_PAGE] = enabled }
   }
 
   suspend fun setInstagramShareTarget(target: InstagramShareTarget) {
@@ -369,8 +377,12 @@ class MagicRepository(private val context: Context) {
           val scale = saveTargetMax.toFloat() / workingMax.toFloat()
           val sw = (output.resultBitmap.width * scale).roundToInt().coerceAtLeast(1)
           val sh = (output.resultBitmap.height * scale).roundToInt().coerceAtLeast(1)
-          Bitmap.createScaledBitmap(output.resultBitmap, sw, sh, true).also {
-            output.resultBitmap.recycle()
+          try {
+            output.resultBitmap.scale(sw, sh).also { scaled ->
+              if (scaled !== output.resultBitmap) output.resultBitmap.recycle()
+            }
+          } catch (_: OutOfMemoryError) {
+            output.resultBitmap
           }
         } else {
           output.resultBitmap
@@ -407,14 +419,37 @@ class MagicRepository(private val context: Context) {
     while (max(bounds.outWidth, bounds.outHeight) / sampleSize >= MagicPipelineConstants.WORKING_PHOTO_MAX_DIM * 2) {
       sampleSize *= 2
     }
-    val opts =
-      BitmapFactory.Options().apply {
-        inSampleSize = sampleSize
-        inScaled = false
-        inPreferredConfig = Bitmap.Config.ARGB_8888
+    repeat(3) {
+      val opts =
+        BitmapFactory.Options().apply {
+          inSampleSize = sampleSize
+          inScaled = false
+          inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+      try {
+        return BitmapFactory.decodeFile(path, opts)
+      } catch (_: OutOfMemoryError) {
+        sampleSize *= 2
       }
-    return BitmapFactory.decodeFile(path, opts)
+    }
+    return null
   }
+
+  suspend fun cleanupStaleTempFiles() =
+    withContext(Dispatchers.IO) {
+      val cutoffMs = System.currentTimeMillis() - 6L * 60L * 60L * 1000L
+      val files = context.cacheDir.listFiles() ?: return@withContext
+      files.forEach { f ->
+        if (f.isFile &&
+          (f.name.startsWith("ig_upload_") ||
+            f.name.startsWith("cloudinary_ping_") ||
+            f.name.startsWith("publish_checkpoint_")) &&
+          f.lastModified() < cutoffMs
+        ) {
+          runCatching { f.delete() }
+        }
+      }
+    }
 
   /**
    * Returns count and app-private path of generated pipeline debug PNGs.
@@ -608,15 +643,25 @@ class MagicRepository(private val context: Context) {
       sampleSize *= 2
     }
 
-    val decodeOpts =
-      BitmapFactory.Options().apply {
-        inSampleSize = sampleSize
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-      }
-    val raw =
-      runCatching {
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-      }.getOrNull() ?: return null
+    var raw: Bitmap? = null
+    for (attempt in 0 until 3) {
+      val decodeOpts =
+        BitmapFactory.Options().apply {
+          inSampleSize = sampleSize
+          inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+      raw =
+        try {
+          resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+        } catch (_: OutOfMemoryError) {
+          sampleSize *= 2
+          null
+        } catch (_: Exception) {
+          return null
+        }
+      if (raw != null) break
+    }
+    val decodedRaw = raw ?: return null
 
     val rotationDegrees =
       resolver.openInputStream(uri)?.use { input ->
@@ -639,11 +684,15 @@ class MagicRepository(private val context: Context) {
     val oriented =
       if (rotationDegrees != 0f) {
         val m = Matrix().apply { postRotate(rotationDegrees) }
-        val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-        if (rotated != raw) raw.recycle()
-        rotated
+        try {
+          val rotated = Bitmap.createBitmap(decodedRaw, 0, 0, decodedRaw.width, decodedRaw.height, m, true)
+          if (rotated !== decodedRaw) decodedRaw.recycle()
+          rotated
+        } catch (_: OutOfMemoryError) {
+          decodedRaw
+        }
       } else {
-        raw
+        decodedRaw
       }
 
     val longest = maxOf(oriented.width, oriented.height)
@@ -651,9 +700,13 @@ class MagicRepository(private val context: Context) {
       val scale = maxDim.toFloat() / longest.toFloat()
       val w = (oriented.width * scale).toInt().coerceAtLeast(1)
       val h = (oriented.height * scale).toInt().coerceAtLeast(1)
-      val scaled = Bitmap.createScaledBitmap(oriented, w, h, true)
-      if (scaled != oriented) oriented.recycle()
-      scaled
+      try {
+        val scaled = oriented.scale(w, h)
+        if (scaled !== oriented) oriented.recycle()
+        scaled
+      } catch (_: OutOfMemoryError) {
+        oriented
+      }
     } else {
       oriented
     }
@@ -670,6 +723,7 @@ class MagicRepository(private val context: Context) {
     private val KEY_AUTO_CAPTURE_ENABLED = booleanPreferencesKey("auto_capture_enabled")
     private val KEY_AUTO_SAVE_TO_GALLERY = booleanPreferencesKey("auto_save_to_gallery")
     private val KEY_ONLINE_MODE_ENABLED = booleanPreferencesKey("online_mode_enabled")
+    private val KEY_POST_TO_FACEBOOK_PAGE = booleanPreferencesKey("post_to_facebook_page")
     private val KEY_INSTAGRAM_TARGET = stringPreferencesKey("instagram_share_target")
     private val KEY_INSTAGRAM_PROFILE_LINK = stringPreferencesKey("instagram_profile_link")
     private val KEY_SHOW_HOME_GUIDE_ICON = booleanPreferencesKey("show_home_guide_icon")

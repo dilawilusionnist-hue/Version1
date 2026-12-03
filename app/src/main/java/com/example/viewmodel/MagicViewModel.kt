@@ -13,6 +13,7 @@ import com.example.R
 import com.example.data.InstagramShareTarget
 import com.example.data.MagicRepository
 import com.example.guide.GuideLanguage
+import com.example.instagram.FacebookPublishState
 import com.example.instagram.InstagramApiResult
 import com.example.instagram.InstagramConnectionTestResult
 import com.example.instagram.InstagramGraphApiClient
@@ -20,6 +21,7 @@ import com.example.instagram.InstagramPublishState
 import com.example.instagram.InstagramPublishWorker
 import com.example.instagram.InstagramSettings
 import com.example.instagram.SecureInstagramTokenStore
+import com.example.instagram.sanitizeCredentialField
 import com.example.instagram.sanitizeInstagramToken
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
@@ -177,6 +179,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       initialValue = false,
     )
 
+  val postToFacebookPage: StateFlow<Boolean> =
+    repository.postToFacebookPage.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = false,
+    )
+
   val instagramShareTarget: StateFlow<InstagramShareTarget> =
     repository.instagramShareTarget.stateIn(
       scope = viewModelScope,
@@ -240,6 +249,17 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     MutableStateFlow<InstagramPublishState>(InstagramPublishState.Idle)
   val instagramPublishState: StateFlow<InstagramPublishState> = _instagramPublishState.asStateFlow()
 
+  private val _facebookTestResult =
+    MutableStateFlow<InstagramConnectionTestResult>(InstagramConnectionTestResult.Idle)
+  val facebookTestResult: StateFlow<InstagramConnectionTestResult> = _facebookTestResult.asStateFlow()
+
+  private val _facebookSaveConfirmation = MutableStateFlow<String?>(null)
+  val facebookSaveConfirmation: StateFlow<String?> = _facebookSaveConfirmation.asStateFlow()
+
+  private val _facebookPublishState =
+    MutableStateFlow<FacebookPublishState>(FacebookPublishState.Idle)
+  val facebookPublishState: StateFlow<FacebookPublishState> = _facebookPublishState.asStateFlow()
+
   private val _showGuidePasscodePrompt = MutableStateFlow(false)
   val showGuidePasscodePrompt: StateFlow<Boolean> = _showGuidePasscodePrompt.asStateFlow()
 
@@ -288,6 +308,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     CardAssetLoader.preloadAllInBackground(appCtx)
     InstagramPublishWorker.ensureNotificationChannel(appCtx)
     viewModelScope.launch(Dispatchers.IO) {
+      runCatching { repository.cleanupStaleTempFiles() }
       runCatching { OpenCvInitializer.ensureLoaded() }
       runCatching { MediaPipeHandSegmenter.warmUp(appCtx) }
       if (BuildConfig.DEBUG) {
@@ -318,6 +339,10 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setOnlineModeEnabled(enabled: Boolean) {
     viewModelScope.launch { repository.setOnlineModeEnabled(enabled) }
+  }
+
+  fun setPostToFacebookPage(enabled: Boolean) {
+    viewModelScope.launch { repository.setPostToFacebookPage(enabled) }
   }
 
   fun setInstagramShareTarget(target: InstagramShareTarget) {
@@ -393,6 +418,33 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun saveFacebookPublishingSettings(
+    facebookPageId: String,
+    facebookPageAccessToken: String,
+    explicitSave: Boolean = false,
+  ) {
+    val cur = instagramTokenStore.getSettings()
+    val saved =
+      instagramTokenStore.saveSettings(
+        instagramUserId = cur.instagramUserId,
+        instagramAccessToken = cur.instagramAccessToken,
+        cloudinaryCloudName = cur.cloudinaryCloudName,
+        cloudinaryUploadPreset = cur.cloudinaryUploadPreset,
+        defaultCaption = cur.defaultCaption,
+        facebookPageId = sanitizeCredentialField(facebookPageId),
+        facebookPageAccessToken = sanitizeInstagramToken(facebookPageAccessToken),
+      )
+    val tokenLen = saved.facebookPageAccessToken.length
+    val lengthSummary =
+      if (tokenLen > 0) "FB Token saved: $tokenLen chars"
+      else "Facebook Page Access Token field is empty"
+    _facebookSaveConfirmation.value = lengthSummary
+    if (explicitSave) {
+      _facebookTestResult.value = InstagramConnectionTestResult.Idle
+      _statusBanner.value = "Saved ($lengthSummary)"
+    }
+  }
+
   fun testInstagramConnection() {
     // Always read directly from saved EncryptedSharedPreferences credentials, never from stale UI drafts
     val saved = instagramTokenStore.getSettings()
@@ -424,6 +476,47 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         }
         is InstagramApiResult.Failure -> {
           _instagramTestResult.value =
+            InstagramConnectionTestResult.Failure(
+              message = res.message,
+              rawDetail = res.rawDetail,
+            )
+          _statusBanner.value = res.message
+        }
+      }
+    }
+  }
+
+  fun testFacebookConnection() {
+    val saved = instagramTokenStore.getSettings()
+    val pageId = sanitizeCredentialField(saved.facebookPageId)
+    val token = sanitizeInstagramToken(saved.facebookPageAccessToken)
+    if (pageId.isEmpty()) {
+      val msg = "Facebook Page ID field is empty"
+      _facebookTestResult.value = InstagramConnectionTestResult.Failure(message = msg)
+      _statusBanner.value = msg
+      return
+    }
+    if (token.isEmpty()) {
+      val msg = "Facebook Page Access Token field is empty"
+      _facebookTestResult.value = InstagramConnectionTestResult.Failure(message = msg)
+      _statusBanner.value = msg
+      return
+    }
+    _facebookTestResult.value = InstagramConnectionTestResult.Testing
+    viewModelScope.launch {
+      when (val res = instagramApi.testFacebookPageConnection(pageId, token)) {
+        is InstagramApiResult.Success -> {
+          val info = res.data
+          instagramTokenStore.updateVerifiedFacebookPage(
+            pageId = info.pageId,
+            pageName = info.name,
+          )
+          _facebookTestResult.value =
+            InstagramConnectionTestResult.Success("Connected (${info.name})")
+          _statusBanner.value = "Facebook Page connected: ${info.name}"
+        }
+        is InstagramApiResult.Failure -> {
+          _facebookTestResult.value =
             InstagramConnectionTestResult.Failure(
               message = res.message,
               rawDetail = res.rawDetail,
@@ -468,7 +561,10 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _cloudinaryTestResult.value = InstagramConnectionTestResult.Idle
     _instagramSaveConfirmation.value = null
     _instagramPublishState.value = InstagramPublishState.Idle
-    _statusBanner.value = "Cleared Instagram publishing settings"
+    _facebookTestResult.value = InstagramConnectionTestResult.Idle
+    _facebookSaveConfirmation.value = null
+    _facebookPublishState.value = FacebookPublishState.Idle
+    _statusBanner.value = "Cleared Instagram & Facebook publishing settings"
   }
 
   fun openPerformance() {
@@ -476,6 +572,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _showWrongPinText.value = false
     _statusBanner.value = null
     _instagramPublishState.value = InstagramPublishState.Idle
+    _facebookPublishState.value = FacebookPublishState.Idle
     isProcessingReveal = false
     lastSourceFromGallery = false
     _destination.value = AppDestination.Performance(PerformanceStage.SourceChoice)
@@ -574,6 +671,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _statusBanner.value = null
     _instagramTestResult.value = InstagramConnectionTestResult.Idle
     _cloudinaryTestResult.value = InstagramConnectionTestResult.Idle
+    _facebookTestResult.value = InstagramConnectionTestResult.Idle
     _destination.value = AppDestination.Options
   }
 
@@ -642,6 +740,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _pinDigits.value = ""
     _showWrongPinText.value = false
     _instagramPublishState.value = InstagramPublishState.Idle
+    _facebookPublishState.value = FacebookPublishState.Idle
     isProcessingReveal = false
     val nextStage =
       if (lastSourceFromGallery) PerformanceStage.SourceChoice else PerformanceStage.Camera
@@ -741,8 +840,12 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             launchAutoSaveToGallery(finalPhoto)
           }
 
-          if (finalPhoto != null && onlineModeEnabled.value) {
-            enqueueInstagramPublish(finalPhoto)
+          if (finalPhoto != null && (onlineModeEnabled.value || postToFacebookPage.value)) {
+            enqueueSocialPublish(
+              photo = finalPhoto,
+              publishInstagram = onlineModeEnabled.value,
+              publishFacebook = postToFacebookPage.value,
+            )
           }
 
           _destination.value =
@@ -774,49 +877,114 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun triggerManualInstagramPublish(photo: GalleryPhoto) {
-    enqueueInstagramPublish(photo)
+    triggerManualSocialPublish(photo)
   }
 
-  private fun enqueueInstagramPublish(photo: GalleryPhoto) {
+  fun triggerManualSocialPublish(photo: GalleryPhoto) {
     val settings = instagramTokenStore.getSettings()
-    if (!settings.hasInstagramCredentials) {
-      _instagramPublishState.value =
-        InstagramPublishState.Failed(
-          message = "Enter Instagram User ID & Token in Options",
-          missingConfig = true,
-        )
-      return
+    val igEnabled = onlineModeEnabled.value
+    val fbEnabled = postToFacebookPage.value
+    val pubIg =
+      when {
+        igEnabled || fbEnabled -> igEnabled
+        settings.hasInstagramCredentials -> true
+        else -> !settings.hasFacebookCredentials
+      }
+    val pubFb =
+      when {
+        igEnabled || fbEnabled -> fbEnabled
+        else -> settings.hasFacebookCredentials
+      }
+    enqueueSocialPublish(
+      photo = photo,
+      publishInstagram = pubIg,
+      publishFacebook = pubFb,
+    )
+  }
+
+  private fun enqueueSocialPublish(
+    photo: GalleryPhoto,
+    publishInstagram: Boolean,
+    publishFacebook: Boolean,
+  ) {
+    if (!publishInstagram && !publishFacebook) return
+    val settings = instagramTokenStore.getSettings()
+
+    var runIg = publishInstagram
+    var runFb = publishFacebook
+
+    if (runIg) {
+      when {
+        !settings.hasInstagramCredentials -> {
+          _instagramPublishState.value =
+            InstagramPublishState.Failed(
+              message = "Enter Instagram Access Token in Options",
+              missingConfig = true,
+            )
+          runIg = false
+        }
+        !settings.hasCloudinaryCredentials -> {
+          _instagramPublishState.value =
+            InstagramPublishState.Failed(
+              message = "Enter Cloudinary Cloud Name & Preset in Options",
+              missingConfig = true,
+            )
+          runIg = false
+        }
+        settings.isExpired() -> {
+          _instagramPublishState.value =
+            InstagramPublishState.Failed(
+              message = InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE,
+              authExpired = true,
+            )
+          runIg = false
+        }
+      }
+    } else {
+      _instagramPublishState.value = InstagramPublishState.Idle
     }
-    if (!settings.hasCloudinaryCredentials) {
-      _instagramPublishState.value =
-        InstagramPublishState.Failed(
-          message = "Enter Cloudinary Cloud Name & Preset in Options",
-          missingConfig = true,
-        )
-      return
+
+    if (runFb) {
+      when {
+        !settings.hasFacebookCredentials -> {
+          _facebookPublishState.value =
+            FacebookPublishState.Failed(
+              message = "Enter Facebook Page ID & Token in Options",
+              missingConfig = true,
+            )
+          runFb = false
+        }
+        !settings.hasCloudinaryCredentials -> {
+          _facebookPublishState.value =
+            FacebookPublishState.Failed(
+              message = "Enter Cloudinary Cloud Name & Preset in Options",
+              missingConfig = true,
+            )
+          runFb = false
+        }
+      }
+    } else {
+      _facebookPublishState.value = FacebookPublishState.Idle
     }
-    if (settings.isExpired()) {
-      _instagramPublishState.value =
-        InstagramPublishState.Failed(
-          message = InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE,
-          authExpired = true,
-        )
-      return
-    }
+
+    if (!runIg && !runFb) return
 
     val target = instagramShareTarget.value
     val request =
       InstagramPublishWorker.buildWorkRequest(
         imagePath = photo.filePath,
         target = target,
+        publishInstagram = runIg,
+        publishFacebook = runFb,
       )
     val wm = WorkManager.getInstance(getApplication())
     wm.enqueueUniqueWork(
-      "mindprint_ig_publish_${photo.id}",
+      "mindprint_social_publish_${photo.id}",
       ExistingWorkPolicy.REPLACE,
       request,
     )
-    _instagramPublishState.value = InstagramPublishState.Publishing("Queued for Instagram")
+    if (runIg) _instagramPublishState.value = InstagramPublishState.Publishing("Queued for Instagram")
+    if (runFb) _facebookPublishState.value = FacebookPublishState.Publishing("Queued for Facebook")
 
     workObserverJob?.cancel()
     workObserverJob =
@@ -825,46 +993,91 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           if (info == null) return@collect
           when (info.state) {
             WorkInfo.State.ENQUEUED -> {
-              _instagramPublishState.value =
-                InstagramPublishState.Publishing("Waiting for network…")
+              if (runIg) _instagramPublishState.value = InstagramPublishState.Publishing("Waiting for network…")
+              if (runFb) _facebookPublishState.value = FacebookPublishState.Publishing("Waiting for network…")
             }
             WorkInfo.State.RUNNING -> {
               val step =
                 info.progress.getString(InstagramPublishWorker.KEY_PROGRESS_STEP)
-                  ?: "Publishing to Instagram…"
-              _instagramPublishState.value = InstagramPublishState.Publishing(step)
+                  ?: "Uploading & publishing…"
+              if (runIg) _instagramPublishState.value = InstagramPublishState.Publishing(step)
+              if (runFb) _facebookPublishState.value = FacebookPublishState.Publishing(step)
             }
-            WorkInfo.State.SUCCEEDED -> {
-              val mediaId = info.outputData.getString(InstagramPublishWorker.KEY_MEDIA_ID).orEmpty()
-              val uname = info.outputData.getString(InstagramPublishWorker.KEY_USERNAME).orEmpty()
-              _instagramPublishState.value =
-                InstagramPublishState.Published(
-                  mediaId = mediaId,
-                  target = target,
-                  username = uname,
-                )
-              _statusBanner.value =
-                if (uname.isNotBlank()) "Published to @$uname" else "Published to Instagram"
-              // Refresh settings state in case worker refreshed token without mutating stored fields
-              instagramTokenStore.reload()
-            }
+            WorkInfo.State.SUCCEEDED,
             WorkInfo.State.FAILED,
             WorkInfo.State.CANCELLED -> {
-              val err =
-                info.outputData.getString(InstagramPublishWorker.KEY_ERROR_MESSAGE)
-                  ?: "Instagram publish failed"
-              val expired = info.outputData.getBoolean(InstagramPublishWorker.KEY_AUTH_EXPIRED, false)
-              val missing = info.outputData.getBoolean(InstagramPublishWorker.KEY_MISSING_CONFIG, false)
-              _instagramPublishState.value =
-                InstagramPublishState.Failed(
-                  message = err,
-                  authExpired = expired,
-                  missingConfig = missing,
-                )
-              _statusBanner.value = err
+              val out = info.outputData
+              val igRequested = out.getBoolean(InstagramPublishWorker.KEY_IG_REQUESTED, runIg)
+              val fbRequested = out.getBoolean(InstagramPublishWorker.KEY_FB_REQUESTED, runFb)
+              val bannerParts = mutableListOf<String>()
+
+              if (runIg && igRequested) {
+                val igOk = out.getBoolean(InstagramPublishWorker.KEY_IG_SUCCEEDED, false)
+                if (igOk) {
+                  val mediaId = out.getString(InstagramPublishWorker.KEY_MEDIA_ID).orEmpty()
+                  val uname = out.getString(InstagramPublishWorker.KEY_USERNAME).orEmpty()
+                  _instagramPublishState.value =
+                    InstagramPublishState.Published(
+                      mediaId = mediaId,
+                      target = target,
+                      username = uname,
+                    )
+                  bannerParts +=
+                    if (uname.isNotBlank()) "Instagram: @$uname" else "Instagram: Published"
+                } else {
+                  val err = out.getString(InstagramPublishWorker.KEY_IG_ERROR) ?: "Instagram publish failed"
+                  val rawErr = out.getString(InstagramPublishWorker.KEY_IG_RAW_ERROR)
+                  val expired = out.getBoolean(InstagramPublishWorker.KEY_IG_AUTH_EXPIRED, false)
+                  val missing = out.getBoolean(InstagramPublishWorker.KEY_IG_MISSING_CONFIG, false)
+                  _instagramPublishState.value =
+                    InstagramPublishState.Failed(
+                      message = err,
+                      rawDetail = rawErr,
+                      authExpired = expired,
+                      missingConfig = missing,
+                    )
+                  bannerParts += "Instagram: $err"
+                }
+              }
+
+              if (runFb && fbRequested) {
+                val fbOk = out.getBoolean(InstagramPublishWorker.KEY_FB_SUCCEEDED, false)
+                if (fbOk) {
+                  val postId = out.getString(InstagramPublishWorker.KEY_FB_POST_ID).orEmpty()
+                  val postUrl = out.getString(InstagramPublishWorker.KEY_FB_POST_URL).orEmpty()
+                  val pageName = out.getString(InstagramPublishWorker.KEY_FB_PAGE_NAME).orEmpty()
+                  _facebookPublishState.value =
+                    FacebookPublishState.Published(
+                      postId = postId,
+                      postUrl = postUrl,
+                      pageName = pageName,
+                    )
+                  bannerParts +=
+                    if (pageName.isNotBlank()) "Facebook: $pageName" else "Facebook: Published"
+                } else {
+                  val err = out.getString(InstagramPublishWorker.KEY_FB_ERROR) ?: "Facebook publish failed"
+                  val rawErr = out.getString(InstagramPublishWorker.KEY_FB_RAW_ERROR)
+                  val expired = out.getBoolean(InstagramPublishWorker.KEY_FB_AUTH_EXPIRED, false)
+                  val missing = out.getBoolean(InstagramPublishWorker.KEY_FB_MISSING_CONFIG, false)
+                  _facebookPublishState.value =
+                    FacebookPublishState.Failed(
+                      message = err,
+                      rawDetail = rawErr,
+                      authExpired = expired,
+                      missingConfig = missing,
+                    )
+                  bannerParts += "Facebook: $err"
+                }
+              }
+
+              if (bannerParts.isNotEmpty()) {
+                _statusBanner.value = bannerParts.joinToString(" · ")
+              }
+              instagramTokenStore.reload()
             }
             WorkInfo.State.BLOCKED -> {
-              _instagramPublishState.value = InstagramPublishState.Publishing("Waiting to publish…")
+              if (runIg) _instagramPublishState.value = InstagramPublishState.Publishing("Waiting to publish…")
+              if (runFb) _facebookPublishState.value = FacebookPublishState.Publishing("Waiting to publish…")
             }
           }
         }

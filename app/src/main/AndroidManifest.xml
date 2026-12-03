@@ -16,6 +16,8 @@
 
     <queries>
         <package android:name="com.instagram.android" />
+        <package android:name="com.facebook.katana" />
+        <package android:name="com.facebook.lite" />
     </queries>
 
     <application
@@ -30,7 +32,6 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="@string/app_name"
             android:launchMode="singleTop"
             android:theme="@style/Theme.MyApplication">
             <intent-filter>

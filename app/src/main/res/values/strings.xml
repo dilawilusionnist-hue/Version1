@@ -4,7 +4,7 @@
     <string name="action_performance">Performance</string>
     <string name="action_performance_desc">Camera capture, gallery &amp; stealth reveal</string>
     <string name="action_options">Options</string>
-    <string name="action_options_desc">Wallpapers, Instagram &amp; guide</string>
+    <string name="action_options_desc">Wallpapers, social publishing &amp; guide</string>
     <string name="camera_permission_title">Camera Access Required</string>
     <string name="camera_permission_body">Mind-Print needs camera access to capture photos during your performance.</string>
     <string name="grant_permission">Grant Camera Access</string>
@@ -28,7 +28,6 @@
     <string name="option_reset_title">Reset &amp; Delete Last Photo</string>
     <string name="option_reset_desc">Remove the most recent performance photo from the app gallery</string>
     <string name="detecting_card_title">Detecting</string>
-    <string name="detecting_card_subtitle">Aligning corners &amp; verifying blank card</string>
     <string name="detection_failed_title">Card Not Detected</string>
     <string name="detection_failed_body">Blank white card not detected, retake</string>
     <string name="detection_failed_low_edge_confidence">Edges not clear, use a darker background</string>
@@ -49,7 +48,7 @@
     <string name="mode_offline_label">Offline</string>
     <string name="mode_online_label">Online</string>
     <string name="mode_offline_pill">Mode: Offline</string>
-    <string name="mode_online_pill">Mode: Online · Instagram</string>
+    <string name="mode_online_pill">Mode: Online · Auto-Post</string>
     <string name="option_instagram_section_title">Instagram publishing</string>
     <string name="option_online_mode_title">Online Mode (Instagram)</string>
     <string name="option_online_mode_desc">When ON, entering the card PIN uploads &amp; publishes automatically in the background</string>
@@ -58,6 +57,14 @@
     <string name="option_cloudinary_cloud_label">Cloudinary Cloud Name</string>
     <string name="option_cloudinary_preset_label">Cloudinary Unsigned Upload Preset</string>
     <string name="option_ig_caption_label">Default caption (optional)</string>
+    <string name="option_facebook_section_title">Facebook Page publishing</string>
+    <string name="option_post_facebook_title">Post to Facebook Page</string>
+    <string name="option_post_facebook_desc">Publish the final photo directly to your Facebook Page in parallel</string>
+    <string name="option_fb_page_id_label">Facebook Page ID</string>
+    <string name="option_fb_page_token_label">Facebook Page Access Token</string>
+    <string name="action_test_facebook">Test Facebook</string>
+    <string name="facebook_chip_connected">Connected (%1$s)</string>
+    <string name="facebook_chip_not_configured">Not configured</string>
     <string name="action_save_credentials">Save</string>
     <string name="action_test_instagram">Test Instagram</string>
     <string name="action_test_cloudinary">Test Cloudinary</string>
@@ -66,6 +73,10 @@
     <string name="option_instagram_link_label">Instagram Profile Link</string>
     <string name="option_instagram_link_hint">https://instagram.com/your_username or @username</string>
     <string name="option_instagram_clear">Clear Credentials</string>
+    <string name="confirm_clear_credentials_title">Clear all publishing credentials?</string>
+    <string name="confirm_clear_credentials_body">This removes saved Instagram, Facebook Page, and Cloudinary credentials from encrypted storage.</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm_clear">Clear All</string>
     <string name="option_instagram_open_profile">Open Profile</string>
     <string name="instagram_target_feed">Publication (Feed)</string>
     <string name="instagram_target_story">Story</string>
@@ -73,8 +84,8 @@
     <string name="action_retry_instagram">Retry Publish</string>
     <string name="action_share_feed_short">Feed</string>
     <string name="action_share_story_short">Story</string>
-    <string name="instagram_publishing">Publishing to Instagram…</string>
-    <string name="instagram_published">Published to Instagram</string>
+    <string name="action_share_facebook_short">Facebook</string>
     <string name="instagram_not_installed">Instagram app not found — opened share sheet</string>
+    <string name="facebook_not_installed">Facebook app not found — opened share sheet</string>
     <string name="home_guide_icon_desc">Introduction and how to use guide</string>
 </resources>

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect as AndroidRect
 import android.util.Log
+import androidx.core.graphics.scale
 import com.example.model.DetectedCardQuad
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
@@ -266,7 +267,11 @@ object BlankCardProcessor {
     val sh = (source.height * scale).roundToInt().coerceAtLeast(64)
 
     val smallBmp =
-      if (scale < 1f) Bitmap.createScaledBitmap(source, sw, sh, true) else source
+      try {
+        if (scale < 1f) source.scale(sw, sh) else source
+      } catch (_: OutOfMemoryError) {
+        return emptyList()
+      }
     val rgba = Mat()
     val bgr = Mat()
     Utils.bitmapToMat(smallBmp, rgba)

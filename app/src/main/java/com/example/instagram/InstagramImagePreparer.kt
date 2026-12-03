@@ -7,7 +7,9 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
-import android.media.ExifInterface
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
+import androidx.exifinterface.media.ExifInterface
 import com.example.data.InstagramShareTarget
 import java.io.File
 import java.io.FileOutputStream
@@ -17,7 +19,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Prepares a separate JPEG upload copy for Instagram Graph API:
+ * Prepares a separate JPEG upload copy for Instagram/Facebook Graph API:
  * - Never touches or modifies the original gallery file.
  * - For FEED posts, ensures aspect ratio sits within Meta's required [4:5 .. 1.91:1] (0.80..1.91).
  *   Portrait photos outside 4:5 (e.g. 3:4 or 5:7) are centered over a smooth blurred background
@@ -68,13 +70,10 @@ object InstagramImagePreparer {
         }
       }
       if (!written && (!outFile.exists() || outFile.length() >= MAX_UPLOAD_BYTES)) {
-        // Last resort scale down slightly if massive bitmap exceeded 8 MB even at q=52
         val half =
-          Bitmap.createScaledBitmap(
-            preparedBitmap,
+          preparedBitmap.scale(
             (preparedBitmap.width * 0.75f).roundToInt().coerceAtLeast(1),
             (preparedBitmap.height * 0.75f).roundToInt().coerceAtLeast(1),
-            true,
           )
         FileOutputStream(outFile).use { out ->
           half.compress(Bitmap.CompressFormat.JPEG, 82, out)
@@ -82,6 +81,9 @@ object InstagramImagePreparer {
         half.recycle()
       }
       if (outFile.exists() && outFile.length() in 1L until MAX_UPLOAD_BYTES) outFile else null
+    } catch (_: Throwable) {
+      runCatching { outFile.delete() }
+      null
     } finally {
       preparedBitmap.recycle()
     }
@@ -98,11 +100,9 @@ object InstagramImagePreparer {
     val scaledSource =
       if (max(srcW, srcH) > maxSide) {
         val scale = maxSide.toFloat() / max(srcW, srcH).toFloat()
-        Bitmap.createScaledBitmap(
-          source,
+        source.scale(
           (srcW * scale).roundToInt().coerceAtLeast(1),
           (srcH * scale).roundToInt().coerceAtLeast(1),
-          true,
         )
       } else {
         source
@@ -130,15 +130,14 @@ object InstagramImagePreparer {
       targetH = ceil(w / MAX_FEED_RATIO).toInt().coerceAtLeast(h)
     }
 
-    val canvasBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+    val canvasBmp = createBitmap(targetW, targetH)
     val canvas = Canvas(canvasBmp)
     canvas.drawColor(Color.BLACK)
 
-    // Smooth blurred backdrop by heavy downscale + filtered upscale
     val blurW = (targetW / 24).coerceIn(12, 64)
     val blurH = (targetH / 24).coerceIn(12, 64)
-    val tiny = Bitmap.createScaledBitmap(scaledSource, blurW, blurH, true)
-    val blurredBg = Bitmap.createScaledBitmap(tiny, targetW, targetH, true)
+    val tiny = scaledSource.scale(blurW, blurH)
+    val blurredBg = tiny.scale(targetW, targetH)
     tiny.recycle()
 
     val bgSrcRect = computeCenterCropRect(blurredBg.width, blurredBg.height, targetW, targetH)
@@ -146,7 +145,6 @@ object InstagramImagePreparer {
     canvas.drawBitmap(blurredBg, bgSrcRect, Rect(0, 0, targetW, targetH), paint)
     blurredBg.recycle()
 
-    // Subtle dark scrim so centered photo edges pop cleanly
     canvas.drawColor(Color.argb(95, 0, 0, 0))
 
     val left = (targetW - w) / 2
@@ -182,12 +180,23 @@ object InstagramImagePreparer {
     while (max(bounds.outWidth, bounds.outHeight) / sample > 2880) {
       sample *= 2
     }
-    val opts =
-      BitmapFactory.Options().apply {
-        inSampleSize = sample
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-      }
-    val raw = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+    var raw: Bitmap? = null
+    repeat(3) {
+      if (raw != null) return@repeat
+      val opts =
+        BitmapFactory.Options().apply {
+          inSampleSize = sample
+          inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+      raw =
+        try {
+          BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (_: OutOfMemoryError) {
+          sample *= 2
+          null
+        }
+    }
+    val decodedRaw = raw ?: return null
 
     val rotation =
       runCatching {
@@ -200,10 +209,14 @@ object InstagramImagePreparer {
         }
       }.getOrDefault(0f)
 
-    if (rotation == 0f) return raw
-    val m = Matrix().apply { postRotate(rotation) }
-    val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-    if (rotated !== raw) raw.recycle()
-    return rotated
+    if (rotation == 0f) return decodedRaw
+    return try {
+      val m = Matrix().apply { postRotate(rotation) }
+      val rotated = Bitmap.createBitmap(decodedRaw, 0, 0, decodedRaw.width, decodedRaw.height, m, true)
+      if (rotated !== decodedRaw) decodedRaw.recycle()
+      rotated
+    } catch (_: OutOfMemoryError) {
+      decodedRaw
+    }
   }
 }

@@ -2,6 +2,7 @@ package com.example.instagram
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,9 +10,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Stores Instagram User ID, Access Token, Cloudinary credentials, default caption, and token dates
- * in Android Keystore-backed [EncryptedSharedPreferences]. Excluded from Android backups via
- * `backup_rules.xml` and `data_extraction_rules.xml`. Never logs tokens.
+ * Stores Instagram User ID, Instagram Access Token, Facebook Page ID, Facebook Page Access Token,
+ * Cloudinary credentials, default caption, and token dates in Android Keystore-backed
+ * [EncryptedSharedPreferences]. Excluded from Android backups via `backup_rules.xml` and
+ * `data_extraction_rules.xml`. Never logs tokens.
  */
 class SecureInstagramTokenStore(
   context: Context,
@@ -35,13 +37,17 @@ class SecureInstagramTokenStore(
     cloudinaryCloudName: String,
     cloudinaryUploadPreset: String,
     defaultCaption: String,
+    facebookPageId: String = readSettingsSync().facebookPageId,
+    facebookPageAccessToken: String = readSettingsSync().facebookPageAccessToken,
   ): InstagramSettings {
     val previous = readSettingsSync()
-    val cleanUserId = instagramUserId.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
+    val cleanUserId = sanitizeCredentialField(instagramUserId)
     val cleanToken = sanitizeInstagramToken(instagramAccessToken)
-    val cleanCloud = cloudinaryCloudName.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
-    val cleanPreset = cloudinaryUploadPreset.trim().replace("\r", "").replace("\n", "")
+    val cleanCloud = sanitizeCredentialField(cloudinaryCloudName)
+    val cleanPreset = sanitizeCredentialField(cloudinaryUploadPreset)
     val cleanCaption = defaultCaption.trim()
+    val cleanFbPageId = sanitizeCredentialField(facebookPageId)
+    val cleanFbToken = sanitizeInstagramToken(facebookPageAccessToken)
 
     val now = clockMs()
     val tokenChanged = cleanToken != previous.instagramAccessToken
@@ -57,10 +63,16 @@ class SecureInstagramTokenStore(
         tokenChanged || previous.tokenExpiresAtEpochMs <= 0L -> nextAddedAt + InstagramSettings.SIXTY_DAYS_MS
         else -> previous.tokenExpiresAtEpochMs
       }
-    val nextUsername = if (tokenChanged || cleanUserId != previous.instagramUserId) "" else previous.verifiedUsername
-    val nextAccountType = if (tokenChanged || cleanUserId != previous.instagramUserId) "" else previous.verifiedAccountType
+    val nextUsername =
+      if (tokenChanged || cleanUserId != previous.instagramUserId) "" else previous.verifiedUsername
+    val nextAccountType =
+      if (tokenChanged || cleanUserId != previous.instagramUserId) "" else previous.verifiedAccountType
 
-    prefs.edit().apply {
+    val fbChanged =
+      cleanFbPageId != previous.facebookPageId || cleanFbToken != previous.facebookPageAccessToken
+    val nextFbPageName = if (fbChanged) "" else previous.verifiedFacebookPageName
+
+    prefs.edit {
       putString(KEY_IG_USER_ID, cleanUserId)
       putString(KEY_IG_ACCESS_TOKEN, cleanToken)
       putString(KEY_CLOUDINARY_CLOUD, cleanCloud)
@@ -70,7 +82,10 @@ class SecureInstagramTokenStore(
       putLong(KEY_TOKEN_EXPIRES_AT, nextExpiresAt)
       putString(KEY_VERIFIED_USERNAME, nextUsername)
       putString(KEY_VERIFIED_ACCOUNT_TYPE, nextAccountType)
-    }.apply()
+      putString(KEY_FB_PAGE_ID, cleanFbPageId)
+      putString(KEY_FB_PAGE_ACCESS_TOKEN, cleanFbToken)
+      putString(KEY_VERIFIED_FB_PAGE_NAME, nextFbPageName)
+    }
 
     return readSettingsSync().also { _settingsFlow.value = it }
   }
@@ -81,13 +96,29 @@ class SecureInstagramTokenStore(
     accountType: String,
   ): InstagramSettings {
     val current = readSettingsSync()
-    prefs.edit().apply {
-      if (!userId.isNullOrBlank() && current.instagramUserId.isBlank()) {
-        putString(KEY_IG_USER_ID, userId.trim())
+    val cleanUserId = userId?.let(::sanitizeCredentialField).orEmpty()
+    prefs.edit {
+      if (cleanUserId.isNotBlank() && current.instagramUserId.isBlank()) {
+        putString(KEY_IG_USER_ID, cleanUserId)
       }
       putString(KEY_VERIFIED_USERNAME, username.trim())
       putString(KEY_VERIFIED_ACCOUNT_TYPE, accountType.trim())
-    }.apply()
+    }
+    return readSettingsSync().also { _settingsFlow.value = it }
+  }
+
+  fun updateVerifiedFacebookPage(
+    pageId: String? = null,
+    pageName: String,
+  ): InstagramSettings {
+    val current = readSettingsSync()
+    val cleanPageId = pageId?.let(::sanitizeCredentialField).orEmpty()
+    prefs.edit {
+      if (cleanPageId.isNotBlank() && current.facebookPageId.isBlank()) {
+        putString(KEY_FB_PAGE_ID, cleanPageId)
+      }
+      putString(KEY_VERIFIED_FB_PAGE_NAME, pageName.trim())
+    }
     return readSettingsSync().also { _settingsFlow.value = it }
   }
 
@@ -96,30 +127,34 @@ class SecureInstagramTokenStore(
     addedAtEpochMs: Long,
     expiresAtEpochMs: Long,
   ): InstagramSettings {
-    prefs.edit().apply {
+    prefs.edit {
       putString(KEY_IG_ACCESS_TOKEN, sanitizeInstagramToken(newToken))
       putLong(KEY_TOKEN_ADDED_AT, addedAtEpochMs)
       putLong(KEY_TOKEN_EXPIRES_AT, expiresAtEpochMs)
-    }.apply()
+    }
     return readSettingsSync().also { _settingsFlow.value = it }
   }
 
   fun clearAll(): InstagramSettings {
-    prefs.edit().clear().apply()
+    prefs.edit { clear() }
     return readSettingsSync().also { _settingsFlow.value = it }
   }
 
   private fun readSettingsSync(): InstagramSettings =
     InstagramSettings(
-      instagramUserId = prefs.getString(KEY_IG_USER_ID, "").orEmpty().replace(Regex("[\\s\\u00A0\\r\\n]+"), ""),
+      instagramUserId = sanitizeCredentialField(prefs.getString(KEY_IG_USER_ID, "").orEmpty()),
       instagramAccessToken = sanitizeInstagramToken(prefs.getString(KEY_IG_ACCESS_TOKEN, "").orEmpty()),
-      cloudinaryCloudName = prefs.getString(KEY_CLOUDINARY_CLOUD, "").orEmpty().trim(),
-      cloudinaryUploadPreset = prefs.getString(KEY_CLOUDINARY_PRESET, "").orEmpty().trim(),
+      cloudinaryCloudName = sanitizeCredentialField(prefs.getString(KEY_CLOUDINARY_CLOUD, "").orEmpty()),
+      cloudinaryUploadPreset = sanitizeCredentialField(prefs.getString(KEY_CLOUDINARY_PRESET, "").orEmpty()),
       defaultCaption = prefs.getString(KEY_DEFAULT_CAPTION, "").orEmpty().trim(),
       tokenAddedAtEpochMs = prefs.getLong(KEY_TOKEN_ADDED_AT, 0L),
       tokenExpiresAtEpochMs = prefs.getLong(KEY_TOKEN_EXPIRES_AT, 0L),
       verifiedUsername = prefs.getString(KEY_VERIFIED_USERNAME, "").orEmpty().trim(),
       verifiedAccountType = prefs.getString(KEY_VERIFIED_ACCOUNT_TYPE, "").orEmpty().trim(),
+      facebookPageId = sanitizeCredentialField(prefs.getString(KEY_FB_PAGE_ID, "").orEmpty()),
+      facebookPageAccessToken =
+        sanitizeInstagramToken(prefs.getString(KEY_FB_PAGE_ACCESS_TOKEN, "").orEmpty()),
+      verifiedFacebookPageName = prefs.getString(KEY_VERIFIED_FB_PAGE_NAME, "").orEmpty().trim(),
     )
 
   companion object {
@@ -134,6 +169,9 @@ class SecureInstagramTokenStore(
     private const val KEY_TOKEN_EXPIRES_AT = "token_expires_at_epoch_ms"
     private const val KEY_VERIFIED_USERNAME = "verified_username"
     private const val KEY_VERIFIED_ACCOUNT_TYPE = "verified_account_type"
+    private const val KEY_FB_PAGE_ID = "fb_page_id"
+    private const val KEY_FB_PAGE_ACCESS_TOKEN = "fb_page_access_token"
+    private const val KEY_VERIFIED_FB_PAGE_NAME = "verified_fb_page_name"
 
     fun createEncryptedPrefs(context: Context): SharedPreferences {
       return try {

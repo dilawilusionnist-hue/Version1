@@ -22,71 +22,231 @@ import com.example.R
 import com.example.data.InstagramShareTarget
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
+import org.json.JSONObject
 
 class InstagramPublishWorker(
   appContext: Context,
   workerParams: WorkerParameters,
 ) : CoroutineWorker(appContext, workerParams) {
 
+  private data class PublishCheckpoint(
+    val cloudinaryUrl: String = "",
+    val igDone: Boolean = false,
+    val igMediaId: String = "",
+    val igUsername: String = "",
+    val fbDone: Boolean = false,
+    val fbPostId: String = "",
+    val fbPostUrl: String = "",
+    val fbPageName: String = "",
+  )
+
   override suspend fun doWork(): Result {
     val imagePath = inputData.getString(KEY_IMAGE_PATH).orEmpty()
     val targetName = inputData.getString(KEY_TARGET) ?: InstagramShareTarget.FEED.name
     val target = runCatching { InstagramShareTarget.valueOf(targetName) }.getOrDefault(InstagramShareTarget.FEED)
     val captionOverride = inputData.getString(KEY_CAPTION_OVERRIDE)
+    val publishIg = inputData.getBoolean(KEY_PUBLISH_INSTAGRAM, true)
+    val publishFb = inputData.getBoolean(KEY_PUBLISH_FACEBOOK, false)
+
+    if (!publishIg && !publishFb) {
+      return Result.success()
+    }
 
     val sourceFile = File(imagePath)
     if (!sourceFile.exists() || !sourceFile.isFile || sourceFile.length() == 0L) {
-      val msg = "Photo file missing for Instagram upload"
-      postNotification(title = "Instagram publish failed", body = msg)
-      return Result.failure(workDataOf(KEY_ERROR_MESSAGE to msg))
+      val msg = "Photo file missing for social upload"
+      postNotification(title = "Publish failed", body = msg)
+      return Result.failure(
+        workDataOf(
+          KEY_IG_REQUESTED to publishIg,
+          KEY_IG_SUCCEEDED to false,
+          KEY_IG_ERROR to msg,
+          KEY_FB_REQUESTED to publishFb,
+          KEY_FB_SUCCEEDED to false,
+          KEY_FB_ERROR to msg,
+        ),
+      )
     }
 
     val tokenStore = SecureInstagramTokenStore(applicationContext)
     val settings = tokenStore.getSettings()
-    if (!settings.hasInstagramCredentials) {
-      val msg = "Enter Instagram User ID and Access Token in Options"
-      postNotification(title = "Instagram not configured", body = msg)
-      return Result.failure(
-        workDataOf(KEY_ERROR_MESSAGE to msg, KEY_MISSING_CONFIG to true),
-      )
-    }
-    if (!settings.hasCloudinaryCredentials) {
-      val msg = "Enter Cloudinary Cloud Name and Unsigned Preset in Options"
-      postNotification(title = "Cloudinary not configured", body = msg)
-      return Result.failure(
-        workDataOf(KEY_ERROR_MESSAGE to msg, KEY_MISSING_CONFIG to true),
-      )
-    }
+    val checkpointFile = checkpointFileFor(applicationContext.cacheDir, imagePath, target)
+    var checkpoint = loadCheckpoint(checkpointFile)
 
-    val preparedCopy =
-      InstagramImagePreparer.prepareUploadCopy(
-        sourceFile = sourceFile,
-        cacheDir = applicationContext.cacheDir,
-        target = target,
+    val igMissingMsg =
+      when {
+        !publishIg -> null
+        !settings.hasInstagramCredentials -> "Enter Instagram Access Token in Options"
+        !settings.hasCloudinaryCredentials -> "Enter Cloudinary Cloud Name & Unsigned Preset in Options"
+        else -> null
+      }
+    val fbMissingMsg =
+      when {
+        !publishFb -> null
+        !settings.hasFacebookCredentials -> "Enter Facebook Page ID & Page Access Token in Options"
+        !settings.hasCloudinaryCredentials -> "Enter Cloudinary Cloud Name & Unsigned Preset in Options"
+        else -> null
+      }
+
+    val needIgCall = publishIg && !checkpoint.igDone && igMissingMsg == null
+    val needFbCall = publishFb && !checkpoint.fbDone && fbMissingMsg == null
+
+    if (!needIgCall && !needFbCall && !checkpoint.igDone && !checkpoint.fbDone) {
+      val firstErr = igMissingMsg ?: fbMissingMsg ?: "Social publishing not configured"
+      postNotification(title = "Publish not configured", body = firstErr)
+      return Result.failure(
+        workDataOf(
+          KEY_IG_REQUESTED to publishIg,
+          KEY_IG_SUCCEEDED to false,
+          KEY_IG_ERROR to igMissingMsg,
+          KEY_IG_MISSING_CONFIG to (igMissingMsg != null),
+          KEY_FB_REQUESTED to publishFb,
+          KEY_FB_SUCCEEDED to false,
+          KEY_FB_ERROR to fbMissingMsg,
+          KEY_FB_MISSING_CONFIG to (fbMissingMsg != null),
+        ),
       )
-    if (preparedCopy == null) {
-      val msg = "Could not prepare JPEG upload copy under 8 MB"
-      postNotification(title = "Instagram publish failed", body = msg)
-      return Result.failure(workDataOf(KEY_ERROR_MESSAGE to msg))
     }
 
     val apiClient = InstagramGraphApiClient()
-    return try {
-      setProgress(workDataOf(KEY_PROGRESS_STEP to "Preparing upload"))
-      val res =
-        apiClient.publishImage(
-          settings = settings,
-          preparedUploadFile = preparedCopy,
+    val preparedCopy =
+      if (checkpoint.cloudinaryUrl.isBlank() && (needIgCall || needFbCall)) {
+        InstagramImagePreparer.prepareUploadCopy(
+          sourceFile = sourceFile,
+          cacheDir = applicationContext.cacheDir,
           target = target,
-          captionOverride = captionOverride,
-          onProgress = { step ->
-            setProgressAsync(workDataOf(KEY_PROGRESS_STEP to step))
-          },
         )
+      } else {
+        null
+      }
 
-      when (res) {
+    if (checkpoint.cloudinaryUrl.isBlank() && (needIgCall || needFbCall) && preparedCopy == null) {
+      val msg = "Could not prepare JPEG upload copy under 8 MB"
+      postNotification(title = "Publish failed", body = msg)
+      return Result.failure(
+        workDataOf(
+          KEY_IG_REQUESTED to publishIg,
+          KEY_IG_SUCCEEDED to checkpoint.igDone,
+          KEY_IG_ERROR to msg,
+          KEY_FB_REQUESTED to publishFb,
+          KEY_FB_SUCCEEDED to checkpoint.fbDone,
+          KEY_FB_ERROR to msg,
+        ),
+      )
+    }
+
+    return try {
+      var secureUrl = checkpoint.cloudinaryUrl
+      var uploadFailure: InstagramApiResult.Failure? = null
+
+      if (secureUrl.isBlank() && preparedCopy != null) {
+        setProgress(workDataOf(KEY_PROGRESS_STEP to "Uploading photo to Cloudinary"))
+        when (
+          val uploadRes =
+            apiClient.uploadToCloudinary(
+              cloudName = settings.cloudinaryCloudName,
+              uploadPreset = settings.cloudinaryUploadPreset,
+              imageFile = preparedCopy,
+            )
+        ) {
+          is InstagramApiResult.Success -> {
+            secureUrl = uploadRes.data
+            checkpoint = checkpoint.copy(cloudinaryUrl = secureUrl)
+            saveCheckpoint(checkpointFile, checkpoint)
+          }
+          is InstagramApiResult.Failure -> {
+            uploadFailure = uploadRes
+          }
+        }
+      }
+
+      if (uploadFailure != null) {
+        val retryable =
+          (uploadFailure.code == InstagramErrorCode.NETWORK_ERROR ||
+            uploadFailure.code == InstagramErrorCode.RATE_LIMIT) &&
+            runAttemptCount < MAX_AUTO_RETRIES
+        if (retryable) {
+          return Result.retry()
+        }
+        deleteCheckpoint(checkpointFile)
+        postNotification(title = "Cloudinary upload failed", body = uploadFailure.message)
+        return Result.failure(
+          workDataOf(
+            KEY_IG_REQUESTED to publishIg,
+            KEY_IG_SUCCEEDED to checkpoint.igDone,
+            KEY_IG_ERROR to uploadFailure.message,
+            KEY_IG_RAW_ERROR to uploadFailure.rawDetail,
+            KEY_IG_MISSING_CONFIG to (uploadFailure.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG),
+            KEY_FB_REQUESTED to publishFb,
+            KEY_FB_SUCCEEDED to checkpoint.fbDone,
+            KEY_FB_ERROR to uploadFailure.message,
+            KEY_FB_RAW_ERROR to uploadFailure.rawDetail,
+            KEY_FB_MISSING_CONFIG to (uploadFailure.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG),
+          ),
+        )
+      }
+
+      val effectiveCaption =
+        captionOverride?.trim()?.takeIf { it.isNotEmpty() } ?: settings.defaultCaption.trim()
+
+      val (igRes, fbRes) =
+        supervisorScope {
+          val igTask =
+            if (needIgCall) {
+              async {
+                apiClient.publishInstagramWithUrl(
+                  settings = settings,
+                  secureUrl = secureUrl,
+                  target = target,
+                  captionOverride = effectiveCaption,
+                  onProgress = { step ->
+                    setProgressAsync(workDataOf(KEY_PROGRESS_STEP to step))
+                  },
+                  onProfileResolved = { profile ->
+                    tokenStore.updateVerifiedProfile(
+                      userId = profile.userId,
+                      username = profile.username,
+                      accountType = profile.accountType,
+                    )
+                  },
+                )
+              }
+            } else {
+              null
+            }
+
+          val fbTask =
+            if (needFbCall) {
+              async {
+                setProgressAsync(workDataOf(KEY_PROGRESS_STEP to "Publishing to Facebook Page"))
+                apiClient.publishPhotoToFacebookPageWithUrl(
+                  pageId = settings.facebookPageId,
+                  pageAccessToken = settings.facebookPageAccessToken,
+                  imageUrl = secureUrl,
+                  caption = effectiveCaption,
+                )
+              }
+            } else {
+              null
+            }
+
+          igTask?.await() to fbTask?.await()
+        }
+
+      var igSucceeded = checkpoint.igDone
+      var igMediaId = checkpoint.igMediaId
+      var igUsername = checkpoint.igUsername.ifBlank { settings.verifiedUsername.ifBlank { settings.instagramUserId } }
+      var igErrMsg: String? = igMissingMsg
+      var igRawErr: String? = null
+      var igAuthExpired = false
+      var igMissingCfg = igMissingMsg != null
+      var igRetryable = false
+
+      when (igRes) {
         is InstagramApiResult.Success -> {
-          val updated = res.data.updatedSettings
+          val updated = igRes.data.updatedSettings
           if (updated.instagramAccessToken != settings.instagramAccessToken ||
             updated.tokenExpiresAtEpochMs != settings.tokenExpiresAtEpochMs
           ) {
@@ -96,50 +256,121 @@ class InstagramPublishWorker(
               expiresAtEpochMs = updated.tokenExpiresAtEpochMs,
             )
           }
-          val uname = updated.verifiedUsername.ifBlank { updated.instagramUserId }
-          val targetLabel = if (target == InstagramShareTarget.STORY) "Story" else "Feed"
-          postNotification(
-            title = "Published to Instagram ($targetLabel)",
-            body = "Posted successfully to @$uname",
-          )
-          Result.success(
-            workDataOf(
-              KEY_MEDIA_ID to res.data.mediaId,
-              KEY_USERNAME to uname,
-              KEY_TARGET to target.name,
-            ),
-          )
+          igSucceeded = true
+          igMediaId = igRes.data.mediaId
+          igUsername = updated.verifiedUsername.ifBlank { updated.instagramUserId }
+          igErrMsg = null
+          igMissingCfg = false
+          checkpoint = checkpoint.copy(igDone = true, igMediaId = igMediaId, igUsername = igUsername)
         }
-
         is InstagramApiResult.Failure -> {
-          val retryable =
-            (res.code == InstagramErrorCode.NETWORK_ERROR || res.code == InstagramErrorCode.RATE_LIMIT) &&
+          igSucceeded = false
+          igErrMsg = igRes.message
+          igRawErr = igRes.rawDetail
+          igAuthExpired = igRes.code == InstagramErrorCode.TOKEN_EXPIRED
+          igMissingCfg =
+            igRes.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG ||
+              igRes.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG
+          igRetryable =
+            (igRes.code == InstagramErrorCode.NETWORK_ERROR || igRes.code == InstagramErrorCode.RATE_LIMIT) &&
               runAttemptCount < MAX_AUTO_RETRIES
-          if (retryable) {
-            Result.retry()
-          } else {
-            postNotification(
-              title = "Instagram publish failed",
-              body = res.message,
-            )
-            Result.failure(
-              workDataOf(
-                KEY_ERROR_MESSAGE to res.message,
-                KEY_AUTH_EXPIRED to (
-                  res.code == InstagramErrorCode.TOKEN_EXPIRED ||
-                    res.code == InstagramErrorCode.MISSING_PERMISSIONS
-                  ),
-                KEY_MISSING_CONFIG to (
-                  res.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG ||
-                    res.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG
-                  ),
-              ),
-            )
-          }
         }
+        null -> Unit
       }
+
+      var fbSucceeded = checkpoint.fbDone
+      var fbPostId = checkpoint.fbPostId
+      var fbPostUrl = checkpoint.fbPostUrl
+      val fbPageName = settings.verifiedFacebookPageName.ifBlank { settings.facebookPageId }
+      var fbErrMsg: String? = fbMissingMsg
+      var fbRawErr: String? = null
+      var fbAuthExpired = false
+      var fbMissingCfg = fbMissingMsg != null
+      var fbRetryable = false
+
+      when (fbRes) {
+        is InstagramApiResult.Success -> {
+          fbSucceeded = true
+          fbPostId = fbRes.data.postId
+          fbPostUrl = fbRes.data.postUrl
+          fbErrMsg = null
+          fbMissingCfg = false
+          checkpoint =
+            checkpoint.copy(
+              fbDone = true,
+              fbPostId = fbPostId,
+              fbPostUrl = fbPostUrl,
+              fbPageName = fbPageName,
+            )
+        }
+        is InstagramApiResult.Failure -> {
+          fbSucceeded = false
+          fbErrMsg = fbRes.message
+          fbRawErr = fbRes.rawDetail
+          fbAuthExpired = fbRes.code == InstagramErrorCode.TOKEN_EXPIRED
+          fbMissingCfg =
+            fbRes.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG ||
+              fbRes.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG
+          fbRetryable =
+            (fbRes.code == InstagramErrorCode.NETWORK_ERROR || fbRes.code == InstagramErrorCode.RATE_LIMIT) &&
+              runAttemptCount < MAX_AUTO_RETRIES
+        }
+        null -> Unit
+      }
+
+      if (igRetryable || fbRetryable) {
+        saveCheckpoint(checkpointFile, checkpoint)
+        return Result.retry()
+      }
+
+      deleteCheckpoint(checkpointFile)
+
+      val notifLines = mutableListOf<String>()
+      if (publishIg) {
+        if (igSucceeded) notifLines += "Instagram: Published to @$igUsername"
+        else notifLines += "Instagram failed: ${igErrMsg ?: "error"}"
+      }
+      if (publishFb) {
+        if (fbSucceeded) notifLines += "Facebook: Published to $fbPageName"
+        else notifLines += "Facebook failed: ${fbErrMsg ?: "error"}"
+      }
+      val anySuccess = (publishIg && igSucceeded) || (publishFb && fbSucceeded)
+      val anyFailure = (publishIg && !igSucceeded) || (publishFb && !fbSucceeded)
+      val notifTitle =
+        when {
+          anySuccess && !anyFailure -> "Published successfully"
+          anySuccess && anyFailure -> "Partial social publish"
+          else -> "Social publish failed"
+        }
+      postNotification(title = notifTitle, body = notifLines.joinToString("\n"))
+
+      val outData =
+        workDataOf(
+          KEY_TARGET to target.name,
+          KEY_IG_REQUESTED to publishIg,
+          KEY_IG_SUCCEEDED to igSucceeded,
+          KEY_MEDIA_ID to igMediaId,
+          KEY_USERNAME to igUsername,
+          KEY_IG_ERROR to igErrMsg,
+          KEY_IG_RAW_ERROR to igRawErr,
+          KEY_IG_AUTH_EXPIRED to igAuthExpired,
+          KEY_IG_MISSING_CONFIG to igMissingCfg,
+          KEY_FB_REQUESTED to publishFb,
+          KEY_FB_SUCCEEDED to fbSucceeded,
+          KEY_FB_POST_ID to fbPostId,
+          KEY_FB_POST_URL to fbPostUrl,
+          KEY_FB_PAGE_NAME to fbPageName,
+          KEY_FB_ERROR to fbErrMsg,
+          KEY_FB_RAW_ERROR to fbRawErr,
+          KEY_FB_AUTH_EXPIRED to fbAuthExpired,
+          KEY_FB_MISSING_CONFIG to fbMissingCfg,
+        )
+
+      if (anySuccess) Result.success(outData) else Result.failure(outData)
     } finally {
-      runCatching { preparedCopy.delete() }
+      if (preparedCopy != null) {
+        runCatching { preparedCopy.delete() }
+      }
     }
   }
 
@@ -167,6 +398,51 @@ class InstagramPublishWorker(
     }
   }
 
+  private fun checkpointFileFor(cacheDir: File, imagePath: String, target: InstagramShareTarget): File =
+    File(cacheDir, "publish_checkpoint_${imagePath.hashCode()}_${target.name}.json")
+
+  private fun loadCheckpoint(file: File): PublishCheckpoint {
+    if (!file.exists() || !file.isFile) return PublishCheckpoint()
+    if (System.currentTimeMillis() - file.lastModified() > 2L * 60L * 60L * 1000L) {
+      runCatching { file.delete() }
+      return PublishCheckpoint()
+    }
+    return runCatching {
+      val obj = JSONObject(file.readText())
+      PublishCheckpoint(
+        cloudinaryUrl = obj.optString("cloudinaryUrl", ""),
+        igDone = obj.optBoolean("igDone", false),
+        igMediaId = obj.optString("igMediaId", ""),
+        igUsername = obj.optString("igUsername", ""),
+        fbDone = obj.optBoolean("fbDone", false),
+        fbPostId = obj.optString("fbPostId", ""),
+        fbPostUrl = obj.optString("fbPostUrl", ""),
+        fbPageName = obj.optString("fbPageName", ""),
+      )
+    }.getOrDefault(PublishCheckpoint())
+  }
+
+  private fun saveCheckpoint(file: File, cp: PublishCheckpoint) {
+    runCatching {
+      val obj =
+        JSONObject().apply {
+          put("cloudinaryUrl", cp.cloudinaryUrl)
+          put("igDone", cp.igDone)
+          put("igMediaId", cp.igMediaId)
+          put("igUsername", cp.igUsername)
+          put("fbDone", cp.fbDone)
+          put("fbPostId", cp.fbPostId)
+          put("fbPostUrl", cp.fbPostUrl)
+          put("fbPageName", cp.fbPageName)
+        }
+      file.writeText(obj.toString())
+    }
+  }
+
+  private fun deleteCheckpoint(file: File) {
+    runCatching { file.delete() }
+  }
+
   companion object {
     const val CHANNEL_ID = "mindprint_instagram_publish"
     private const val NOTIFICATION_ID = 4102
@@ -175,22 +451,42 @@ class InstagramPublishWorker(
     const val KEY_IMAGE_PATH = "image_path"
     const val KEY_TARGET = "target"
     const val KEY_CAPTION_OVERRIDE = "caption_override"
+    const val KEY_PUBLISH_INSTAGRAM = "publish_instagram"
+    const val KEY_PUBLISH_FACEBOOK = "publish_facebook"
     const val KEY_PROGRESS_STEP = "progress_step"
+
+    const val KEY_IG_REQUESTED = "ig_requested"
+    const val KEY_IG_SUCCEEDED = "ig_succeeded"
     const val KEY_MEDIA_ID = "media_id"
     const val KEY_USERNAME = "username"
-    const val KEY_ERROR_MESSAGE = "error_message"
-    const val KEY_AUTH_EXPIRED = "auth_expired"
-    const val KEY_MISSING_CONFIG = "missing_config"
+    const val KEY_IG_ERROR = "error_message"
+    const val KEY_IG_RAW_ERROR = "ig_raw_error"
+    const val KEY_IG_AUTH_EXPIRED = "auth_expired"
+    const val KEY_IG_MISSING_CONFIG = "missing_config"
+
+    const val KEY_FB_REQUESTED = "fb_requested"
+    const val KEY_FB_SUCCEEDED = "fb_succeeded"
+    const val KEY_FB_POST_ID = "fb_post_id"
+    const val KEY_FB_POST_URL = "fb_post_url"
+    const val KEY_FB_PAGE_NAME = "fb_page_name"
+    const val KEY_FB_ERROR = "fb_error_message"
+    const val KEY_FB_RAW_ERROR = "fb_raw_error"
+    const val KEY_FB_AUTH_EXPIRED = "fb_auth_expired"
+    const val KEY_FB_MISSING_CONFIG = "fb_missing_config"
 
     fun buildWorkRequest(
       imagePath: String,
       target: InstagramShareTarget,
+      publishInstagram: Boolean = true,
+      publishFacebook: Boolean = false,
       captionOverride: String? = null,
     ): OneTimeWorkRequest {
       val data: Data =
         workDataOf(
           KEY_IMAGE_PATH to imagePath,
           KEY_TARGET to target.name,
+          KEY_PUBLISH_INSTAGRAM to publishInstagram,
+          KEY_PUBLISH_FACEBOOK to publishFacebook,
           KEY_CAPTION_OVERRIDE to captionOverride,
         )
       val constraints =
@@ -212,10 +508,10 @@ class InstagramPublishWorker(
           val channel =
             NotificationChannel(
               CHANNEL_ID,
-              "Instagram Publishing",
+              "Social Publishing",
               NotificationManager.IMPORTANCE_DEFAULT,
             ).apply {
-              description = "Status notifications for background Instagram uploads"
+              description = "Status notifications for background Instagram and Facebook Page uploads"
             }
           manager.createNotificationChannel(channel)
         }

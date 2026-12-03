@@ -30,11 +30,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.MagicRepository
+import com.example.instagram.FacebookPublishState
 import com.example.instagram.InstagramPublishState
 import com.example.model.GalleryPhoto
 import com.example.ui.screens.AfterUnlockBackgroundScreen
@@ -84,14 +86,21 @@ class MainActivity : ComponentActivity() {
     }
   }
 
-  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-    if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && viewModel.shouldInterceptVolumeDown) {
-      if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+  override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && viewModel.shouldInterceptVolumeDown) {
+      if ((event?.repeatCount ?: 0) == 0) {
         viewModel.onVolumeDownPressed()
       }
       return true
     }
-    return super.dispatchKeyEvent(event)
+    return super.onKeyDown(keyCode, event)
+  }
+
+  override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+    if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && viewModel.shouldInterceptVolumeDown) {
+      return true
+    }
+    return super.onKeyUp(keyCode, event)
   }
 
   private fun applyPerformanceWindowFlags(inPerformance: Boolean) {
@@ -124,6 +133,7 @@ private fun ArcanaAppRoot(
   val autoCaptureEnabled by viewModel.autoCaptureEnabled.collectAsStateWithLifecycle()
   val autoSaveToGallery by viewModel.autoSaveToGallery.collectAsStateWithLifecycle()
   val onlineModeEnabled by viewModel.onlineModeEnabled.collectAsStateWithLifecycle()
+  val postToFacebookPage by viewModel.postToFacebookPage.collectAsStateWithLifecycle()
   val instagramShareTarget by viewModel.instagramShareTarget.collectAsStateWithLifecycle()
   val instagramProfileLink by viewModel.instagramProfileLink.collectAsStateWithLifecycle()
   val instagramSettings by viewModel.instagramSettings.collectAsStateWithLifecycle()
@@ -131,6 +141,9 @@ private fun ArcanaAppRoot(
   val cloudinaryTestResult by viewModel.cloudinaryTestResult.collectAsStateWithLifecycle()
   val instagramSaveConfirmation by viewModel.instagramSaveConfirmation.collectAsStateWithLifecycle()
   val instagramPublishState by viewModel.instagramPublishState.collectAsStateWithLifecycle()
+  val facebookTestResult by viewModel.facebookTestResult.collectAsStateWithLifecycle()
+  val facebookSaveConfirmation by viewModel.facebookSaveConfirmation.collectAsStateWithLifecycle()
+  val facebookPublishState by viewModel.facebookPublishState.collectAsStateWithLifecycle()
   val showHomeGuideIcon by viewModel.showHomeGuideIcon.collectAsStateWithLifecycle()
   val protectGuideWithPasscode by viewModel.protectGuideWithPasscode.collectAsStateWithLifecycle()
   val guideDontShowAgain by viewModel.guideDontShowAgain.collectAsStateWithLifecycle()
@@ -255,6 +268,7 @@ private fun ArcanaAppRoot(
           autoCaptureEnabled = autoCaptureEnabled,
           autoSaveToGallery = autoSaveToGallery,
           onlineModeEnabled = onlineModeEnabled,
+          postToFacebookPage = postToFacebookPage,
           showHomeGuideIcon = showHomeGuideIcon,
           protectGuideWithPasscode = protectGuideWithPasscode,
           instagramShareTarget = instagramShareTarget,
@@ -263,6 +277,8 @@ private fun ArcanaAppRoot(
           instagramTestResult = instagramTestResult,
           cloudinaryTestResult = cloudinaryTestResult,
           instagramSaveConfirmation = instagramSaveConfirmation,
+          facebookTestResult = facebookTestResult,
+          facebookSaveConfirmation = facebookSaveConfirmation,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
           onOpenGuide = { viewModel.openGuide(fromOptions = true) },
@@ -280,10 +296,18 @@ private fun ArcanaAppRoot(
             viewModel.setOnlineModeEnabled(enabled)
             if (enabled) requestPostNotificationsIfNeeded()
           },
+          onTogglePostToFacebookPage = { enabled ->
+            viewModel.setPostToFacebookPage(enabled)
+            if (enabled) requestPostNotificationsIfNeeded()
+          },
           onSaveInstagramSettings = { userId, token, cloud, preset, caption, explicitSave ->
             viewModel.saveInstagramPublishingSettings(userId, token, cloud, preset, caption, explicitSave)
           },
+          onSaveFacebookSettings = { pageId, pageToken, explicitSave ->
+            viewModel.saveFacebookPublishingSettings(pageId, pageToken, explicitSave)
+          },
           onTestInstagram = { viewModel.testInstagramConnection() },
+          onTestFacebook = { viewModel.testFacebookConnection() },
           onTestCloudinary = { viewModel.testCloudinaryUpload() },
           onClearInstagramCredentials = { viewModel.clearInstagramCredentials() },
           onSelectInstagramTarget = { target -> viewModel.setInstagramShareTarget(target) },
@@ -318,8 +342,11 @@ private fun ArcanaAppRoot(
           lockBackgroundPath = lockBackgroundPath,
           afterUnlockBackgroundPath = afterUnlockBackgroundPath,
           onlineModeEnabled = onlineModeEnabled,
-          instagramConfigured = instagramSettings.isConfigured && !instagramSettings.isExpired(),
+          postToFacebookPage = postToFacebookPage,
+          instagramConfigured = instagramSettings.isInstagramConfigured && !instagramSettings.isExpired(),
+          facebookConfigured = instagramSettings.isFacebookConfigured,
           instagramPublishState = instagramPublishState,
+          facebookPublishState = facebookPublishState,
           galleryPhotos = galleryPhotos,
           autoCaptureEnabled = autoCaptureEnabled,
           pinDigits = pinDigits,
@@ -339,7 +366,10 @@ private fun ArcanaAppRoot(
           onPinDigitPress = { digit -> viewModel.onPinDigitPressed(digit) },
           onPinBackspace = { viewModel.onPinBackspace() },
           onAfterUnlockBackgroundTap = { viewModel.onAfterUnlockBackgroundTapped() },
-          onPublishToInstagram = { photo -> viewModel.triggerManualInstagramPublish(photo) },
+          onPublishToInstagram = { photo -> viewModel.triggerManualSocialPublish(photo) },
+          onOpenFacebookPostUrl = { postUrl ->
+            openExternalUrl(context, postUrl) { msg -> viewModel.showStatusMessage(msg) }
+          },
           onShareToInstagramFeed = { photo ->
             viewModel.preparePhotoForSharing(photo) { shareUri ->
               shareToInstagramFeed(context, shareUri) { msg ->
@@ -354,6 +384,13 @@ private fun ArcanaAppRoot(
               }
             }
           },
+          onShareToFacebook = { photo ->
+            viewModel.preparePhotoForSharing(photo) { shareUri ->
+              shareToFacebook(context, shareUri) { msg ->
+                viewModel.showStatusMessage(msg)
+              }
+            }
+          },
           onSaveAndShare = { photo ->
             viewModel.saveAndSharePhoto(photo) { shareUri ->
               val shareIntent =
@@ -362,7 +399,11 @@ private fun ArcanaAppRoot(
                   putExtra(Intent.EXTRA_STREAM, shareUri)
                   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-              context.startActivity(Intent.createChooser(shareIntent, "Share Photo"))
+              runCatching {
+                context.startActivity(Intent.createChooser(shareIntent, "Share Photo"))
+              }.onFailure {
+                viewModel.showStatusMessage("No app available to share photo")
+              }
             }
           },
           onExportDebugImages = { viewModel.exportDebugPipelineImages() },
@@ -387,8 +428,11 @@ private fun PerformanceFlowHost(
   lockBackgroundPath: String?,
   afterUnlockBackgroundPath: String?,
   onlineModeEnabled: Boolean,
+  postToFacebookPage: Boolean,
   instagramConfigured: Boolean,
+  facebookConfigured: Boolean,
   instagramPublishState: InstagramPublishState,
+  facebookPublishState: FacebookPublishState,
   galleryPhotos: List<GalleryPhoto>,
   autoCaptureEnabled: Boolean,
   pinDigits: String,
@@ -405,8 +449,10 @@ private fun PerformanceFlowHost(
   onPinBackspace: () -> Unit,
   onAfterUnlockBackgroundTap: () -> Unit,
   onPublishToInstagram: (GalleryPhoto) -> Unit,
+  onOpenFacebookPostUrl: (String) -> Unit,
   onShareToInstagramFeed: (GalleryPhoto) -> Unit,
   onShareToInstagramStory: (GalleryPhoto) -> Unit,
+  onShareToFacebook: (GalleryPhoto) -> Unit,
   onSaveAndShare: (GalleryPhoto) -> Unit,
   onExportDebugImages: () -> Unit,
   onOpenGallery: () -> Unit,
@@ -512,12 +558,17 @@ private fun PerformanceFlowHost(
           timings = stage.timings,
           statusMessage = statusBanner,
           onlineModeEnabled = onlineModeEnabled,
+          postToFacebookPage = postToFacebookPage,
           instagramConfigured = instagramConfigured,
+          facebookConfigured = facebookConfigured,
           instagramPublishState = instagramPublishState,
+          facebookPublishState = facebookPublishState,
           onClearStatus = onClearStatusBanner,
           onPublishToInstagram = onPublishToInstagram,
+          onOpenFacebookPostUrl = onOpenFacebookPostUrl,
           onShareToInstagramFeed = onShareToInstagramFeed,
           onShareToInstagramStory = onShareToInstagramStory,
+          onShareToFacebook = onShareToFacebook,
           onSaveAndShare = onSaveAndShare,
           onExportDebugImages = onExportDebugImages,
           onRetake = onRetake,
@@ -530,6 +581,8 @@ private fun PerformanceFlowHost(
 }
 
 private const val INSTAGRAM_PACKAGE = "com.instagram.android"
+private const val FACEBOOK_PACKAGE = "com.facebook.katana"
+private const val FACEBOOK_LITE_PACKAGE = "com.facebook.lite"
 
 private fun shareToInstagramFeed(
   context: Context,
@@ -553,7 +606,9 @@ private fun shareToInstagramFeed(
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
     onFallbackMessage(context.getString(R.string.instagram_not_installed))
-    context.startActivity(Intent.createChooser(chooser, "Share to Instagram"))
+    runCatching {
+      context.startActivity(Intent.createChooser(chooser, "Share to Instagram"))
+    }
   }
 }
 
@@ -588,7 +643,58 @@ private fun shareToInstagramStory(
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
     onFallbackMessage(context.getString(R.string.instagram_not_installed))
-    context.startActivity(Intent.createChooser(chooser, "Share Story"))
+    runCatching {
+      context.startActivity(Intent.createChooser(chooser, "Share Story"))
+    }
+  }
+}
+
+private fun shareToFacebook(
+  context: Context,
+  imageUri: Uri,
+  onFallbackMessage: (String) -> Unit,
+) {
+  for (pkg in listOf(FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE)) {
+    val fbIntent =
+      Intent(Intent.ACTION_SEND).apply {
+        type = "image/jpeg"
+        putExtra(Intent.EXTRA_STREAM, imageUri)
+        setPackage(pkg)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+    try {
+      context.startActivity(fbIntent)
+      return
+    } catch (_: ActivityNotFoundException) {
+      // Try next Facebook package or fall back to chooser
+    }
+  }
+  val chooser =
+    Intent(Intent.ACTION_SEND).apply {
+      type = "image/jpeg"
+      putExtra(Intent.EXTRA_STREAM, imageUri)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+  onFallbackMessage(context.getString(R.string.facebook_not_installed))
+  runCatching {
+    context.startActivity(Intent.createChooser(chooser, "Share to Facebook"))
+  }
+}
+
+private fun openExternalUrl(
+  context: Context,
+  url: String,
+  onError: (String) -> Unit,
+) {
+  val uri = runCatching { url.toUri() }.getOrNull()
+  if (uri == null) {
+    onError("Invalid post URL")
+    return
+  }
+  runCatching {
+    context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+  }.onFailure {
+    onError("Could not open browser for post")
   }
 }
 
@@ -602,7 +708,7 @@ private fun openInstagramProfile(
     onInvalidLink()
     return
   }
-  val uri = Uri.parse(url)
+  val uri = url.toUri()
   val igIntent =
     Intent(Intent.ACTION_VIEW, uri).apply {
       setPackage(INSTAGRAM_PACKAGE)

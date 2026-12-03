@@ -12,15 +12,27 @@ data class InstagramSettings(
   val tokenExpiresAtEpochMs: Long = 0L,
   val verifiedUsername: String = "",
   val verifiedAccountType: String = "",
+  val facebookPageId: String = "",
+  val facebookPageAccessToken: String = "",
+  val verifiedFacebookPageName: String = "",
 ) {
   val hasInstagramCredentials: Boolean
-    get() = instagramUserId.isNotBlank() && instagramAccessToken.isNotBlank()
+    get() = instagramAccessToken.isNotBlank()
 
   val hasCloudinaryCredentials: Boolean
     get() = cloudinaryCloudName.isNotBlank() && cloudinaryUploadPreset.isNotBlank()
 
-  val isConfigured: Boolean
+  val hasFacebookCredentials: Boolean
+    get() = facebookPageId.isNotBlank() && facebookPageAccessToken.isNotBlank()
+
+  val isInstagramConfigured: Boolean
     get() = hasInstagramCredentials && hasCloudinaryCredentials
+
+  val isFacebookConfigured: Boolean
+    get() = hasFacebookCredentials && hasCloudinaryCredentials
+
+  val isConfigured: Boolean
+    get() = isInstagramConfigured
 
   val effectiveExpiresAtEpochMs: Long
     get() =
@@ -62,8 +74,10 @@ data class InstagramSettings(
   }
 }
 
-fun sanitizeInstagramToken(raw: String): String =
+fun sanitizeCredentialField(raw: String): String =
   raw.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
+
+fun sanitizeInstagramToken(raw: String): String = sanitizeCredentialField(raw)
 
 sealed interface InstagramConnectionTestResult {
   data object Idle : InstagramConnectionTestResult
@@ -92,9 +106,30 @@ sealed interface InstagramPublishState {
 
   data class Failed(
     val message: String,
+    val rawDetail: String? = null,
     val authExpired: Boolean = false,
     val missingConfig: Boolean = false,
   ) : InstagramPublishState
+}
+
+sealed interface FacebookPublishState {
+  data object Idle : FacebookPublishState
+
+  data class Publishing(val stepLabel: String) : FacebookPublishState
+
+  data class Published(
+    val postId: String,
+    val postUrl: String,
+    val pageName: String,
+    val publishedAtEpochMs: Long = System.currentTimeMillis(),
+  ) : FacebookPublishState
+
+  data class Failed(
+    val message: String,
+    val rawDetail: String? = null,
+    val authExpired: Boolean = false,
+    val missingConfig: Boolean = false,
+  ) : FacebookPublishState
 }
 
 sealed interface InstagramApiResult<out T> {

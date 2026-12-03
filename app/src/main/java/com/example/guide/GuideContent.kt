@@ -306,52 +306,52 @@ object GuideContentRepository {
         title = LocalizedText("Sharing", "المشاركة على المنصات"),
         body =
           LocalizedText(
-            "On the Result screen, tap Save / Share to open Android's share sheet for Facebook, WhatsApp, or any app.\nWhen Online Mode is OFF, tap Feed or Story directly on the Result screen to hand the image straight to the Instagram app.",
-            "من شاشة النتيجة اضغط Save / Share لمشاركة الصورة عبر فيسبوك أو أي تطبيق آخر.\nعند إطفاء Online Mode تظهر أزرار Feed و Story لفتح تطبيق إنستغرام مباشرة مع الصورة.",
+            "On the Result screen, manual share buttons (Feed, Story, Facebook, and Save / Share) always let you send the photo directly to Instagram, Facebook, or Android's share sheet.\nWhen background publishing succeeds, top badges show live status — tap \"FB Published ↗\" to open the live Facebook post in browser or Facebook app.",
+            "في شاشة النتيجة، تتوفر دائماً أزرار المشاركة اليدوية (Feed وStory وFacebook وSave / Share) لإرسال الصورة مباشرة.\nعند نجاح النشر التلقائي يظهر شريط الحالة في الأعلى — اضغط على \"FB Published ↗\" لفتح المنشور مباشرة على فيسبوك.",
           ),
         tip =
           LocalizedText(
-            "You can also save your Instagram profile @username in Options for quick access.",
-            "يمكنك حفظ رابط حسابك على إنستغرام في الإعدادات للفتح السريع.",
+            "Save your Instagram @username link in Options for quick profile access after the show.",
+            "يمكنك حفظ رابط حسابك على إنستغرام في الإعدادات للفتح السريع بعد العرض.",
           ),
         defaultCalloutsEn =
           listOf(
-            TutorialCallout(34f, 82f, "Instagram Feed"),
-            TutorialCallout(56f, 82f, "Instagram Story"),
-            TutorialCallout(82f, 82f, "Facebook & All apps"),
+            TutorialCallout(30f, 82f, "IG Feed & Story"),
+            TutorialCallout(58f, 82f, "Facebook & System Share"),
+            TutorialCallout(50f, 16f, "Live IG & FB status pills"),
           ),
         defaultCalloutsAr =
           listOf(
-            TutorialCallout(34f, 82f, "منشور إنستغرام"),
-            TutorialCallout(56f, 82f, "ستوري إنستغرام"),
-            TutorialCallout(82f, 82f, "فيسبوك وبقية التطبيقات"),
+            TutorialCallout(30f, 82f, "منشور وستوري إنستغرام"),
+            TutorialCallout(58f, 82f, "فيسبوك ومشاركة النظام"),
+            TutorialCallout(50f, 16f, "حالة النشر الفوري"),
           ),
       ),
       GuideStepSpec(
         number = 9,
         imageAssetName = "tutorial_09.png",
-        title = LocalizedText("Online Mode (Instagram auto-post)", "الوضع أونلاين (النشر التلقائي)"),
+        title = LocalizedText("Online Mode (Instagram & Facebook Page)", "الوضع أونلاين (إنستغرام وصفحة فيسبوك)"),
         body =
           LocalizedText(
-            "Turn ON Online Mode (Instagram) to upload & publish silently in the background right after entering the card PIN.\nFill 4 values in Options -> Instagram publishing:\n1. Instagram User ID & 2. Access Token (Meta Dashboard -> Instagram API).\n3. Cloudinary Cloud Name & 4. Unsigned Upload Preset (Cloudinary Settings -> Upload).",
-            "فعّل Online Mode لينشر التطبيق تلقائياً في الخلفية فور إدخال الرمز.\nأدخل 4 قيم في الإعدادات:\n1. Instagram User ID و2. Access Token من لوحة مطوري Meta.\n3. Cloudinary Cloud Name و4. Unsigned Upload Preset من إعدادات الرفع في Cloudinary.",
+            "Enable Online Mode (Instagram) and/or Post to Facebook Page to publish silently in the background right after entering the PIN (uploading ONCE to Cloudinary and posting to both platforms in parallel):\n1. Instagram: Access Token (if User ID is blank, Test Instagram / publish resolves it via /v26.0/me).\n2. Facebook Page: Page ID + Page Access Token with pages_manage_posts permission.\n3. Cloudinary: Cloud Name + Unsigned Upload Preset (Settings -> Upload).",
+            "فعّل Online Mode (إنستغرام) و/أو Post to Facebook Page للنشر التلقائي فور إدخال الرمز (يتم الرفع مرة واحدة على Cloudinary ثم النشر بالتوازي للمنصتين):\n1. إنستغرام: Access Token (وإذا تركت User ID فارغاً سيتم جلبه تلقائياً عبر الاختبار).\n2. صفحة فيسبوك: Page ID + Page Access Token بصلاحية pages_manage_posts.\n3. Cloudinary: Cloud Name و Unsigned Upload Preset.",
           ),
         tip =
           LocalizedText(
-            "Use Test Instagram & Test Cloudinary before a show. Tokens last 60 days and auto-refresh when older than 24 h; replace them before expiry.",
-            "جرّب أزرار الاختبار قبل العرض. التوكن يدوم 60 يوماً ويتجدد تلقائياً بعد 24 ساعة عند النشر.",
+            "Tap Test Instagram, Test Facebook, and Test Cloudinary before going live. IG tokens auto-refresh between 24 h and 60 d.",
+            "جرّب Test Instagram وTest Facebook وTest Cloudinary قبل العرض لضمان الجاهزية.",
           ),
         defaultCalloutsEn =
           listOf(
-            TutorialCallout(50f, 34f, "User ID & Token"),
-            TutorialCallout(50f, 56f, "Cloudinary Cloud & Preset"),
-            TutorialCallout(50f, 78f, "Test Instagram & Cloudinary"),
+            TutorialCallout(50f, 30f, "Instagram Token & Cloudinary"),
+            TutorialCallout(50f, 60f, "Facebook Page ID & Token"),
+            TutorialCallout(50f, 80f, "Test IG / FB / Cloudinary"),
           ),
         defaultCalloutsAr =
           listOf(
-            TutorialCallout(50f, 34f, "معرّف الحساب والتوكن"),
-            TutorialCallout(50f, 56f, "بيانات Cloudinary"),
-            TutorialCallout(50f, 78f, "أزرار الاختبار والتأكد"),
+            TutorialCallout(50f, 30f, "توكن إنستغرام وCloudinary"),
+            TutorialCallout(50f, 60f, "معرّف وتوكن صفحة فيسبوك"),
+            TutorialCallout(50f, 80f, "اختبار إنستغرام وفيسبوك"),
           ),
       ),
       GuideStepSpec(
@@ -360,25 +360,25 @@ object GuideContentRepository {
         title = LocalizedText("Troubleshooting", "حل المشاكل الشائعة"),
         body =
           LocalizedText(
-            "• Card not detected / Edges not clear: switch to a darker matte table and hold straight.\n• Not enough light / Too blurry: add steady lighting or tap Flash.\n• Token expired / Publish failed: tap Test Instagram; if expired, generate a new token in Meta dashboard and verify Cloudinary unsigned preset & internet.",
-            "• لم يتم اكتشاف الورقة / الحواف غير واضحة: استخدم خلفية داكنة غير لامعة.\n• إضاءة ضعيفة أو ضبابية: حسّن الإضاءة أو ثبّت اليد.\n• انتهاء التوكن أو فشل النشر: أنشئ توكن جديد من لوحة Meta وتأكد من الإنترنت وCloudinary.",
+            "• Card not detected / Edges not clear: use a darker matte background and steady lighting.\n• Error 190 (Token expired / invalid): regenerate your IG or FB Page token in Meta Developer Dashboard.\n• Error 200 (Missing permission): ensure your Facebook Page Token includes pages_manage_posts (and pages_read_engagement).\n• Error 80001 (Rate limit) or offline network: WorkManager queues your job and retries with backoff without duplicating an already-succeeded platform.\n• Cloudinary failed: confirm the Upload Preset is set to Unsigned mode.",
+            "• لم يتم اكتشاف الورقة: استخدم خلفية داكنة غير لامعة وإضاءة واضحة.\n• خطأ 190 (انتهاء أو عدم صلاحية التوكن): أعد إنشاء توكن إنستغرام أو صفحة فيسبوك من لوحة Meta.\n• خطأ 200 (صلاحية مفقودة): تأكد من منح التوكن صلاحية pages_manage_posts لصفحة فيسبوك.\n• خطأ 80001 أو انقطاع الشبكة: يحتفظ WorkManager بالمهمة ويعيد المحاولة تلقائياً دون تكرار النشر للمنصة التي نجحت بالفعل.\n• فشل Cloudinary: تأكد من أن Preset مضبوط كـ Unsigned.",
           ),
         tip =
           LocalizedText(
-            "Feed aspect ratios like 5:7 or 3:4 are automatically padded to 4:5 during Instagram upload without touching your gallery photo.",
-            "يتم تعديل نسبة الصورة لـ 4:5 تلقائياً لنسخة الرفع على إنستغرام دون تغيير صورتك الأصلية.",
+            "Feed aspect ratios (such as 5:7 or 3:4) are padded automatically to 4:5 for Instagram without modifying your saved gallery photo.",
+            "يتم ضبط نسبة العرض 5:7 تلقائياً إلى 4:5 لنسخة الرفع فقط دون تعديل صورتك المحفوظة.",
           ),
         defaultCalloutsEn =
           listOf(
-            TutorialCallout(50f, 30f, "Lighting & Background"),
-            TutorialCallout(50f, 54f, "Steady Hold -> Ready"),
-            TutorialCallout(50f, 76f, "Token Expiry & Network"),
+            TutorialCallout(50f, 28f, "Errors 190 / 200 / 80001"),
+            TutorialCallout(50f, 54f, "Unsigned Cloudinary Preset"),
+            TutorialCallout(50f, 78f, "Offline Queue & Retry"),
           ),
         defaultCalloutsAr =
           listOf(
-            TutorialCallout(50f, 30f, "الإضاءة والخلفية الداكنة"),
-            TutorialCallout(50f, 54f, "الثبات حتى علامة Ready"),
-            TutorialCallout(50f, 76f, "صلاحية التوكن والشبكة"),
+            TutorialCallout(50f, 28f, "أكواد 190 / 200 / 80001"),
+            TutorialCallout(50f, 54f, "إعداد Cloudinary Unsigned"),
+            TutorialCallout(50f, 78f, "إعادة المحاولة بدون تكرار"),
           ),
       ),
       GuideStepSpec(
@@ -387,21 +387,21 @@ object GuideContentRepository {
         title = LocalizedText("Settings overview", "نظرة على الإعدادات"),
         body =
           LocalizedText(
-            "• Introduction / How to use: opens this guide.\n• Show ? icon on home screen / Protect guide with app passcode: hides ? for shows or locks the guide.\n• Unlock & After unlock background images: lock keypad & post-PIN wallpapers.\n• Auto capture / Auto-save to gallery / Online Mode (Instagram): camera, saving, and auto-post switches.",
-            "• دليل الاستخدام: فتح هذا الشرح.\n• إظهار ? وحماية الدليل بالرمز: إخفاء ? أثناء العرض أو قفل الدليل.\n• صور شاشة القفل وبعد الفتح.\n• التصوير التلقائي / الحفظ التلقائي / الوضع أونلاين.",
+            "• Introduction / How to use: open this guide anytime.\n• Show ? icon & Protect guide with passcode: hide ? for shows or lock the guide.\n• Wallpapers: lock keypad & after-unlock reveal backgrounds.\n• Camera & Save: Auto capture + Auto-save to Pictures/Mind-Print.\n• Instagram & Facebook Page publishing: encrypted Keystore storage, independent Connected chips, test buttons, and Clear Credentials.",
+            "• دليل الاستخدام وإعدادات إظهار/قفل رمز ?.\n• خلفيات شاشة القفل وبعد الفتح.\n• التصوير والحفظ التلقائي.\n• النشر على إنستغرام وصفحة فيسبوك: حفظ مشفّر في Keystore وحالة اتصال مستقلة وأزرار الاختبار ومسح البيانات.",
           ),
         tip = null,
         defaultCalloutsEn =
           listOf(
             TutorialCallout(50f, 22f, "Guide & ? Visibility"),
-            TutorialCallout(50f, 48f, "Lock & After Wallpapers"),
-            TutorialCallout(50f, 74f, "Capture, Save & Online"),
+            TutorialCallout(50f, 48f, "Wallpapers & Capture"),
+            TutorialCallout(50f, 74f, "IG + FB Publishing & Tests"),
           ),
         defaultCalloutsAr =
           listOf(
             TutorialCallout(50f, 22f, "الدليل وإظهار ?"),
-            TutorialCallout(50f, 48f, "الخلفيات"),
-            TutorialCallout(50f, 74f, "التصوير والحفظ وأونلاين"),
+            TutorialCallout(50f, 48f, "الخلفيات والتصوير"),
+            TutorialCallout(50f, 74f, "النشر لإنستغرام وفيسبوك"),
           ),
       ),
       GuideStepSpec(

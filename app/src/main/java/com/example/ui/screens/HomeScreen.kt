@@ -49,6 +49,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -98,6 +100,7 @@ fun HomeScreen(
         .navigationBarsPadding(),
   ) {
     if (showGuideIcon) {
+      val guideDesc = stringResource(R.string.home_guide_icon_desc)
       Surface(
         shape = CircleShape,
         color = ObsidianCardElevated.copy(alpha = 0.92f),
@@ -108,6 +111,7 @@ fun HomeScreen(
             .padding(top = 12.dp, end = 16.dp)
             .size(48.dp)
             .clip(CircleShape)
+            .semantics { contentDescription = guideDesc }
             .clickable(onClick = onOpenGuide)
             .testTag("home_guide_button"),
       ) {

@@ -79,12 +79,16 @@ jobs:
       - name: Run 52-card validation suite
         run: |
           mkdir -p validation_output
+          status=0
           python3 tools/validate_cards.py \
             --cards-dir app/src/main/assets/cards \
             --samples-dir test_samples \
             --output-dir validation_output \
-            --summary-file validation_output/summary.md
-          cat validation_output/summary.md >> "$GITHUB_STEP_SUMMARY"
+            --summary-file validation_output/summary.md || status=$?
+          if [ -f validation_output/summary.md ]; then
+            cat validation_output/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
 
       - name: Upload validation report & artifacts
         if: always()

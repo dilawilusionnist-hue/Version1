@@ -103,6 +103,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.scale
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.BuildConfig
 import com.example.R
@@ -187,11 +188,13 @@ fun CameraScreen(
     CameraPermissionFallback(
       onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
       onOpenSettings = {
-        val intent =
-          Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.fromParts("package", context.packageName, null)
-          }
-        context.startActivity(intent)
+        runCatching {
+          val intent =
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+              data = Uri.fromParts("package", context.packageName, null)
+            }
+          context.startActivity(intent)
+        }
       },
       onBack = onBack,
     )
@@ -298,11 +301,14 @@ fun CameraScreen(
         object : ImageCapture.OnImageCapturedCallback() {
           override fun onCaptureSuccess(image: ImageProxy) {
             val decoded =
-              decodeCapturedWorkingBitmap(
-                image = image,
-                mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
-              )
-            image.close()
+              try {
+                decodeCapturedWorkingBitmap(
+                  image = image,
+                  mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
+                )
+              } finally {
+                runCatching { image.close() }
+              }
 
             val guideQuad =
               decoded?.let { d ->
@@ -371,7 +377,13 @@ fun CameraScreen(
     val providerFuture = ProcessCameraProvider.getInstance(context)
     providerFuture.addListener(
       {
-        val cameraProvider = providerFuture.get()
+        val cameraProvider =
+          try {
+            providerFuture.get()
+          } catch (_: Exception) {
+            captureError = "Camera unavailable on this device"
+            return@addListener
+          }
         val preview =
           Preview.Builder()
             .setResolutionSelector(sharedAspectSelector)
@@ -873,13 +885,25 @@ private fun decodeCapturedWorkingBitmap(image: ImageProxy, mirror: Boolean): Dec
     sampleSize *= 2
   }
 
-  val decodeOpts =
-    BitmapFactory.Options().apply {
-      inSampleSize = sampleSize
-      inScaled = false
-      inPreferredConfig = Bitmap.Config.ARGB_8888
-    }
-  val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+  var raw: Bitmap? = null
+  var attemptSample = sampleSize
+  repeat(3) {
+    if (raw != null) return@repeat
+    val decodeOpts =
+      BitmapFactory.Options().apply {
+        inSampleSize = attemptSample
+        inScaled = false
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+    raw =
+      try {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+      } catch (_: OutOfMemoryError) {
+        attemptSample *= 2
+        null
+      }
+  }
+  val decodedRaw = raw ?: return null
 
   val matrix = Matrix().apply {
     if (rotation != 0) postRotate(rotation.toFloat())
@@ -888,11 +912,15 @@ private fun decodeCapturedWorkingBitmap(image: ImageProxy, mirror: Boolean): Dec
 
   val oriented =
     if (rotation != 0 || mirror) {
-      val transformed = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
-      if (transformed != raw) raw.recycle()
-      transformed
+      try {
+        val transformed = Bitmap.createBitmap(decodedRaw, 0, 0, decodedRaw.width, decodedRaw.height, matrix, true)
+        if (transformed != decodedRaw) decodedRaw.recycle()
+        transformed
+      } catch (_: OutOfMemoryError) {
+        decodedRaw
+      }
     } else {
-      raw
+      decodedRaw
     }
 
   val longest = max(oriented.width, oriented.height)
@@ -901,9 +929,13 @@ private fun decodeCapturedWorkingBitmap(image: ImageProxy, mirror: Boolean): Dec
       val scale = targetMax.toFloat() / longest.toFloat()
       val w = (oriented.width * scale).toInt().coerceAtLeast(1)
       val h = (oriented.height * scale).toInt().coerceAtLeast(1)
-      val scaled = Bitmap.createScaledBitmap(oriented, w, h, true)
-      if (scaled != oriented) oriented.recycle()
-      scaled
+      try {
+        val scaled = oriented.scale(w, h)
+        if (scaled != oriented) oriented.recycle()
+        scaled
+      } catch (_: OutOfMemoryError) {
+        oriented
+      }
     } else {
       oriented
     }

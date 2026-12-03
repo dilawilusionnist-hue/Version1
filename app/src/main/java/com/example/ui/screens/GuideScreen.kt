@@ -78,6 +78,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -142,7 +143,7 @@ fun GuideScreen(
   val scope = rememberCoroutineScope()
 
   val jsonCallouts = remember { GuideContentRepository.loadStepsJsonOverrides(context) }
-  var zoomedStepIndex by remember { mutableStateOf<Int?>(null) }
+  var zoomedStepIndex by rememberSaveable { mutableStateOf<Int?>(null) }
 
   val layoutDir = if (language == GuideLanguage.AR) LayoutDirection.Rtl else LayoutDirection.Ltr
 

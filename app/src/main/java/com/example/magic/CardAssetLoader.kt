@@ -94,8 +94,12 @@ object CardAssetLoader {
           inPreferredConfig = Bitmap.Config.ARGB_8888
         }
       val decoded =
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-          ?: error("Missing or corrupt Bicycle card asset: cards/$key")
+        try {
+          BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        } catch (_: OutOfMemoryError) {
+          decodedBitmapCache.evictAll()
+          BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        } ?: error("Missing or corrupt Bicycle card asset: cards/$key")
       decodedBitmapCache.put(key, decoded)
       return decoded
     }

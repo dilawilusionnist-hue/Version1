@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,6 +73,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +96,7 @@ import com.example.data.InstagramShareTarget
 import com.example.instagram.InstagramConnectionTestResult
 import com.example.instagram.InstagramGraphApiClient
 import com.example.instagram.InstagramSettings
+import com.example.instagram.sanitizeCredentialField
 import com.example.instagram.sanitizeInstagramToken
 import com.example.model.GalleryPhoto
 import com.example.ui.theme.ChampagneGold
@@ -118,6 +121,7 @@ fun OptionsScreen(
   autoCaptureEnabled: Boolean,
   autoSaveToGallery: Boolean,
   onlineModeEnabled: Boolean = false,
+  postToFacebookPage: Boolean = false,
   showHomeGuideIcon: Boolean = true,
   protectGuideWithPasscode: Boolean = false,
   instagramShareTarget: InstagramShareTarget = InstagramShareTarget.FEED,
@@ -126,6 +130,8 @@ fun OptionsScreen(
   instagramTestResult: InstagramConnectionTestResult = InstagramConnectionTestResult.Idle,
   cloudinaryTestResult: InstagramConnectionTestResult = InstagramConnectionTestResult.Idle,
   instagramSaveConfirmation: String? = null,
+  facebookTestResult: InstagramConnectionTestResult = InstagramConnectionTestResult.Idle,
+  facebookSaveConfirmation: String? = null,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
   onOpenGuide: () -> Unit = {},
@@ -140,6 +146,7 @@ fun OptionsScreen(
   onToggleAutoCapture: (Boolean) -> Unit,
   onToggleAutoSaveToGallery: (Boolean) -> Unit,
   onToggleOnlineMode: (Boolean) -> Unit = {},
+  onTogglePostToFacebookPage: (Boolean) -> Unit = {},
   onSaveInstagramSettings: (
     instagramUserId: String,
     instagramAccessToken: String,
@@ -148,7 +155,13 @@ fun OptionsScreen(
     defaultCaption: String,
     explicitSave: Boolean,
   ) -> Unit = { _, _, _, _, _, _ -> },
+  onSaveFacebookSettings: (
+    facebookPageId: String,
+    facebookPageAccessToken: String,
+    explicitSave: Boolean,
+  ) -> Unit = { _, _, _ -> },
   onTestInstagram: () -> Unit = {},
+  onTestFacebook: () -> Unit = {},
   onTestCloudinary: () -> Unit = {},
   onClearInstagramCredentials: () -> Unit = {},
   onSelectInstagramTarget: (InstagramShareTarget) -> Unit = {},
@@ -191,29 +204,40 @@ fun OptionsScreen(
   var cloudNameDraft by remember { mutableStateOf(instagramSettings.cloudinaryCloudName) }
   var cloudPresetDraft by remember { mutableStateOf(instagramSettings.cloudinaryUploadPreset) }
   var captionDraft by remember { mutableStateOf(instagramSettings.defaultCaption) }
-  var tokenVisible by remember { mutableStateOf(false) }
+  var tokenVisible by rememberSaveable { mutableStateOf(false) }
+
+  var fbPageIdDraft by remember { mutableStateOf(instagramSettings.facebookPageId) }
+  var fbTokenDraft by remember { mutableStateOf(instagramSettings.facebookPageAccessToken) }
+  var fbTokenVisible by rememberSaveable { mutableStateOf(false) }
+  var showClearConfirmDialog by rememberSaveable { mutableStateOf(false) }
 
   // Sync only when saved credentials change externally (clear, token refresh, or initial load)
   LaunchedEffect(instagramSettings) {
-    if (igUserIdDraft.replace(Regex("[\\s\\u00A0\\r\\n]+"), "") != instagramSettings.instagramUserId) {
+    if (sanitizeCredentialField(igUserIdDraft) != instagramSettings.instagramUserId) {
       igUserIdDraft = instagramSettings.instagramUserId
     }
     if (sanitizeInstagramToken(igTokenDraft) != instagramSettings.instagramAccessToken) {
       igTokenDraft = instagramSettings.instagramAccessToken
     }
-    if (cloudNameDraft.replace(Regex("[\\s\\u00A0\\r\\n]+"), "") != instagramSettings.cloudinaryCloudName) {
+    if (sanitizeCredentialField(cloudNameDraft) != instagramSettings.cloudinaryCloudName) {
       cloudNameDraft = instagramSettings.cloudinaryCloudName
     }
-    if (cloudPresetDraft.trim() != instagramSettings.cloudinaryUploadPreset) {
+    if (sanitizeCredentialField(cloudPresetDraft) != instagramSettings.cloudinaryUploadPreset) {
       cloudPresetDraft = instagramSettings.cloudinaryUploadPreset
     }
     if (captionDraft.trim() != instagramSettings.defaultCaption) {
       captionDraft = instagramSettings.defaultCaption
     }
+    if (sanitizeCredentialField(fbPageIdDraft) != instagramSettings.facebookPageId) {
+      fbPageIdDraft = instagramSettings.facebookPageId
+    }
+    if (sanitizeInstagramToken(fbTokenDraft) != instagramSettings.facebookPageAccessToken) {
+      fbTokenDraft = instagramSettings.facebookPageAccessToken
+    }
   }
 
   var igLinkDraft by remember(instagramProfileLink) { mutableStateOf(instagramProfileLink) }
-  var showSecretGuide by remember { mutableStateOf(false) }
+  var showSecretGuide by rememberSaveable { mutableStateOf(false) }
 
   val fieldColors =
     OutlinedTextFieldDefaults.colors(
@@ -782,7 +806,7 @@ fun OptionsScreen(
             border = BorderStroke(1.dp, ObsidianBorder),
           ) {
             Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
-              val isConfigured = instagramSettings.isConfigured && !instagramSettings.isExpired()
+              val isConfigured = instagramSettings.isInstagramConfigured && !instagramSettings.isExpired()
               val isVerified = instagramSettings.verifiedUsername.isNotBlank() && isConfigured
               val green = Color(0xFF22C55E)
 
@@ -829,10 +853,15 @@ fun OptionsScreen(
                               R.string.instagram_chip_connected,
                               instagramSettings.verifiedUsername,
                             )
-                          isConfigured ->
+                          isConfigured && instagramSettings.instagramUserId.isNotBlank() ->
                             stringResource(
                               R.string.instagram_chip_connected,
                               instagramSettings.instagramUserId,
+                            )
+                          isConfigured ->
+                            stringResource(
+                              R.string.instagram_chip_connected,
+                              "auto-id",
                             )
                           else -> stringResource(R.string.instagram_chip_not_configured)
                         },
@@ -1054,8 +1083,9 @@ fun OptionsScreen(
               OutlinedTextField(
                 value = cloudPresetDraft,
                 onValueChange = { v ->
-                  cloudPresetDraft = v
-                  persistDrafts(preset = v)
+                  val cleanPreset = sanitizeCredentialField(v)
+                  cloudPresetDraft = cleanPreset
+                  persistDrafts(preset = cleanPreset)
                 },
                 label = { Text(stringResource(R.string.option_cloudinary_preset_label), fontSize = 12.sp) },
                 singleLine = true,
@@ -1275,12 +1305,14 @@ fun OptionsScreen(
               if (igUserIdDraft.isNotBlank() ||
                 igTokenDraft.isNotBlank() ||
                 cloudNameDraft.isNotBlank() ||
-                cloudPresetDraft.isNotBlank()
+                cloudPresetDraft.isNotBlank() ||
+                fbPageIdDraft.isNotBlank() ||
+                fbTokenDraft.isNotBlank()
               ) {
                 Spacer(modifier = Modifier.height(8.dp))
                 TextButton(
-                  onClick = onClearInstagramCredentials,
-                  modifier = Modifier.height(44.dp).testTag("options_clear_instagram_button"),
+                  onClick = { showClearConfirmDialog = true },
+                  modifier = Modifier.height(48.dp).testTag("options_clear_instagram_button"),
                 ) {
                   Text(
                     text = stringResource(R.string.option_instagram_clear),
@@ -1400,6 +1432,319 @@ fun OptionsScreen(
                     fontSize = 12.sp,
                   )
                 }
+              }
+            }
+          }
+
+          // 4b. Facebook Page publishing (uses shared Cloudinary photo upload, posts directly to Page)
+          Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = ObsidianCard,
+            border = BorderStroke(1.dp, ObsidianBorder),
+          ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+              val isFbConfigured = instagramSettings.isFacebookConfigured
+              val isFbVerified =
+                instagramSettings.verifiedFacebookPageName.isNotBlank() && isFbConfigured
+              val green = Color(0xFF22C55E)
+              val fbBlue = Color(0xFF3B82F6)
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = stringResource(R.string.option_facebook_section_title),
+                  style = MaterialTheme.typography.titleMedium,
+                  color = SilverText,
+                )
+
+                Surface(
+                  shape = RoundedCornerShape(50),
+                  color =
+                    if (isFbVerified || isFbConfigured) green.copy(alpha = 0.16f)
+                    else ObsidianCardElevated,
+                  border =
+                    BorderStroke(
+                      1.dp,
+                      if (isFbVerified || isFbConfigured) green.copy(alpha = 0.7f) else ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_facebook_status_chip"),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (isFbVerified || isFbConfigured) Icons.Rounded.CheckCircle else Icons.Rounded.Public,
+                      contentDescription = "Facebook Page configuration status",
+                      tint = if (isFbVerified || isFbConfigured) green else MutedText,
+                      modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                      text =
+                        when {
+                          isFbVerified ->
+                            stringResource(
+                              R.string.facebook_chip_connected,
+                              instagramSettings.verifiedFacebookPageName,
+                            )
+                          isFbConfigured ->
+                            stringResource(
+                              R.string.facebook_chip_connected,
+                              instagramSettings.facebookPageId,
+                            )
+                          else -> stringResource(R.string.facebook_chip_not_configured)
+                        },
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      color = if (isFbVerified || isFbConfigured) green else MutedText,
+                    )
+                  }
+                }
+              }
+
+              Spacer(modifier = Modifier.height(14.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Public,
+                    contentDescription = null,
+                    tint = if (postToFacebookPage) fbBlue else ChampagneGold,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Column {
+                    Text(
+                      text = stringResource(R.string.option_post_facebook_title),
+                      style = MaterialTheme.typography.titleMedium,
+                      color = SilverText,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = stringResource(R.string.option_post_facebook_desc),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MutedText,
+                    )
+                  }
+                }
+                Switch(
+                  checked = postToFacebookPage,
+                  onCheckedChange = onTogglePostToFacebookPage,
+                  colors =
+                    SwitchDefaults.colors(
+                      checkedThumbColor = ObsidianBg,
+                      checkedTrackColor = fbBlue,
+                      uncheckedThumbColor = SilverText,
+                      uncheckedTrackColor = ObsidianCardElevated,
+                      uncheckedBorderColor = ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_post_facebook_switch"),
+                )
+              }
+
+              Spacer(modifier = Modifier.height(14.dp))
+
+              OutlinedTextField(
+                value = fbPageIdDraft,
+                onValueChange = { v ->
+                  val cleanPageId = sanitizeCredentialField(v)
+                  fbPageIdDraft = cleanPageId
+                  onSaveFacebookSettings(cleanPageId, fbTokenDraft, false)
+                },
+                label = { Text(stringResource(R.string.option_fb_page_id_label), fontSize = 12.sp) },
+                singleLine = true,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("options_fb_page_id_input"),
+              )
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              OutlinedTextField(
+                value = fbTokenDraft,
+                onValueChange = { v ->
+                  val cleaned = sanitizeInstagramToken(v)
+                  fbTokenDraft = cleaned
+                  onSaveFacebookSettings(fbPageIdDraft, cleaned, false)
+                },
+                label = { Text(stringResource(R.string.option_fb_page_token_label), fontSize = 12.sp) },
+                singleLine = true,
+                visualTransformation =
+                  if (fbTokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = { fbTokenVisible = !fbTokenVisible },
+                      modifier = Modifier.size(48.dp).testTag("options_fb_token_visibility_button"),
+                    ) {
+                      Icon(
+                        imageVector =
+                          if (fbTokenVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (fbTokenVisible) "Hide Facebook token" else "Show Facebook token",
+                        tint = MutedText,
+                      )
+                    }
+                    IconButton(
+                      onClick = {
+                        val rawClipboard = clipboard.getText()?.text.orEmpty()
+                        val cleaned = sanitizeInstagramToken(rawClipboard)
+                        fbTokenDraft = cleaned
+                        onSaveFacebookSettings(fbPageIdDraft, cleaned, true)
+                      },
+                      modifier = Modifier.size(48.dp).testTag("options_fb_token_paste_button"),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.ContentPaste,
+                        contentDescription = "Paste Facebook token",
+                        tint = ChampagneGold,
+                      )
+                    }
+                  }
+                },
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("options_fb_token_input"),
+              )
+
+              val savedFbTokenLen = instagramSettings.facebookPageAccessToken.length
+              Spacer(modifier = Modifier.height(6.dp))
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().testTag("options_fb_token_length_text"),
+              ) {
+                Icon(
+                  imageVector =
+                    if (savedFbTokenLen > 0) Icons.Rounded.CheckCircle else Icons.Rounded.Key,
+                  contentDescription = null,
+                  tint = if (savedFbTokenLen > 0) green else MutedText,
+                  modifier = Modifier.size(14.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text =
+                    if (savedFbTokenLen > 0) "FB Token saved: $savedFbTokenLen chars"
+                    else "Facebook Page Access Token field is empty",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (savedFbTokenLen > 0) green else MutedText,
+                )
+              }
+
+              if (!facebookSaveConfirmation.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                  text = "Saved · $facebookSaveConfirmation",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = green,
+                  modifier = Modifier.testTag("options_save_facebook_confirmation"),
+                )
+              }
+
+              Spacer(modifier = Modifier.height(10.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                OutlinedButton(
+                  onClick = {
+                    onSaveFacebookSettings(
+                      sanitizeCredentialField(fbPageIdDraft),
+                      sanitizeInstagramToken(fbTokenDraft),
+                      true,
+                    )
+                  },
+                  border = BorderStroke(1.dp, ChampagneGold),
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.weight(0.9f).height(48.dp).testTag("options_save_facebook_button"),
+                ) {
+                  Text(
+                    text = stringResource(R.string.action_save_credentials),
+                    color = ChampagneGold,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                  )
+                }
+
+                Button(
+                  onClick = {
+                    onSaveFacebookSettings(
+                      sanitizeCredentialField(fbPageIdDraft),
+                      sanitizeInstagramToken(fbTokenDraft),
+                      false,
+                    )
+                    onTestFacebook()
+                  },
+                  enabled = facebookTestResult !is InstagramConnectionTestResult.Testing,
+                  colors =
+                    ButtonDefaults.buttonColors(
+                      containerColor = fbBlue,
+                      contentColor = Color.White,
+                    ),
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.weight(1.1f).height(48.dp).testTag("options_test_facebook_button"),
+                ) {
+                  if (facebookTestResult is InstagramConnectionTestResult.Testing) {
+                    CircularProgressIndicator(
+                      color = Color.White,
+                      strokeWidth = 2.dp,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  } else {
+                    Text(
+                      text = stringResource(R.string.action_test_facebook),
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                    )
+                  }
+                }
+              }
+
+              when (val fbRes = facebookTestResult) {
+                is InstagramConnectionTestResult.Success -> {
+                  Spacer(modifier = Modifier.height(6.dp))
+                  Text(
+                    text = "Facebook: ${fbRes.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = green,
+                    modifier = Modifier.testTag("options_test_facebook_result"),
+                  )
+                }
+                is InstagramConnectionTestResult.Failure -> {
+                  Spacer(modifier = Modifier.height(6.dp))
+                  Text(
+                    text = "Facebook: ${fbRes.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CrimsonSuit,
+                    modifier = Modifier.testTag("options_test_facebook_result"),
+                  )
+                  if (!fbRes.rawDetail.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = fbRes.rawDetail,
+                      style =
+                        MaterialTheme.typography.labelSmall.copy(
+                          fontFamily = FontFamily.Monospace,
+                        ),
+                      color = MutedText,
+                      modifier = Modifier.testTag("options_test_facebook_raw_error"),
+                    )
+                  }
+                }
+                InstagramConnectionTestResult.Idle,
+                InstagramConnectionTestResult.Testing -> Unit
               }
             }
           }
@@ -1538,5 +1883,43 @@ fun OptionsScreen(
       hostState = snackbarHostState,
       modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
     )
+
+    if (showClearConfirmDialog) {
+      AlertDialog(
+        onDismissRequest = { showClearConfirmDialog = false },
+        containerColor = ObsidianCard,
+        titleContentColor = SilverText,
+        textContentColor = MutedText,
+        title = { Text(stringResource(R.string.confirm_clear_credentials_title)) },
+        text = { Text(stringResource(R.string.confirm_clear_credentials_body)) },
+        confirmButton = {
+          TextButton(
+            onClick = {
+              showClearConfirmDialog = false
+              onClearInstagramCredentials()
+            },
+            modifier = Modifier.testTag("confirm_clear_credentials_confirm"),
+          ) {
+            Text(
+              text = stringResource(R.string.action_confirm_clear),
+              color = CrimsonSuit,
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        },
+        dismissButton = {
+          TextButton(
+            onClick = { showClearConfirmDialog = false },
+            modifier = Modifier.testTag("confirm_clear_credentials_cancel"),
+          ) {
+            Text(
+              text = stringResource(R.string.action_cancel),
+              color = SilverText,
+            )
+          }
+        },
+        modifier = Modifier.testTag("confirm_clear_credentials_dialog"),
+      )
+    }
   }
 }

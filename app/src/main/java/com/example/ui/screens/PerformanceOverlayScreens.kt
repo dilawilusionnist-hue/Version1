@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +63,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.instagram.FacebookPublishState
+import com.example.instagram.InstagramPublishState
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.model.ProcessingProgressStage
@@ -433,13 +436,17 @@ fun ResultScreen(
   timings: PipelineTimings?,
   statusMessage: String?,
   onlineModeEnabled: Boolean = false,
+  postToFacebookPage: Boolean = false,
   instagramConfigured: Boolean = false,
-  instagramPublishState: com.example.instagram.InstagramPublishState =
-    com.example.instagram.InstagramPublishState.Idle,
+  facebookConfigured: Boolean = false,
+  instagramPublishState: InstagramPublishState = InstagramPublishState.Idle,
+  facebookPublishState: FacebookPublishState = FacebookPublishState.Idle,
   onClearStatus: () -> Unit,
   onPublishToInstagram: (GalleryPhoto) -> Unit = {},
+  onOpenFacebookPostUrl: (String) -> Unit = {},
   onShareToInstagramFeed: (GalleryPhoto) -> Unit = {},
   onShareToInstagramStory: (GalleryPhoto) -> Unit = {},
+  onShareToFacebook: (GalleryPhoto) -> Unit = {},
   onSaveAndShare: (GalleryPhoto) -> Unit,
   onExportDebugImages: () -> Unit = {},
   onRetake: () -> Unit,
@@ -535,80 +542,165 @@ fun ResultScreen(
           }
         }
 
-        when (instagramPublishState) {
-          is com.example.instagram.InstagramPublishState.Publishing -> {
-            Surface(
-              shape = RoundedCornerShape(50),
-              color = ObsidianCard.copy(alpha = 0.88f),
-              border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
-              modifier = Modifier.testTag("result_ig_status_pill"),
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Independent Instagram + Facebook Page status pills
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+          modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+        ) {
+          when (instagramPublishState) {
+            is InstagramPublishState.Publishing -> {
+              Surface(
+                shape = RoundedCornerShape(50),
+                color = ObsidianCard.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
+                modifier = Modifier.testTag("result_ig_status_pill"),
               ) {
-                CircularProgressIndicator(
-                  color = ChampagneGold,
-                  strokeWidth = 2.dp,
-                  modifier = Modifier.size(14.dp),
-                )
-                Text(
-                  text = instagramPublishState.stepLabel,
-                  color = SilverText,
-                  fontSize = 11.sp,
-                )
+                Row(
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  CircularProgressIndicator(
+                    color = ChampagneGold,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(12.dp),
+                  )
+                  Text(
+                    text = "IG · ${instagramPublishState.stepLabel}",
+                    color = SilverText,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                  )
+                }
               }
             }
-          }
-          is com.example.instagram.InstagramPublishState.Published -> {
-            Surface(
-              shape = RoundedCornerShape(50),
-              color = ObsidianCard.copy(alpha = 0.88f),
-              border = BorderStroke(1.dp, Color(0xFF22C55E)),
-              modifier = Modifier.testTag("result_ig_status_pill"),
-            ) {
-              Text(
-                text = "Published · @${instagramPublishState.username}",
-                color = Color(0xFF22C55E),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-              )
-            }
-          }
-          is com.example.instagram.InstagramPublishState.Failed -> {
-            Surface(
-              shape = RoundedCornerShape(50),
-              color = ObsidianCard.copy(alpha = 0.90f),
-              border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.8f)),
-              modifier = Modifier.testTag("result_ig_status_pill"),
-            ) {
-              Text(
-                text = instagramPublishState.message,
-                color = Color(0xFFFCA5A5),
-                fontSize = 11.sp,
-                maxLines = 1,
-                modifier = Modifier.widthIn(max = 220.dp).padding(horizontal = 12.dp, vertical = 6.dp),
-              )
-            }
-          }
-          is com.example.instagram.InstagramPublishState.Idle -> {
-            if (!onlineModeEnabled && instagramConfigured) {
-              OutlinedButton(
-                onClick = { onPublishToInstagram(photo) },
-                border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
+            is InstagramPublishState.Published -> {
+              Surface(
                 shape = RoundedCornerShape(50),
-                modifier = Modifier.height(48.dp).testTag("result_publish_instagram_button"),
+                color = ObsidianCard.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, Color(0xFF22C55E)),
+                modifier = Modifier.testTag("result_ig_status_pill"),
               ) {
+                val igLabel =
+                  if (instagramPublishState.username.isNotBlank()) "@${instagramPublishState.username}"
+                  else "Published"
                 Text(
-                  text = stringResource(R.string.action_publish_now),
+                  text = "IG Published · $igLabel",
                   color = Color(0xFF22C55E),
                   fontSize = 11.sp,
                   fontWeight = FontWeight.SemiBold,
                   maxLines = 1,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
               }
+            }
+            is InstagramPublishState.Failed -> {
+              Surface(
+                shape = RoundedCornerShape(50),
+                color = ObsidianCard.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.8f)),
+                modifier = Modifier.testTag("result_ig_status_pill"),
+              ) {
+                Text(
+                  text = "IG: ${instagramPublishState.message}",
+                  color = Color(0xFFFCA5A5),
+                  fontSize = 11.sp,
+                  maxLines = 1,
+                  modifier = Modifier.widthIn(max = 220.dp).padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+              }
+            }
+            is InstagramPublishState.Idle -> Unit
+          }
+
+          when (facebookPublishState) {
+            is FacebookPublishState.Publishing -> {
+              Surface(
+                shape = RoundedCornerShape(50),
+                color = ObsidianCard.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.7f)),
+                modifier = Modifier.testTag("result_fb_status_pill"),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  CircularProgressIndicator(
+                    color = Color(0xFF3B82F6),
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(12.dp),
+                  )
+                  Text(
+                    text = "FB · ${facebookPublishState.stepLabel}",
+                    color = SilverText,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                  )
+                }
+              }
+            }
+            is FacebookPublishState.Published -> {
+              Surface(
+                shape = RoundedCornerShape(50),
+                color = ObsidianCard.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, Color(0xFF3B82F6)),
+                modifier =
+                  Modifier
+                    .clickable(enabled = facebookPublishState.postUrl.isNotBlank()) {
+                      onOpenFacebookPostUrl(facebookPublishState.postUrl)
+                    }
+                    .testTag("result_fb_status_pill"),
+              ) {
+                val pageLabel = facebookPublishState.pageName.ifBlank { "Page" }
+                Text(
+                  text = "FB Published · $pageLabel ↗",
+                  color = Color(0xFF93C5FD),
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+              }
+            }
+            is FacebookPublishState.Failed -> {
+              Surface(
+                shape = RoundedCornerShape(50),
+                color = ObsidianCard.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.8f)),
+                modifier = Modifier.testTag("result_fb_status_pill"),
+              ) {
+                Text(
+                  text = "FB: ${facebookPublishState.message}",
+                  color = Color(0xFFFCA5A5),
+                  fontSize = 11.sp,
+                  maxLines = 1,
+                  modifier = Modifier.widthIn(max = 220.dp).padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+              }
+            }
+            is FacebookPublishState.Idle -> Unit
+          }
+
+          if (instagramPublishState is InstagramPublishState.Idle &&
+            facebookPublishState is FacebookPublishState.Idle &&
+            !(onlineModeEnabled || postToFacebookPage) &&
+            (instagramConfigured || facebookConfigured)
+          ) {
+            OutlinedButton(
+              onClick = { onPublishToInstagram(photo) },
+              border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
+              shape = RoundedCornerShape(50),
+              modifier = Modifier.height(48.dp).testTag("result_publish_instagram_button"),
+            ) {
+              Text(
+                text = stringResource(R.string.action_publish_now),
+                color = Color(0xFF22C55E),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+              )
             }
           }
         }
@@ -637,7 +729,7 @@ fun ResultScreen(
           Modifier
             .align(Alignment.BottomCenter)
             .navigationBarsPadding()
-            .padding(bottom = if (showControls) 120.dp else 24.dp),
+            .padding(bottom = if (showControls) 168.dp else 24.dp),
       ) {
         Text(
           text = statusMessage,
@@ -649,7 +741,7 @@ fun ResultScreen(
     }
 
     if (showControls) {
-      // Bottom Result Bar: timings strip + Retake + optional Publish/Retry Instagram + Save / Share
+      // Bottom Result Bar: timings strip + manual fallback share strip (Feed / Story / Facebook) + primary row
       Surface(
         color = ObsidianSurface.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, ObsidianBorder),
@@ -669,9 +761,62 @@ fun ResultScreen(
               color = MutedText.copy(alpha = 0.78f),
               fontSize = 10.sp,
               textAlign = TextAlign.Center,
-              modifier = Modifier.padding(bottom = 8.dp).testTag("result_timings_text"),
+              modifier = Modifier.padding(bottom = 6.dp).testTag("result_timings_text"),
             )
           }
+
+          // Fallback manual intent share buttons (Feed, Story, Facebook) always available
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            OutlinedButton(
+              onClick = { onShareToInstagramFeed(photo) },
+              border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.55f)),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.weight(1f).height(48.dp).testTag("result_share_ig_feed_button"),
+            ) {
+              Text(
+                text = stringResource(R.string.action_share_feed_short),
+                color = ChampagneGold,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+              )
+            }
+
+            OutlinedButton(
+              onClick = { onShareToInstagramStory(photo) },
+              border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.55f)),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.weight(1f).height(48.dp).testTag("result_share_ig_story_button"),
+            ) {
+              Text(
+                text = stringResource(R.string.action_share_story_short),
+                color = ChampagneGold,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+              )
+            }
+
+            OutlinedButton(
+              onClick = { onShareToFacebook(photo) },
+              border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.65f)),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.weight(1f).height(48.dp).testTag("result_share_facebook_button"),
+            ) {
+              Text(
+                text = stringResource(R.string.action_share_facebook_short),
+                color = Color(0xFF93C5FD),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+              )
+            }
+          }
+
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -699,9 +844,18 @@ fun ResultScreen(
               )
             }
 
-            if (onlineModeEnabled || instagramPublishState is com.example.instagram.InstagramPublishState.Failed) {
-              val isBusy = instagramPublishState is com.example.instagram.InstagramPublishState.Publishing
-              val isRetry = instagramPublishState is com.example.instagram.InstagramPublishState.Failed
+            val showAutoPublishAction =
+              onlineModeEnabled ||
+                postToFacebookPage ||
+                instagramPublishState is InstagramPublishState.Failed ||
+                facebookPublishState is FacebookPublishState.Failed
+            if (showAutoPublishAction) {
+              val isBusy =
+                instagramPublishState is InstagramPublishState.Publishing ||
+                  facebookPublishState is FacebookPublishState.Publishing
+              val isRetry =
+                instagramPublishState is InstagramPublishState.Failed ||
+                  facebookPublishState is FacebookPublishState.Failed
               OutlinedButton(
                 onClick = { onPublishToInstagram(photo) },
                 enabled = !isBusy,
@@ -714,36 +868,6 @@ fun ResultScreen(
                     if (isRetry) stringResource(R.string.action_retry_instagram)
                     else stringResource(R.string.action_publish_now),
                   color = Color(0xFF22C55E),
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
-                )
-              }
-            } else {
-              OutlinedButton(
-                onClick = { onShareToInstagramFeed(photo) },
-                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(0.75f).height(52.dp).testTag("result_share_ig_feed_button"),
-              ) {
-                Text(
-                  text = stringResource(R.string.action_share_feed_short),
-                  color = ChampagneGold,
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
-                )
-              }
-
-              OutlinedButton(
-                onClick = { onShareToInstagramStory(photo) },
-                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(0.75f).height(52.dp).testTag("result_share_ig_story_button"),
-              ) {
-                Text(
-                  text = stringResource(R.string.action_share_story_short),
-                  color = ChampagneGold,
                   fontSize = 12.sp,
                   fontWeight = FontWeight.SemiBold,
                   maxLines = 1,
