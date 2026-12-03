@@ -393,6 +393,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     cloudinaryUploadPreset: String,
     defaultCaption: String,
     explicitSave: Boolean = false,
+    graphApiVersion: String = instagramTokenStore.getSettings().graphApiVersion,
   ) {
     val saved =
       instagramTokenStore.saveSettings(
@@ -401,6 +402,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         cloudinaryCloudName = cloudinaryCloudName,
         cloudinaryUploadPreset = cloudinaryUploadPreset,
         defaultCaption = defaultCaption,
+        graphApiVersion = graphApiVersion,
       )
     val tokenLen = saved.instagramAccessToken.length
     val lengthSummary =
@@ -428,6 +430,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         defaultCaption = cur.defaultCaption,
         facebookPageId = sanitizeCredentialField(facebookPageId),
         facebookPageAccessToken = sanitizeInstagramToken(facebookPageAccessToken),
+        graphApiVersion = cur.graphApiVersion,
       )
     val tokenLen = saved.facebookPageAccessToken.length
     val lengthSummary =
@@ -452,7 +455,14 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     }
     _instagramTestResult.value = InstagramConnectionTestResult.Testing
     viewModelScope.launch {
-      when (val res = instagramApi.testInstagramConnection(token)) {
+      when (
+        val res =
+          instagramApi.testInstagramConnection(
+            accessToken = token,
+            instagramUserId = saved.instagramUserId,
+            graphApiVersion = saved.graphApiVersion,
+          )
+      ) {
         is InstagramApiResult.Success -> {
           val info = res.data
           val acctType = info.accountType.ifBlank { "Instagram" }
@@ -465,9 +475,62 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           if (instagramProfileLink.value.isBlank() && info.username.isNotBlank()) {
             repository.setInstagramProfileLink("@${info.username}")
           }
-          val msg = "@$displayUser - $acctType"
+          val msg = "@$displayUser - $acctType (${saved.graphApiVersion})"
           _instagramTestResult.value = InstagramConnectionTestResult.Success(msg)
           _statusBanner.value = "Instagram connected: @$displayUser"
+        }
+        is InstagramApiResult.Failure -> {
+          _instagramTestResult.value =
+            InstagramConnectionTestResult.Failure(
+              message = res.message,
+              rawDetail = res.rawDetail,
+            )
+          _statusBanner.value = res.message
+        }
+      }
+    }
+  }
+
+  fun setGraphApiVersion(version: String) {
+    val cur = instagramTokenStore.getSettings()
+    val saved =
+      instagramTokenStore.saveSettings(
+        instagramUserId = cur.instagramUserId,
+        instagramAccessToken = cur.instagramAccessToken,
+        cloudinaryCloudName = cur.cloudinaryCloudName,
+        cloudinaryUploadPreset = cur.cloudinaryUploadPreset,
+        defaultCaption = cur.defaultCaption,
+        facebookPageId = cur.facebookPageId,
+        facebookPageAccessToken = cur.facebookPageAccessToken,
+        graphApiVersion = version,
+      )
+    _statusBanner.value = "Graph API version set to ${saved.graphApiVersion}"
+  }
+
+  fun refreshInstagramTokenNow() {
+    val saved = instagramTokenStore.getSettings()
+    val token = sanitizeInstagramToken(saved.instagramAccessToken)
+    if (token.isEmpty()) {
+      val msg = "Access token field is empty"
+      _instagramTestResult.value = InstagramConnectionTestResult.Failure(message = msg)
+      _statusBanner.value = msg
+      return
+    }
+    _instagramTestResult.value = InstagramConnectionTestResult.Testing
+    viewModelScope.launch {
+      when (val res = instagramApi.refreshTokenNow(saved)) {
+        is InstagramApiResult.Success -> {
+          val updated = res.data
+          instagramTokenStore.updateRefreshedToken(
+            newToken = updated.instagramAccessToken,
+            addedAtEpochMs = updated.tokenAddedAtEpochMs,
+            expiresAtEpochMs = updated.tokenExpiresAtEpochMs,
+          )
+          val daysLeft = updated.daysRemaining()
+          val msg = "Token refreshed (${updated.instagramAccessToken.length} chars · $daysLeft days remaining)"
+          _instagramSaveConfirmation.value = "Token saved: ${updated.instagramAccessToken.length} chars"
+          _instagramTestResult.value = InstagramConnectionTestResult.Success(msg)
+          _statusBanner.value = msg
         }
         is InstagramApiResult.Failure -> {
           _instagramTestResult.value =

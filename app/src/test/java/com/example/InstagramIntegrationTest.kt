@@ -652,4 +652,89 @@ class InstagramIntegrationTest {
         tempPhoto.delete()
       }
     }
+
+  @Test
+  fun `detects 32-char hex App Secret locally, separates malformed 190 from expired 190, and routes EAA token with selected API version`(): Unit =
+    runBlocking {
+      val now = 1_700_000_000_000L
+      val igServer = MockWebServer().apply { start() }
+      val fbServer = MockWebServer().apply { start() }
+      try {
+        val client =
+          InstagramGraphApiClient(
+            httpClient = OkHttpClient(),
+            graphInstagramBaseUrl = igServer.url("/").toString().trimEnd('/'),
+            cloudinaryBaseUrl = server.url("/").toString().trimEnd('/'),
+            graphFacebookBaseUrl = fbServer.url("/").toString().trimEnd('/'),
+            clockMs = { now },
+          )
+
+        // 1. 32-char hex string (App Secret) -> rejected locally with 0 HTTP calls
+        val secretRes = client.testInstagramConnection("e45129df3fc09e2d5c552a03da69a12b")
+        assertTrue(secretRes is InstagramApiResult.Failure)
+        assertEquals(InstagramErrorCode.INVALID_TOKEN, (secretRes as InstagramApiResult.Failure).code)
+        assertTrue(secretRes.message.contains("App Secret"))
+        assertEquals(0, igServer.requestCount)
+        assertEquals(0, fbServer.requestCount)
+
+        // 2. Meta "Cannot parse access token" (code 190) -> INVALID_TOKEN, NOT "Token expired"
+        igServer.enqueue(
+          MockResponse()
+            .setResponseCode(400)
+            .setBody("""{"error":{"message":"Invalid OAuth access token - Cannot parse access token","code":190}}"""),
+        )
+        val parseErr =
+          client.testInstagramConnection(
+            accessToken = "Bearer IGAA_malformed_sample_token_1234567890",
+            graphApiVersion = "v22.0",
+          )
+        assertTrue(parseErr is InstagramApiResult.Failure)
+        val parseFail = parseErr as InstagramApiResult.Failure
+        assertEquals(InstagramErrorCode.INVALID_TOKEN, parseFail.code)
+        assertFalse(parseFail.message.startsWith("Token expired"))
+        val igReq = igServer.takeRequest()
+        assertEquals("/v22.0/me", igReq.requestUrl!!.encodedPath)
+        assertEquals("IGAA_malformed_sample_token_1234567890", igReq.requestUrl!!.queryParameter("access_token"))
+
+        // 3. Facebook Login token (EAA...) -> routes to graph.facebook.com and resolves /me/accounts
+        fbServer.enqueue(
+          MockResponse()
+            .setResponseCode(200)
+            .setBody(
+              """{"data":[{"name":"DW Stage","instagram_business_account":{"id":"1784555666","username":"dw_fb_linked"}}]}""",
+            ),
+        )
+        val fbRes =
+          client.testInstagramConnection(
+            accessToken = "EAA_long_facebook_login_token_value_1234567890",
+            instagramUserId = "",
+            graphApiVersion = "v25.0",
+          )
+        assertTrue(fbRes is InstagramApiResult.Success)
+        val info = (fbRes as InstagramApiResult.Success).data
+        assertEquals("1784555666", info.userId)
+        assertEquals("dw_fb_linked", info.username)
+        val fbReq = fbServer.takeRequest()
+        assertEquals("/v25.0/me/accounts", fbReq.requestUrl!!.encodedPath)
+
+        // 4. Manual refreshTokenNow works immediately for IG... tokens
+        igServer.enqueue(
+          MockResponse()
+            .setResponseCode(200)
+            .setBody("""{"access_token":"IGAA_refreshed_token_new","token_type":"bearer","expires_in":5184000}"""),
+        )
+        val refreshRes =
+          client.refreshTokenNow(
+            InstagramSettings(instagramAccessToken = "IGAA_initial_token_value_1234567890"),
+          )
+        assertTrue(refreshRes is InstagramApiResult.Success)
+        assertEquals(
+          "IGAA_refreshed_token_new",
+          (refreshRes as InstagramApiResult.Success).data.instagramAccessToken,
+        )
+      } finally {
+        igServer.shutdown()
+        fbServer.shutdown()
+      }
+    }
 }

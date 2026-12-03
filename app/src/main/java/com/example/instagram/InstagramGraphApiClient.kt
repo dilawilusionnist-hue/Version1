@@ -72,9 +72,17 @@ class InstagramGraphApiClient(
 
   /**
    * Test Instagram connection:
-   * `GET https://graph.instagram.com/v26.0/me?fields=user_id,username&access_token=<token>`
+   * - For `IG...` (Instagram Login) tokens:
+   *   `GET https://graph.instagram.com/{version}/me?fields=user_id,username&access_token=<token>`
+   * - For `EAA...` (Facebook Login / Graph API Explorer) tokens:
+   *   `GET https://graph.facebook.com/{version}/{ig_user_id}?fields=id,username&access_token=<token>`
+   *   (or `/me/accounts?fields=instagram_business_account{id,username}` if User ID is blank).
    */
-  suspend fun testInstagramConnection(accessToken: String): InstagramApiResult<InstagramProfileInfo> =
+  suspend fun testInstagramConnection(
+    accessToken: String,
+    instagramUserId: String = "",
+    graphApiVersion: String = GRAPH_API_VERSION,
+  ): InstagramApiResult<InstagramProfileInfo> =
     withContext(Dispatchers.IO) {
       val token = sanitizeInstagramToken(accessToken)
       if (token.isEmpty()) {
@@ -83,9 +91,29 @@ class InstagramGraphApiClient(
           message = "Access token field is empty",
         )
       }
+      val tokenType = classifyInstagramToken(token)
+      if (tokenType == InstagramTokenType.APP_SECRET_OR_HEX_KEY) {
+        return@withContext InstagramApiResult.Failure(
+          code = InstagramErrorCode.INVALID_TOKEN,
+          message = APP_SECRET_PASTED_MESSAGE,
+          rawDetail =
+            "LOCAL_CHECK | length=${token.length} (32-char hex) | Expected a User Access Token starting with IG... or EAA...",
+        )
+      }
+
+      val cleanVersion = sanitizeGraphApiVersion(graphApiVersion)
+      val cleanUserId = sanitizeCredentialField(instagramUserId)
+
+      if (tokenType == InstagramTokenType.FACEBOOK_LOGIN) {
+        return@withContext testFacebookLoginInstagramConnection(
+          token = token,
+          instagramUserId = cleanUserId,
+          version = cleanVersion,
+        )
+      }
 
       val url =
-        "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/me".toHttpUrl().newBuilder()
+        "${graphInstagramBaseUrl.trimEnd('/')}/$cleanVersion/me".toHttpUrl().newBuilder()
           .addQueryParameter("fields", "user_id,username")
           .addQueryParameter("access_token", token)
           .build()
@@ -121,6 +149,82 @@ class InstagramGraphApiClient(
         is InstagramApiResult.Failure -> resp
       }
     }
+
+  private fun testFacebookLoginInstagramConnection(
+    token: String,
+    instagramUserId: String,
+    version: String,
+  ): InstagramApiResult<InstagramProfileInfo> {
+    if (instagramUserId.isNotBlank()) {
+      val url =
+        "${graphFacebookBaseUrl.trimEnd('/')}/$version/$instagramUserId".toHttpUrl().newBuilder()
+          .addQueryParameter("fields", "id,username")
+          .addQueryParameter("access_token", token)
+          .build()
+      val req = Request.Builder().url(url).get().build()
+      return when (
+        val resp =
+          executeJson(
+            request = req,
+            platform = ApiPlatform.INSTAGRAM,
+            sensitiveToken = token,
+            returnExactError = true,
+          )
+      ) {
+        is InstagramApiResult.Success -> {
+          val json = resp.data
+          val uid = sanitizeCredentialField(json.optString("id", "").ifBlank { instagramUserId })
+          val uname = json.optString("username", "").trim()
+          val acctType = json.optString("account_type", "").ifBlank { "Business/Creator (Facebook Login)" }
+          InstagramApiResult.Success(InstagramProfileInfo(userId = uid, username = uname, accountType = acctType))
+        }
+        is InstagramApiResult.Failure -> resp
+      }
+    }
+
+    val accountsUrl =
+      "${graphFacebookBaseUrl.trimEnd('/')}/$version/me/accounts".toHttpUrl().newBuilder()
+        .addQueryParameter("fields", "instagram_business_account{id,username},name")
+        .addQueryParameter("access_token", token)
+        .build()
+    val req = Request.Builder().url(accountsUrl).get().build()
+    return when (
+      val resp =
+        executeJson(
+          request = req,
+          platform = ApiPlatform.INSTAGRAM,
+          sensitiveToken = token,
+          returnExactError = true,
+        )
+    ) {
+      is InstagramApiResult.Success -> {
+        val dataArr = resp.data.optJSONArray("data")
+        if (dataArr != null) {
+          for (i in 0 until dataArr.length()) {
+            val pageObj = dataArr.optJSONObject(i) ?: continue
+            val igObj = pageObj.optJSONObject("instagram_business_account") ?: continue
+            val uid = sanitizeCredentialField(igObj.optString("id", ""))
+            if (uid.isNotBlank()) {
+              val uname = igObj.optString("username", "").trim()
+              return InstagramApiResult.Success(
+                InstagramProfileInfo(
+                  userId = uid,
+                  username = uname,
+                  accountType = "Business/Creator (Facebook Login)",
+                ),
+              )
+            }
+          }
+        }
+        InstagramApiResult.Failure(
+          code = InstagramErrorCode.MISSING_INSTAGRAM_CONFIG,
+          message =
+            "EAA token is valid, but no linked Instagram Business account was returned. Enter your Instagram User ID or grant pages_show_list + instagram_basic.",
+        )
+      }
+      is InstagramApiResult.Failure -> resp
+    }
+  }
 
   /**
    * Test Facebook Page connection:
@@ -215,7 +319,7 @@ class InstagramGraphApiClient(
     }
 
   /**
-   * Refreshes an active long-lived Instagram token if it is older than 24 h and younger than 60 days.
+   * Refreshes an active long-lived Instagram Login (`IG...`) token if it is older than 24 h and younger than 60 days.
    */
   suspend fun refreshTokenIfNeeded(
     settings: InstagramSettings,
@@ -229,6 +333,17 @@ class InstagramGraphApiClient(
           message = "Configure Instagram Access Token in Options",
         )
       }
+      val tokenType = classifyInstagramToken(cleanToken)
+      if (tokenType == InstagramTokenType.APP_SECRET_OR_HEX_KEY) {
+        return@withContext InstagramApiResult.Failure(
+          code = InstagramErrorCode.INVALID_TOKEN,
+          message = APP_SECRET_PASTED_MESSAGE,
+        )
+      }
+      if (tokenType == InstagramTokenType.FACEBOOK_LOGIN) {
+        // EAA... tokens use graph.facebook.com and do not support ig_refresh_token
+        return@withContext InstagramApiResult.Success(settings)
+      }
       if (settings.isExpired(now)) {
         return@withContext InstagramApiResult.Failure(
           code = InstagramErrorCode.TOKEN_EXPIRED,
@@ -239,24 +354,9 @@ class InstagramGraphApiClient(
         return@withContext InstagramApiResult.Success(settings)
       }
 
-      val refreshUrl =
-        "${graphInstagramBaseUrl.trimEnd('/')}/refresh_access_token".toHttpUrl().newBuilder()
-          .addQueryParameter("grant_type", "ig_refresh_token")
-          .addQueryParameter("access_token", cleanToken)
-          .build()
-
-      when (
-        val resp =
-          executeJson(
-            request = Request.Builder().url(refreshUrl).get().build(),
-            platform = ApiPlatform.INSTAGRAM,
-            sensitiveToken = cleanToken,
-          )
-      ) {
+      when (val resp = executeInstagramTokenRefresh(cleanToken)) {
         is InstagramApiResult.Success -> {
-          val refreshedToken =
-            sanitizeInstagramToken(resp.data.optString("access_token", "")).ifBlank { cleanToken }
-          val expiresInSec = resp.data.optLong("expires_in", SIXTY_DAYS_SEC).coerceAtLeast(60L)
+          val (refreshedToken, expiresInSec) = resp.data
           val refreshedAt = clockMs()
           InstagramApiResult.Success(
             settings.copy(
@@ -267,11 +367,85 @@ class InstagramGraphApiClient(
           )
         }
         is InstagramApiResult.Failure -> {
-          if (resp.code == InstagramErrorCode.TOKEN_EXPIRED) resp
-          else InstagramApiResult.Success(settings)
+          if (resp.code == InstagramErrorCode.TOKEN_EXPIRED || resp.code == InstagramErrorCode.INVALID_TOKEN) {
+            resp
+          } else {
+            InstagramApiResult.Success(settings)
+          }
         }
       }
     }
+
+  /**
+   * Explicitly refreshes a long-lived `IG...` token on user request via `GET /refresh_access_token`.
+   */
+  suspend fun refreshTokenNow(
+    settings: InstagramSettings,
+  ): InstagramApiResult<InstagramSettings> =
+    withContext(Dispatchers.IO) {
+      val cleanToken = sanitizeInstagramToken(settings.instagramAccessToken)
+      if (cleanToken.isBlank()) {
+        return@withContext InstagramApiResult.Failure(
+          code = InstagramErrorCode.MISSING_INSTAGRAM_CONFIG,
+          message = "Access token field is empty",
+        )
+      }
+      when (classifyInstagramToken(cleanToken)) {
+        InstagramTokenType.APP_SECRET_OR_HEX_KEY ->
+          return@withContext InstagramApiResult.Failure(
+            code = InstagramErrorCode.INVALID_TOKEN,
+            message = APP_SECRET_PASTED_MESSAGE,
+          )
+        InstagramTokenType.FACEBOOK_LOGIN ->
+          return@withContext InstagramApiResult.Failure(
+            code = InstagramErrorCode.API_ERROR,
+            message =
+              "Facebook Login (EAA...) tokens cannot use ig_refresh_token. Regenerate or extend them in Meta Graph API Explorer.",
+          )
+        else -> Unit
+      }
+
+      when (val resp = executeInstagramTokenRefresh(cleanToken)) {
+        is InstagramApiResult.Success -> {
+          val (refreshedToken, expiresInSec) = resp.data
+          val refreshedAt = clockMs()
+          InstagramApiResult.Success(
+            settings.copy(
+              instagramAccessToken = refreshedToken,
+              tokenAddedAtEpochMs = refreshedAt,
+              tokenExpiresAtEpochMs = refreshedAt + expiresInSec * 1000L,
+            ),
+          )
+        }
+        is InstagramApiResult.Failure -> resp
+      }
+    }
+
+  private fun executeInstagramTokenRefresh(cleanToken: String): InstagramApiResult<Pair<String, Long>> {
+    val refreshUrl =
+      "${graphInstagramBaseUrl.trimEnd('/')}/refresh_access_token".toHttpUrl().newBuilder()
+        .addQueryParameter("grant_type", "ig_refresh_token")
+        .addQueryParameter("access_token", cleanToken)
+        .build()
+
+    return when (
+      val resp =
+        executeJson(
+          request = Request.Builder().url(refreshUrl).get().build(),
+          platform = ApiPlatform.INSTAGRAM,
+          sensitiveToken = cleanToken,
+          returnExactError = true,
+        )
+    ) {
+      is InstagramApiResult.Success -> {
+        val refreshedToken =
+          sanitizeInstagramToken(resp.data.optString("access_token", "")).ifBlank { cleanToken }
+        val expiresInSec = resp.data.optLong("expires_in", SIXTY_DAYS_SEC).coerceAtLeast(60L)
+        InstagramApiResult.Success(refreshedToken to expiresInSec)
+      }
+      is InstagramApiResult.Failure -> resp
+    }
+  }
 
   suspend fun uploadToCloudinary(
     cloudName: String,
@@ -410,8 +584,15 @@ class InstagramGraphApiClient(
         return@withContext InstagramApiResult.Success(active.copy(instagramUserId = existingUserId))
       }
 
-      // Auto-heal blank User ID before publishing via GET /v26.0/me?fields=user_id,username
-      when (val meRes = testInstagramConnection(active.instagramAccessToken)) {
+      // Auto-heal blank User ID before publishing via /me (IG...) or /me/accounts (EAA...)
+      when (
+        val meRes =
+          testInstagramConnection(
+            accessToken = active.instagramAccessToken,
+            instagramUserId = existingUserId,
+            graphApiVersion = active.graphApiVersion,
+          )
+      ) {
         is InstagramApiResult.Success -> {
           val resolvedId = sanitizeCredentialField(meRes.data.userId)
           if (resolvedId.isBlank()) {
@@ -460,6 +641,8 @@ class InstagramGraphApiClient(
         captionOverride?.trim()?.takeIf { it.isNotEmpty() } ?: preparedSettings.defaultCaption.trim()
       val activeToken = sanitizeInstagramToken(preparedSettings.instagramAccessToken)
       val userId = sanitizeCredentialField(preparedSettings.instagramUserId)
+      val apiVersion = sanitizeGraphApiVersion(preparedSettings.graphApiVersion)
+      val apiBaseUrl = baseUrlForInstagramToken(activeToken).trimEnd('/')
 
       onProgress("Creating Instagram media container")
       val containerForm =
@@ -476,7 +659,7 @@ class InstagramGraphApiClient(
           }
         }.build()
 
-      val createUrl = "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/$userId/media"
+      val createUrl = "$apiBaseUrl/$apiVersion/$userId/media"
       val createReq =
         Request.Builder()
           .url(createUrl)
@@ -506,6 +689,8 @@ class InstagramGraphApiClient(
       onProgress("Processing on Instagram")
       val pollResult =
         waitForContainerReady(
+          baseUrl = apiBaseUrl,
+          apiVersion = apiVersion,
           creationId = creationId,
           accessToken = activeToken,
           pollIntervalMs = pollIntervalMs,
@@ -522,8 +707,7 @@ class InstagramGraphApiClient(
           .add("access_token", activeToken)
           .build()
 
-      val publishUrl =
-        "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/$userId/media_publish"
+      val publishUrl = "$apiBaseUrl/$apiVersion/$userId/media_publish"
       val publishReq =
         Request.Builder()
           .url(publishUrl)
@@ -720,7 +904,16 @@ class InstagramGraphApiClient(
       }
     }
 
+  private fun baseUrlForInstagramToken(token: String): String =
+    if (classifyInstagramToken(token) == InstagramTokenType.FACEBOOK_LOGIN) {
+      graphFacebookBaseUrl
+    } else {
+      graphInstagramBaseUrl
+    }
+
   private suspend fun waitForContainerReady(
+    baseUrl: String,
+    apiVersion: String,
     creationId: String,
     accessToken: String,
     pollIntervalMs: Long,
@@ -728,7 +921,7 @@ class InstagramGraphApiClient(
   ): InstagramApiResult<Unit> {
     val cleanToken = sanitizeInstagramToken(accessToken)
     val statusUrl =
-      "${graphInstagramBaseUrl.trimEnd('/')}/$GRAPH_API_VERSION/$creationId".toHttpUrl().newBuilder()
+      "${baseUrl.trimEnd('/')}/$apiVersion/$creationId".toHttpUrl().newBuilder()
         .addQueryParameter("fields", "status_code,status")
         .addQueryParameter("access_token", cleanToken)
         .build()
@@ -802,6 +995,7 @@ class InstagramGraphApiClient(
 
         val errObj = parsed?.optJSONObject("error")
         val apiCode = errObj?.optInt("code", -1)?.takeIf { it >= 0 }
+        val apiSubcode = errObj?.optInt("error_subcode", -1)?.takeIf { it >= 0 }
         val apiMsgRaw =
           errObj?.optString("error_user_msg", "")?.ifBlank { errObj.optString("message", "") }
             ?: parsed?.optString("error_message", "")?.ifBlank { parsed.optString("error_description", "") }
@@ -809,9 +1003,21 @@ class InstagramGraphApiClient(
         val apiMsg = redactToken(apiMsgRaw, sensitiveToken)
 
         val msgLower = apiMsg.lowercase()
-        // CRITICAL (Part 3): Show "Token expired" ONLY when Meta API explicitly returns error code 190
+        val isMalformed190 =
+          apiCode == 190 &&
+            apiSubcode != 463 &&
+            apiSubcode != 467 &&
+            !msgLower.contains("expired") &&
+            (msgLower.contains("cannot parse") ||
+              msgLower.contains("malformed") ||
+              msgLower.contains("could not be parsed") ||
+              msgLower.contains("syntax") ||
+              msgLower.contains("token is invalid"))
+
+        // Distinguish malformed/wrong tokens, expired tokens (code=190 + expired/463/467), and missing permissions
         val mappedCode =
           when {
+            isMalformed190 -> InstagramErrorCode.INVALID_TOKEN
             apiCode == 190 -> InstagramErrorCode.TOKEN_EXPIRED
             apiCode == 4 ||
               apiCode == 17 ||
@@ -819,7 +1025,12 @@ class InstagramGraphApiClient(
               apiCode == 613 ||
               apiCode == 80001 ||
               response.code == 429 -> InstagramErrorCode.RATE_LIMIT
-            apiCode == 10 || apiCode == 200 || response.code == 403 ->
+            apiCode == 10 ||
+              apiCode == 200 ||
+              apiCode == 210 ||
+              apiCode == 220 ||
+              response.code == 403 ||
+              msgLower.contains("permission") ->
               InstagramErrorCode.MISSING_PERMISSIONS
             apiCode == 9004 ||
               msgLower.contains("image_url") ||
@@ -832,15 +1043,18 @@ class InstagramGraphApiClient(
 
         val message =
           when {
+            mappedCode == InstagramErrorCode.INVALID_TOKEN -> INVALID_TOKEN_USER_MESSAGE
             mappedCode == InstagramErrorCode.TOKEN_EXPIRED && platform == ApiPlatform.FACEBOOK ->
               FACEBOOK_TOKEN_EXPIRED_USER_MESSAGE
             mappedCode == InstagramErrorCode.TOKEN_EXPIRED ->
               TOKEN_EXPIRED_USER_MESSAGE
+            mappedCode == InstagramErrorCode.MISSING_PERMISSIONS && platform == ApiPlatform.FACEBOOK ->
+              "Missing Facebook Page permission (code ${apiCode ?: response.code}): grant pages_manage_posts ($apiMsg)"
+            mappedCode == InstagramErrorCode.MISSING_PERMISSIONS ->
+              "Missing Instagram permissions (code ${apiCode ?: response.code}): grant instagram_business_basic & instagram_business_content_publish ($apiMsg)"
             returnExactError -> apiMsg
             platform == ApiPlatform.FACEBOOK ->
               when (mappedCode) {
-                InstagramErrorCode.MISSING_PERMISSIONS ->
-                  "Missing Facebook Page permission (code ${apiCode ?: response.code}): grant pages_manage_posts ($apiMsg)"
                 InstagramErrorCode.RATE_LIMIT ->
                   "Facebook Page rate limit reached (code ${apiCode ?: response.code}). Try again later."
                 InstagramErrorCode.IMAGE_URL_UNREACHABLE ->
@@ -849,8 +1063,6 @@ class InstagramGraphApiClient(
               }
             else ->
               when (mappedCode) {
-                InstagramErrorCode.MISSING_PERMISSIONS ->
-                  "Missing permission: grant Instagram publishing permissions ($apiMsg)"
                 InstagramErrorCode.RATE_LIMIT ->
                   "Instagram rate limit reached ($apiMsg). Try again later."
                 InstagramErrorCode.IMAGE_URL_UNREACHABLE ->
@@ -859,8 +1071,9 @@ class InstagramGraphApiClient(
               }
           }
 
+        val subcodePart = apiSubcode?.let { " | subcode=$it" }.orEmpty()
         val rawDetail =
-          "HTTP ${response.code} | code=${apiCode?.toString() ?: "none"} | $apiMsg"
+          "HTTP ${response.code} | code=${apiCode?.toString() ?: "none"}$subcodePart | $apiMsg"
 
         InstagramApiResult.Failure(
           code = mappedCode,
@@ -897,9 +1110,13 @@ class InstagramGraphApiClient(
   }
 
   companion object {
-    const val GRAPH_API_VERSION = "v26.0"
+    const val GRAPH_API_VERSION = InstagramSettings.DEFAULT_GRAPH_API_VERSION
     const val TOKEN_EXPIRED_USER_MESSAGE =
       "Token expired: generate a new one from the Meta dashboard"
+    const val INVALID_TOKEN_USER_MESSAGE =
+      "Invalid or malformed OAuth token (code 190) — Meta could not parse it. Paste a full IG... (Instagram Login) or EAA... (Facebook Login) User Access Token, not an App Secret."
+    const val APP_SECRET_PASTED_MESSAGE =
+      "This 32-char hex string looks like an App Secret, not an OAuth Access Token. Generate a User Access Token (starts with IG... or EAA...) in the Meta Developer Dashboard."
     const val FACEBOOK_TOKEN_EXPIRED_USER_MESSAGE =
       "Facebook Page token expired or invalid (code 190): generate a new one"
     const val DEFAULT_POLL_INTERVAL_MS = 2_000L

@@ -96,6 +96,7 @@ import com.example.data.InstagramShareTarget
 import com.example.instagram.InstagramConnectionTestResult
 import com.example.instagram.InstagramGraphApiClient
 import com.example.instagram.InstagramSettings
+import com.example.instagram.InstagramTokenType
 import com.example.instagram.sanitizeCredentialField
 import com.example.instagram.sanitizeInstagramToken
 import com.example.model.GalleryPhoto
@@ -161,6 +162,8 @@ fun OptionsScreen(
     explicitSave: Boolean,
   ) -> Unit = { _, _, _ -> },
   onTestInstagram: () -> Unit = {},
+  onRefreshInstagramToken: () -> Unit = {},
+  onSelectGraphApiVersion: (String) -> Unit = {},
   onTestFacebook: () -> Unit = {},
   onTestCloudinary: () -> Unit = {},
   onClearInstagramCredentials: () -> Unit = {},
@@ -995,8 +998,31 @@ fun OptionsScreen(
                 modifier = Modifier.fillMaxWidth().testTag("options_ig_token_input"),
               )
 
-              // Saved token length indicator (never displays token value)
+              // Saved token length & format diagnostics (never displays token value)
               val savedTokenLen = instagramSettings.instagramAccessToken.length
+              val tokenType = instagramSettings.tokenType
+              val isInvalidSecret = tokenType == InstagramTokenType.APP_SECRET_OR_HEX_KEY
+              val isShortWarning = tokenType == InstagramTokenType.UNKNOWN_TOO_SHORT
+              val tokenIndicatorColor =
+                when {
+                  savedTokenLen == 0 -> MutedText
+                  isInvalidSecret -> CrimsonSuit
+                  isShortWarning -> ChampagneGold
+                  else -> green
+                }
+              val tokenIndicatorText =
+                when {
+                  savedTokenLen == 0 -> "Access token field is empty"
+                  isInvalidSecret ->
+                    "Token saved: 32 chars — looks like an App Secret (needs IG... or EAA...)"
+                  tokenType == InstagramTokenType.INSTAGRAM_LOGIN ->
+                    "Token saved: $savedTokenLen chars · Instagram Login (graph.instagram.com)"
+                  tokenType == InstagramTokenType.FACEBOOK_LOGIN ->
+                    "Token saved: $savedTokenLen chars · Facebook Login (graph.facebook.com)"
+                  isShortWarning ->
+                    "Token saved: $savedTokenLen chars — too short for Meta OAuth (needs 100+ chars)"
+                  else -> "Token saved: $savedTokenLen chars"
+                }
               Spacer(modifier = Modifier.height(6.dp))
               Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1004,18 +1030,20 @@ fun OptionsScreen(
               ) {
                 Icon(
                   imageVector =
-                    if (savedTokenLen > 0) Icons.Rounded.CheckCircle else Icons.Rounded.Key,
+                    when {
+                      isInvalidSecret || isShortWarning -> Icons.Rounded.WarningAmber
+                      savedTokenLen > 0 -> Icons.Rounded.CheckCircle
+                      else -> Icons.Rounded.Key
+                    },
                   contentDescription = null,
-                  tint = if (savedTokenLen > 0) green else MutedText,
+                  tint = tokenIndicatorColor,
                   modifier = Modifier.size(14.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                  text =
-                    if (savedTokenLen > 0) "Token saved: $savedTokenLen chars"
-                    else "Access token field is empty",
+                  text = tokenIndicatorText,
                   style = MaterialTheme.typography.labelSmall,
-                  color = if (savedTokenLen > 0) green else MutedText,
+                  color = tokenIndicatorColor,
                 )
               }
 
@@ -1154,6 +1182,52 @@ fun OptionsScreen(
 
               Spacer(modifier = Modifier.height(10.dp))
 
+              // Graph API Version selector (defaults to v26.0, supports v21.0–v26.0)
+              Text(
+                text = "Graph API Version",
+                style = MaterialTheme.typography.labelMedium,
+                color = MutedText,
+              )
+              Spacer(modifier = Modifier.height(6.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                InstagramSettings.SUPPORTED_GRAPH_API_VERSIONS.forEach { version ->
+                  val selected = instagramSettings.graphApiVersion == version
+                  val chipShape = RoundedCornerShape(10.dp)
+                  Surface(
+                    shape = chipShape,
+                    color =
+                      if (selected) ChampagneGold.copy(alpha = 0.18f)
+                      else ObsidianCardElevated,
+                    border =
+                      BorderStroke(
+                        1.dp,
+                        if (selected) ChampagneGold else ObsidianBorder,
+                      ),
+                    modifier =
+                      Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(chipShape)
+                        .clickable { onSelectGraphApiVersion(version) }
+                        .testTag("options_ig_api_version_${version.replace(".", "_")}"),
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Text(
+                        text = version,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (selected) ChampagneGold else SilverText,
+                      )
+                    }
+                  }
+                }
+              }
+
+              Spacer(modifier = Modifier.height(10.dp))
+
               // Test Instagram & Test Cloudinary buttons (read directly from saved credentials)
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1226,6 +1300,100 @@ fun OptionsScreen(
                       fontSize = 12.sp,
                       fontWeight = FontWeight.SemiBold,
                       maxLines = 1,
+                    )
+                  }
+                }
+              }
+
+              Spacer(modifier = Modifier.height(8.dp))
+
+              // Manual 60-day token refresh helper + expandable setup guide
+              var showTokenGuide by rememberSaveable { mutableStateOf(false) }
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                OutlinedButton(
+                  onClick = {
+                    persistDrafts(
+                      userId = igUserIdDraft,
+                      token = sanitizeInstagramToken(igTokenDraft),
+                      cloud = cloudNameDraft,
+                      preset = cloudPresetDraft,
+                      caption = captionDraft,
+                      explicitSave = false,
+                    )
+                    onRefreshInstagramToken()
+                  },
+                  enabled =
+                    savedTokenLen > 0 &&
+                      instagramTestResult !is InstagramConnectionTestResult.Testing,
+                  border = BorderStroke(1.dp, ObsidianBorder),
+                  shape = RoundedCornerShape(12.dp),
+                  modifier =
+                    Modifier
+                      .weight(1f)
+                      .height(48.dp)
+                      .testTag("options_refresh_instagram_token_button"),
+                ) {
+                  Text(
+                    text = "Refresh Token (60d)",
+                    color = SilverText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                  )
+                }
+
+                OutlinedButton(
+                  onClick = { showTokenGuide = !showTokenGuide },
+                  border = BorderStroke(1.dp, ObsidianBorder),
+                  shape = RoundedCornerShape(12.dp),
+                  modifier =
+                    Modifier
+                      .weight(1f)
+                      .height(48.dp)
+                      .testTag("options_instagram_token_guide_toggle"),
+                ) {
+                  Text(
+                    text = if (showTokenGuide) "Hide Token Guide" else "Token Format Guide",
+                    color = ChampagneGold,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                  )
+                }
+              }
+
+              AnimatedVisibility(visible = showTokenGuide) {
+                Surface(
+                  shape = RoundedCornerShape(14.dp),
+                  color = ObsidianCardElevated,
+                  border = BorderStroke(1.dp, ObsidianBorder),
+                  modifier =
+                    Modifier
+                      .fillMaxWidth()
+                      .padding(top = 8.dp)
+                      .testTag("options_instagram_token_guide_card"),
+                ) {
+                  Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                  ) {
+                    Text(
+                      text = "Valid Instagram Token Formats",
+                      style = MaterialTheme.typography.labelLarge,
+                      color = ChampagneGold,
+                    )
+                    Text(
+                      text =
+                        "• Do NOT paste a 32-char App Secret (hex string).\n" +
+                          "• Option A — Instagram Login (starts with IGAA... / IG...):\n" +
+                          "  Meta Dashboard → App → Instagram → API setup with Instagram login → Generate access tokens (instagram_business_basic, instagram_business_content_publish). Uses graph.instagram.com.\n" +
+                          "• Option B — Facebook Login / Graph Explorer (starts with EAA...):\n" +
+                          "  Graph API Explorer → select Page/User token with instagram_basic, instagram_content_publish, pages_show_list, pages_read_engagement. Uses graph.facebook.com.",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = SilverText,
                     )
                   }
                 }

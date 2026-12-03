@@ -298,6 +298,8 @@ private fun ArcanaAppRoot(
             viewModel.saveFacebookPublishingSettings(pageId, pageToken, explicitSave)
           },
           onTestInstagram = { viewModel.testInstagramConnection() },
+          onRefreshInstagramToken = { viewModel.refreshInstagramTokenNow() },
+          onSelectGraphApiVersion = { version -> viewModel.setGraphApiVersion(version) },
           onTestFacebook = { viewModel.testFacebookConnection() },
           onTestCloudinary = { viewModel.testCloudinaryUpload() },
           onClearInstagramCredentials = { viewModel.clearInstagramCredentials() },

@@ -39,6 +39,7 @@ class SecureInstagramTokenStore(
     defaultCaption: String,
     facebookPageId: String = readSettingsSync().facebookPageId,
     facebookPageAccessToken: String = readSettingsSync().facebookPageAccessToken,
+    graphApiVersion: String = readSettingsSync().graphApiVersion,
   ): InstagramSettings {
     val previous = readSettingsSync()
     val cleanUserId = sanitizeCredentialField(instagramUserId)
@@ -48,6 +49,7 @@ class SecureInstagramTokenStore(
     val cleanCaption = defaultCaption.trim()
     val cleanFbPageId = sanitizeCredentialField(facebookPageId)
     val cleanFbToken = sanitizeInstagramToken(facebookPageAccessToken)
+    val cleanApiVersion = sanitizeGraphApiVersion(graphApiVersion)
 
     val now = clockMs()
     val tokenChanged = cleanToken != previous.instagramAccessToken
@@ -85,6 +87,7 @@ class SecureInstagramTokenStore(
       putString(KEY_FB_PAGE_ID, cleanFbPageId)
       putString(KEY_FB_PAGE_ACCESS_TOKEN, cleanFbToken)
       putString(KEY_VERIFIED_FB_PAGE_NAME, nextFbPageName)
+      putString(KEY_GRAPH_API_VERSION, cleanApiVersion)
     }
 
     return readSettingsSync().also { _settingsFlow.value = it }
@@ -155,6 +158,11 @@ class SecureInstagramTokenStore(
       facebookPageAccessToken =
         sanitizeInstagramToken(prefs.getString(KEY_FB_PAGE_ACCESS_TOKEN, "").orEmpty()),
       verifiedFacebookPageName = prefs.getString(KEY_VERIFIED_FB_PAGE_NAME, "").orEmpty().trim(),
+      graphApiVersion =
+        sanitizeGraphApiVersion(
+          prefs.getString(KEY_GRAPH_API_VERSION, InstagramSettings.DEFAULT_GRAPH_API_VERSION)
+            .orEmpty(),
+        ),
     )
 
   companion object {
@@ -172,6 +180,7 @@ class SecureInstagramTokenStore(
     private const val KEY_FB_PAGE_ID = "fb_page_id"
     private const val KEY_FB_PAGE_ACCESS_TOKEN = "fb_page_access_token"
     private const val KEY_VERIFIED_FB_PAGE_NAME = "verified_fb_page_name"
+    private const val KEY_GRAPH_API_VERSION = "graph_api_version"
 
     fun createEncryptedPrefs(context: Context): SharedPreferences {
       return try {

@@ -79,6 +79,8 @@ class InstagramPublishWorker(
       when {
         !publishIg -> null
         !settings.hasInstagramCredentials -> "Enter Instagram Access Token in Options"
+        settings.tokenType == InstagramTokenType.APP_SECRET_OR_HEX_KEY ->
+          InstagramGraphApiClient.APP_SECRET_PASTED_MESSAGE
         !settings.hasCloudinaryCredentials -> "Enter Cloudinary Cloud Name & Unsigned Preset in Options"
         else -> null
       }
@@ -267,7 +269,9 @@ class InstagramPublishWorker(
           igSucceeded = false
           igErrMsg = igRes.message
           igRawErr = igRes.rawDetail
-          igAuthExpired = igRes.code == InstagramErrorCode.TOKEN_EXPIRED
+          igAuthExpired =
+            igRes.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              igRes.code == InstagramErrorCode.INVALID_TOKEN
           igMissingCfg =
             igRes.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG ||
               igRes.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG
@@ -307,7 +311,9 @@ class InstagramPublishWorker(
           fbSucceeded = false
           fbErrMsg = fbRes.message
           fbRawErr = fbRes.rawDetail
-          fbAuthExpired = fbRes.code == InstagramErrorCode.TOKEN_EXPIRED
+          fbAuthExpired =
+            fbRes.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              fbRes.code == InstagramErrorCode.INVALID_TOKEN
           fbMissingCfg =
             fbRes.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG ||
               fbRes.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG

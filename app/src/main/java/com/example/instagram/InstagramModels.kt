@@ -15,6 +15,7 @@ data class InstagramSettings(
   val facebookPageId: String = "",
   val facebookPageAccessToken: String = "",
   val verifiedFacebookPageName: String = "",
+  val graphApiVersion: String = DEFAULT_GRAPH_API_VERSION,
 ) {
   val hasInstagramCredentials: Boolean
     get() = instagramAccessToken.isNotBlank()
@@ -33,6 +34,9 @@ data class InstagramSettings(
 
   val isConfigured: Boolean
     get() = isInstagramConfigured
+
+  val tokenType: InstagramTokenType
+    get() = classifyInstagramToken(instagramAccessToken)
 
   val effectiveExpiresAtEpochMs: Long
     get() =
@@ -63,6 +67,7 @@ data class InstagramSettings(
 
   fun shouldRefreshToken(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
     if (instagramAccessToken.isBlank() || tokenAddedAtEpochMs <= 0L) return false
+    if (tokenType == InstagramTokenType.APP_SECRET_OR_HEX_KEY) return false
     val ageMs = nowEpochMs - tokenAddedAtEpochMs
     return ageMs > ONE_DAY_MS && ageMs < SIXTY_DAYS_MS && !isExpired(nowEpochMs)
   }
@@ -71,13 +76,52 @@ data class InstagramSettings(
     const val ONE_DAY_MS: Long = 24L * 60L * 60L * 1000L
     const val SEVEN_DAYS_MS: Long = 7L * ONE_DAY_MS
     const val SIXTY_DAYS_MS: Long = 60L * ONE_DAY_MS
+    const val DEFAULT_GRAPH_API_VERSION = "v26.0"
+    val SUPPORTED_GRAPH_API_VERSIONS = listOf("v26.0", "v25.0", "v22.0", "v21.0")
   }
 }
+
+enum class InstagramTokenType {
+  EMPTY,
+  APP_SECRET_OR_HEX_KEY,
+  INSTAGRAM_LOGIN,
+  FACEBOOK_LOGIN,
+  UNKNOWN_TOO_SHORT,
+  UNKNOWN_FORMAT,
+}
+
+private val HEX_32_REGEX = Regex("^[0-9a-fA-F]{32}$")
+private val GRAPH_VERSION_REGEX = Regex("^v?(\\d+\\.\\d+)$", RegexOption.IGNORE_CASE)
 
 fun sanitizeCredentialField(raw: String): String =
   raw.replace(Regex("[\\s\\u00A0\\r\\n]+"), "")
 
-fun sanitizeInstagramToken(raw: String): String = sanitizeCredentialField(raw)
+fun sanitizeInstagramToken(raw: String): String {
+  var cleaned = raw.trim()
+  if (cleaned.startsWith("Bearer ", ignoreCase = true)) {
+    cleaned = cleaned.substring(7).trim()
+  }
+  cleaned = cleaned.trim('"', '\'', '`')
+  return sanitizeCredentialField(cleaned).trim('"', '\'', '`')
+}
+
+fun sanitizeGraphApiVersion(raw: String): String {
+  val trimmed = sanitizeCredentialField(raw)
+  val match = GRAPH_VERSION_REGEX.matchEntire(trimmed)
+  return if (match != null) "v${match.groupValues[1]}" else InstagramSettings.DEFAULT_GRAPH_API_VERSION
+}
+
+fun classifyInstagramToken(raw: String): InstagramTokenType {
+  val token = sanitizeInstagramToken(raw)
+  return when {
+    token.isEmpty() -> InstagramTokenType.EMPTY
+    HEX_32_REGEX.matches(token) -> InstagramTokenType.APP_SECRET_OR_HEX_KEY
+    token.startsWith("IG", ignoreCase = true) -> InstagramTokenType.INSTAGRAM_LOGIN
+    token.startsWith("EAA", ignoreCase = true) -> InstagramTokenType.FACEBOOK_LOGIN
+    token.length < 40 -> InstagramTokenType.UNKNOWN_TOO_SHORT
+    else -> InstagramTokenType.UNKNOWN_FORMAT
+  }
+}
 
 sealed interface InstagramConnectionTestResult {
   data object Idle : InstagramConnectionTestResult
@@ -147,6 +191,7 @@ sealed interface InstagramApiResult<out T> {
 enum class InstagramErrorCode {
   MISSING_INSTAGRAM_CONFIG,
   MISSING_CLOUDINARY_CONFIG,
+  INVALID_TOKEN,
   TOKEN_EXPIRED,
   MISSING_PERMISSIONS,
   IMAGE_URL_UNREACHABLE,
