@@ -6,12 +6,14 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.graphics.scale
@@ -22,15 +24,18 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.R
 import com.example.magic.BlankCardProcessor
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.PipelineVerifier
+import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
 import com.example.model.ProcessingProgressStage
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -71,12 +76,19 @@ class MagicRepository(private val context: Context) {
     val errorMessage: String? = null,
   )
 
-  data class DecodedPickedPhoto(
-    val bitmap: Bitmap,
-    val originalWidth: Int,
-    val originalHeight: Int,
-    val decodeMs: Long,
-  )
+  sealed interface GalleryDecodeResult {
+    data class Success(
+      val bitmap: Bitmap,
+      val originalWidth: Int,
+      val originalHeight: Int,
+      val decodeMs: Long,
+    ) : GalleryDecodeResult
+
+    data class Failure(
+      val stage: String,
+      val userMessage: String,
+    ) : GalleryDecodeResult
+  }
 
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
@@ -275,24 +287,28 @@ class MagicRepository(private val context: Context) {
       context.dataStore.edit { prefs -> prefs.remove(KEY_AFTER_UNLOCK_BG_PATH) }
     }
 
-  suspend fun decodePickedPhotoForPerformance(uri: Uri): DecodedPickedPhoto? =
+  suspend fun decodePickedPhotoForPerformance(uri: Uri): GalleryDecodeResult =
     withContext(Dispatchers.IO) {
       val t0 = System.nanoTime()
-      val resolver = context.contentResolver
-      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-      runCatching {
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+      val outcome =
+        decodeUriToScaledBitmap(
+          uri = uri,
+          maxDim = MagicPipelineConstants.GALLERY_WORKING_PHOTO_MAX_DIM,
+        )
+      val bmp = outcome.bitmap
+      if (bmp == null) {
+        val stage = outcome.stage.ifBlank { "GALLERY_DECODE_FORMAT" }
+        Log.w(TAG, "Gallery photo decode failed at stage=$stage")
+        return@withContext GalleryDecodeResult.Failure(
+          stage = stage,
+          userMessage = context.getString(R.string.gallery_error_bad_format),
+        )
       }
-      val origW = bounds.outWidth
-      val origH = bounds.outHeight
-      val bmp =
-        decodeScaledBitmapFromUri(uri, maxDim = MagicPipelineConstants.WORKING_PHOTO_MAX_DIM)
-          ?: return@withContext null
       val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-      DecodedPickedPhoto(
+      GalleryDecodeResult.Success(
         bitmap = bmp,
-        originalWidth = max(origW, bmp.width),
-        originalHeight = max(origH, bmp.height),
+        originalWidth = max(outcome.origWidth, bmp.width),
+        originalHeight = max(outcome.origHeight, bmp.height),
         decodeMs = dt,
       )
     }
@@ -411,12 +427,15 @@ class MagicRepository(private val context: Context) {
       PerformanceCommitResult(photo = savedPhoto, timings = output.timings)
     }
 
-  private fun decodeWorkingFileWithInSample(path: String): Bitmap? {
+  private fun decodeWorkingFileWithInSample(
+    path: String,
+    targetMaxDim: Int = MagicPipelineConstants.GALLERY_WORKING_PHOTO_MAX_DIM,
+  ): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sampleSize = 1
-    while (max(bounds.outWidth, bounds.outHeight) / sampleSize >= MagicPipelineConstants.WORKING_PHOTO_MAX_DIM * 2) {
+    while (max(bounds.outWidth, bounds.outHeight) / sampleSize >= targetMaxDim * 2) {
       sampleSize *= 2
     }
     repeat(3) {
@@ -443,7 +462,8 @@ class MagicRepository(private val context: Context) {
         if (f.isFile &&
           (f.name.startsWith("ig_upload_") ||
             f.name.startsWith("cloudinary_ping_") ||
-            f.name.startsWith("publish_checkpoint_")) &&
+            f.name.startsWith("publish_checkpoint_") ||
+            f.name.startsWith("gallery_pick_")) &&
           f.lastModified() < cutoffMs
         ) {
           runCatching { f.delete() }
@@ -452,15 +472,61 @@ class MagicRepository(private val context: Context) {
     }
 
   /**
-   * Returns count and app-private path of generated pipeline debug PNGs.
+   * Saves gallery diagnostic files strictly into app-private `filesDir/debug_pipeline/`
+   * when triggered by the hidden long-press debug action.
+   */
+  suspend fun saveGalleryDebugArtifacts(
+    decodedBitmap: Bitmap?,
+    attemptedQuad: DetectedCardQuad?,
+    failingStage: String,
+    debugSummary: String = "",
+  ): File =
+    withContext(Dispatchers.IO) {
+      debugPipelineDir.mkdirs()
+      val stageFile = File(debugPipelineDir, MagicPipelineConstants.GALLERY_DEBUG_STAGE_NAME)
+      runCatching {
+        stageFile.writeText("stage=$failingStage\nsummary=$debugSummary\n")
+      }
+      if (decodedBitmap != null && !decodedBitmap.isRecycled) {
+        val decodedFile = File(debugPipelineDir, MagicPipelineConstants.GALLERY_DEBUG_DECODED_NAME)
+        runCatching {
+          FileOutputStream(decodedFile).use { out ->
+            decodedBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+          }
+        }
+        val quadOverlay =
+          BlankCardProcessor.renderQuadDebugOverlay(
+            source = decodedBitmap,
+            quad = attemptedQuad,
+            stageLabel = failingStage,
+          )
+        try {
+          val quadFile = File(debugPipelineDir, MagicPipelineConstants.GALLERY_DEBUG_QUAD_NAME)
+          runCatching {
+            FileOutputStream(quadFile).use { out ->
+              quadOverlay.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+          }
+        } finally {
+          if (quadOverlay !== decodedBitmap) quadOverlay.recycle()
+        }
+      }
+      debugPipelineDir
+    }
+
+  /**
+   * Returns count and app-private path of generated pipeline debug PNGs/artifacts.
    * Debug images are NEVER exported to public MediaStore gallery.
    */
   suspend fun inspectDebugPipelineFiles(): Pair<Int, String> =
     withContext(Dispatchers.IO) {
-      val count =
-        MagicPipelineConstants.DEBUG_IMAGE_NAMES.count { name ->
-          File(debugPipelineDir, name).exists()
-        }
+      val allNames =
+        MagicPipelineConstants.DEBUG_IMAGE_NAMES +
+          listOf(
+            MagicPipelineConstants.GALLERY_DEBUG_DECODED_NAME,
+            MagicPipelineConstants.GALLERY_DEBUG_QUAD_NAME,
+          )
+      val count = allNames.count { name -> File(debugPipelineDir, name).exists() }
       count to debugPipelineDir.absolutePath
     }
 
@@ -630,62 +696,189 @@ class MagicRepository(private val context: Context) {
       deleted
     }
 
-  private fun decodeScaledBitmapFromUri(uri: Uri, maxDim: Int): Bitmap? {
+  internal data class InternalDecodeOutcome(
+    val bitmap: Bitmap? = null,
+    val origWidth: Int = 0,
+    val origHeight: Int = 0,
+    val stage: String = "",
+  )
+
+  private fun decodeScaledBitmapFromUri(uri: Uri, maxDim: Int): Bitmap? =
+    decodeUriToScaledBitmap(uri, maxDim).bitmap
+
+  private fun openUriInputStream(uri: Uri): InputStream? {
     val resolver = context.contentResolver
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    runCatching {
-      resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val direct = runCatching { resolver.openInputStream(uri) }.getOrNull()
+    if (direct != null) return direct
+    return runCatching { resolver.openAssetFileDescriptor(uri, "r")?.createInputStream() }.getOrNull()
+  }
+
+  private fun copyUriToCacheTempFile(uri: Uri): File? {
+    val input = openUriInputStream(uri) ?: return null
+    val tempFile = File(context.cacheDir, "gallery_pick_${System.nanoTime()}.tmp")
+    return try {
+      input.use { src ->
+        FileOutputStream(tempFile).use { dst ->
+          src.copyTo(dst)
+        }
+      }
+      if (tempFile.exists() && tempFile.length() > 0L) {
+        tempFile
+      } else {
+        runCatching { tempFile.delete() }
+        null
+      }
+    } catch (_: Exception) {
+      runCatching { tempFile.delete() }
+      null
     }
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+  }
+
+  private fun decodeUriToScaledBitmap(uri: Uri, maxDim: Int): InternalDecodeOutcome {
+    // 1) Probe AFD readability on content:// URIs before calling ImageDecoder.createSource directly
+    val canOpenAfd =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && "file" != uri.scheme) {
+        runCatching {
+          context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+            afd.length != 0L
+          } ?: false
+        }.getOrElse { false }
+      } else {
+        false
+      }
+    if (canOpenAfd) {
+      val directOutcome =
+        runCatching {
+          val src = ImageDecoder.createSource(context.contentResolver, uri)
+          decodeWithImageDecoder(src, maxDim)
+        }.getOrNull()
+      if (directOutcome?.bitmap != null) {
+        return directOutcome
+      }
+    }
+
+    // 2) For file:// URIs read directly from local seekable file
+    if ("file" == uri.scheme && !uri.path.isNullOrBlank()) {
+      val directFile = File(uri.path!!)
+      return if (directFile.exists() && directFile.canRead()) {
+        decodeFileToScaledBitmap(directFile, maxDim)
+      } else {
+        InternalDecodeOutcome(stage = "GALLERY_URI_UNREADABLE")
+      }
+    }
+
+    // 3) Copy non-seekable / one-shot / provider URIs to app cacheDir first, then decode with EXIF
+    val cachedTemp = copyUriToCacheTempFile(uri)
+    if (cachedTemp == null) {
+      val directStream = openUriInputStream(uri)
+      if (directStream != null) {
+        val raw =
+          try {
+            directStream.use {
+              BitmapFactory.decodeStream(
+                it,
+                null,
+                BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 },
+              )
+            }
+          } catch (_: OutOfMemoryError) {
+            return InternalDecodeOutcome(stage = "GALLERY_DECODE_OOM")
+          } catch (_: Exception) {
+            null
+          }
+        if (raw != null) {
+          val scaled = downscaleIfNeeded(ensureArgb8888(raw), maxDim)
+          return InternalDecodeOutcome(scaled, scaled.width, scaled.height, "OK")
+        }
+      }
+      return InternalDecodeOutcome(stage = "GALLERY_URI_UNREADABLE")
+    }
+
+    return try {
+      decodeFileToScaledBitmap(cachedTemp, maxDim)
+    } finally {
+      runCatching { cachedTemp.delete() }
+    }
+  }
+
+  internal fun decodeFileToScaledBitmap(file: File, maxDim: Int): InternalDecodeOutcome {
+    if (!file.exists() || file.length() == 0L) {
+      return InternalDecodeOutcome(stage = "GALLERY_CACHE_FILE_EMPTY")
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val idOutcome =
+        runCatching {
+          val src = ImageDecoder.createSource(file)
+          decodeWithImageDecoder(src, maxDim)
+        }.getOrNull()
+      if (idOutcome?.bitmap != null) {
+        return idOutcome
+      }
+    }
+
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+      return InternalDecodeOutcome(stage = "GALLERY_DECODE_FORMAT")
+    }
+    val origW = bounds.outWidth
+    val origH = bounds.outHeight
 
     var sampleSize = 1
-    while (bounds.outWidth / sampleSize > maxDim * 2 || bounds.outHeight / sampleSize > maxDim * 2) {
+    while (max(origW, origH) / sampleSize > maxDim * 2) {
       sampleSize *= 2
     }
 
     var raw: Bitmap? = null
-    for (attempt in 0 until 3) {
-      val decodeOpts =
+    var sawOom = false
+    for (attempt in 0 until 4) {
+      val opts =
         BitmapFactory.Options().apply {
           inSampleSize = sampleSize
           inPreferredConfig = Bitmap.Config.ARGB_8888
         }
       raw =
         try {
-          resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+          BitmapFactory.decodeFile(file.absolutePath, opts)
         } catch (_: OutOfMemoryError) {
+          sawOom = true
           sampleSize *= 2
           null
         } catch (_: Exception) {
-          return null
+          null
         }
       if (raw != null) break
     }
-    val decodedRaw = raw ?: return null
 
-    val rotationDegrees =
-      resolver.openInputStream(uri)?.use { input ->
-        runCatching {
-          val exif = ExifInterface(input)
-          when (
-            exif.getAttributeInt(
-              ExifInterface.TAG_ORIENTATION,
-              ExifInterface.ORIENTATION_NORMAL,
-            )
-          ) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-            else -> 0f
-          }
-        }.getOrDefault(0f)
-      } ?: 0f
+    val decodedRaw =
+      raw
+        ?: return InternalDecodeOutcome(
+          stage = if (sawOom) "GALLERY_DECODE_OOM" else "GALLERY_DECODE_FORMAT",
+        )
 
+    val orientation =
+      runCatching {
+        ExifInterface(file.absolutePath).getAttributeInt(
+          ExifInterface.TAG_ORIENTATION,
+          ExifInterface.ORIENTATION_NORMAL,
+        )
+      }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    val matrix = buildExifOrientationMatrix(orientation)
     val oriented =
-      if (rotationDegrees != 0f) {
-        val m = Matrix().apply { postRotate(rotationDegrees) }
+      if (matrix != null) {
         try {
-          val rotated = Bitmap.createBitmap(decodedRaw, 0, 0, decodedRaw.width, decodedRaw.height, m, true)
+          val rotated =
+            Bitmap.createBitmap(
+              decodedRaw,
+              0,
+              0,
+              decodedRaw.width,
+              decodedRaw.height,
+              matrix,
+              true,
+            )
           if (rotated !== decodedRaw) decodedRaw.recycle()
           rotated
         } catch (_: OutOfMemoryError) {
@@ -695,24 +888,103 @@ class MagicRepository(private val context: Context) {
         decodedRaw
       }
 
-    val longest = maxOf(oriented.width, oriented.height)
-    return if (longest > maxDim) {
-      val scale = maxDim.toFloat() / longest.toFloat()
-      val w = (oriented.width * scale).toInt().coerceAtLeast(1)
-      val h = (oriented.height * scale).toInt().coerceAtLeast(1)
+    val argb = ensureArgb8888(oriented)
+    val finalBmp = downscaleIfNeeded(argb, maxDim)
+    val orientedOrigW =
+      if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+        orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+        orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+        orientation == ExifInterface.ORIENTATION_TRANSVERSE
+      ) origH else origW
+    val orientedOrigH = if (orientedOrigW == origH) origW else origH
+    return InternalDecodeOutcome(
+      bitmap = finalBmp,
+      origWidth = max(orientedOrigW, finalBmp.width),
+      origHeight = max(orientedOrigH, finalBmp.height),
+      stage = "OK",
+    )
+  }
+
+  private fun decodeWithImageDecoder(
+    source: ImageDecoder.Source,
+    maxDim: Int,
+  ): InternalDecodeOutcome {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+      return InternalDecodeOutcome(stage = "GALLERY_IMAGEDECODER_UNSUPPORTED")
+    }
+    var origW = 0
+    var origH = 0
+    var retrySampleShift = 0
+    var sawOom = false
+    repeat(3) {
       try {
-        val scaled = oriented.scale(w, h)
-        if (scaled !== oriented) oriented.recycle()
-        scaled
+        val decoded =
+          ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = false
+            origW = info.size.width
+            origH = info.size.height
+            var sampleSize = 1 shl retrySampleShift
+            while (max(origW, origH) / sampleSize > maxDim * 2) {
+              sampleSize *= 2
+            }
+            if (sampleSize > 1) {
+              decoder.setTargetSampleSize(sampleSize)
+            } else if (max(origW, origH) > maxDim) {
+              val s = maxDim.toFloat() / max(origW, origH).toFloat()
+              decoder.setTargetSize(
+                (origW * s).roundToInt().coerceAtLeast(1),
+                (origH * s).roundToInt().coerceAtLeast(1),
+              )
+            }
+          }
+        if (decoded.width <= 0 || decoded.height <= 0) {
+          return InternalDecodeOutcome(stage = "GALLERY_DECODE_FORMAT")
+        }
+        val argb = ensureArgb8888(decoded)
+        val finalBmp = downscaleIfNeeded(argb, maxDim)
+        return InternalDecodeOutcome(
+          bitmap = finalBmp,
+          origWidth = max(origW, finalBmp.width),
+          origHeight = max(origH, finalBmp.height),
+          stage = "OK",
+        )
       } catch (_: OutOfMemoryError) {
-        oriented
+        sawOom = true
+        retrySampleShift++
+      } catch (_: Throwable) {
+        return InternalDecodeOutcome(stage = "GALLERY_IMAGEDECODER_FAILED")
       }
-    } else {
-      oriented
+    }
+    return InternalDecodeOutcome(
+      stage = if (sawOom) "GALLERY_DECODE_OOM" else "GALLERY_IMAGEDECODER_FAILED",
+    )
+  }
+
+  private fun ensureArgb8888(bmp: Bitmap): Bitmap {
+    if (bmp.config == Bitmap.Config.ARGB_8888) return bmp
+    return try {
+      bmp.copy(Bitmap.Config.ARGB_8888, false).also { if (it !== bmp) bmp.recycle() }
+    } catch (_: OutOfMemoryError) {
+      bmp
+    }
+  }
+
+  private fun downscaleIfNeeded(bmp: Bitmap, maxDim: Int): Bitmap {
+    val longest = maxOf(bmp.width, bmp.height)
+    if (longest <= maxDim) return bmp
+    val scale = maxDim.toFloat() / longest.toFloat()
+    val w = (bmp.width * scale).roundToInt().coerceAtLeast(1)
+    val h = (bmp.height * scale).roundToInt().coerceAtLeast(1)
+    return try {
+      bmp.scale(w, h).also { if (it !== bmp) bmp.recycle() }
+    } catch (_: OutOfMemoryError) {
+      bmp
     }
   }
 
   companion object {
+    private const val TAG = "MagicRepository"
     const val GALLERY_JPEG_QUALITY = 95
     private const val ONE_DAY_MS = 86_400_000L
     private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp")
@@ -730,6 +1002,26 @@ class MagicRepository(private val context: Context) {
     private val KEY_PROTECT_GUIDE_PASSCODE = booleanPreferencesKey("protect_guide_passcode")
     private val KEY_GUIDE_DONT_SHOW_AGAIN = booleanPreferencesKey("guide_dont_show_again")
     private val KEY_GUIDE_LANGUAGE = stringPreferencesKey("guide_language_code")
+
+    internal fun buildExifOrientationMatrix(orientation: Int): Matrix? =
+      when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> Matrix().apply { postRotate(90f) }
+        ExifInterface.ORIENTATION_ROTATE_180 -> Matrix().apply { postRotate(180f) }
+        ExifInterface.ORIENTATION_ROTATE_270 -> Matrix().apply { postRotate(270f) }
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> Matrix().apply { postScale(-1f, 1f) }
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> Matrix().apply { postScale(1f, -1f) }
+        ExifInterface.ORIENTATION_TRANSPOSE ->
+          Matrix().apply {
+            postRotate(90f)
+            postScale(-1f, 1f)
+          }
+        ExifInterface.ORIENTATION_TRANSVERSE ->
+          Matrix().apply {
+            postRotate(270f)
+            postScale(-1f, 1f)
+          }
+        else -> null
+      }
 
     internal fun formatGalleryFileName(timestampMillis: Long): String {
       val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)

@@ -417,6 +417,7 @@ object LiveCardAnalyzer {
     flatBgr: ByteArray,
     fw: Int,
     fh: Int,
+    minWhiteLuma: Double = MagicPipelineConstants.MIN_CARD_WHITE_LUMA,
   ): BlankCardUniformityResult {
     // Analyze core safe interior [10%..90%] horizontally and [8%..82%] vertically (allows bottom thumb hold)
     val x0 = (fw * 0.10f).roundToInt().coerceIn(2, fw - 4)
@@ -470,7 +471,7 @@ object LiveCardAnalyzer {
 
     // Also inspect outer corners (top-left & center band) specifically so corner indices fail immediately
     val isBlank =
-      medianLuma >= MagicPipelineConstants.MIN_CARD_WHITE_LUMA &&
+      medianLuma >= minWhiteLuma &&
         medianSpread <= MagicPipelineConstants.BLANK_CARD_MAX_CHROMA_SPREAD &&
         lumaStd <= MagicPipelineConstants.BLANK_CARD_MAX_LUMA_STD &&
         inkRatio <= MagicPipelineConstants.BLANK_CARD_MAX_INK_RATIO

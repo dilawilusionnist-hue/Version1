@@ -131,6 +131,20 @@ object BlankCardProcessor {
     val weight: Float = 1f,
   )
 
+  enum class GalleryLocateFailure {
+    TOO_SMALL,
+    TOO_DARK_OR_BLURRY,
+    NOT_FOUND,
+  }
+
+  data class GalleryLocateOutcome(
+    val target: VerifiedBlankCardTarget? = null,
+    val failure: GalleryLocateFailure? = null,
+    val failingStage: String = "",
+    val attemptedQuad: DetectedCardQuad? = null,
+    val debugSummary: String = "",
+  )
+
   fun locateAndVerify(
     source: Bitmap,
     guideQuad: DetectedCardQuad,
@@ -145,37 +159,35 @@ object BlankCardProcessor {
     previewQuad: DetectedCardQuad? = null,
     allowFullFrameSearch: Boolean = false,
   ): LocateOutcome {
+    if (allowFullFrameSearch) {
+      val gallery = locateForGallery(source)
+      return LocateOutcome(
+        target = gallery.target,
+        lowEdgeConfidence = gallery.failure == GalleryLocateFailure.TOO_DARK_OR_BLURRY,
+      )
+    }
     val t0Ns = System.nanoTime()
     if (source.width < 64 || source.height < 64) return LocateOutcome()
     if (!OpenCvInitializer.ensureLoaded()) return LocateOutcome()
 
-    val primaryOutcome =
-      locateInsideGuideRoi(
-        source = source,
-        guideQuad = guideQuad,
-        previewQuad = previewQuad,
-        t0Ns = t0Ns,
-      )
-    if (primaryOutcome.target != null) return primaryOutcome
-
-    if (allowFullFrameSearch) {
-      val discoveredGuides = findFullFrameCandidateQuads(source)
-      for (candGuide in discoveredGuides) {
-        val fullOutcome =
-          locateInsideGuideRoi(
-            source = source,
-            guideQuad = candGuide,
-            previewQuad = candGuide,
-            t0Ns = t0Ns,
-          )
-        if (fullOutcome.target != null) {
-          return fullOutcome
-        }
-      }
-    }
-
-    return primaryOutcome
+    return locateInsideGuideRoi(
+      source = source,
+      guideQuad = guideQuad,
+      previewQuad = previewQuad,
+      t0Ns = t0Ns,
+    )
   }
+
+  fun locateForGallery(source: Bitmap): GalleryLocateOutcome = GalleryCardLocator.locate(source)
+
+  internal fun isGalleryQuadGeometryValid(quad: DetectedCardQuad): Boolean =
+    GalleryCardLocator.isGalleryQuadGeometryValid(quad)
+
+  fun renderQuadDebugOverlay(
+    source: Bitmap,
+    quad: DetectedCardQuad?,
+    stageLabel: String,
+  ): Bitmap = GalleryCardLocator.renderQuadDebugOverlay(source, quad, stageLabel)
 
   private fun locateInsideGuideRoi(
     source: Bitmap,
@@ -256,139 +268,6 @@ object BlankCardProcessor {
     }
   }
 
-  /**
-   * Scans the entire downscaled frame for any bright 5:7 blank card quad when a user picks a photo
-   * from the gallery (where the card may not be centered inside the 70% camera overlay).
-   */
-  private fun findFullFrameCandidateQuads(source: Bitmap): List<DetectedCardQuad> {
-    val maxDim = max(source.width, source.height)
-    val scale = if (maxDim > 640) 640f / maxDim.toFloat() else 1f
-    val sw = (source.width * scale).roundToInt().coerceAtLeast(64)
-    val sh = (source.height * scale).roundToInt().coerceAtLeast(64)
-
-    val smallBmp =
-      try {
-        if (scale < 1f) source.scale(sw, sh) else source
-      } catch (_: OutOfMemoryError) {
-        return emptyList()
-      }
-    val rgba = Mat()
-    val bgr = Mat()
-    Utils.bitmapToMat(smallBmp, rgba)
-    if (smallBmp !== source) smallBmp.recycle()
-    Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
-    rgba.release()
-
-    val gray = Mat()
-    Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
-    val blurred = Mat()
-    Imgproc.GaussianBlur(gray, blurred, Size(5.0, 5.0), 0.0)
-
-    val canny = Mat()
-    Imgproc.Canny(blurred, canny, 24.0, 76.0)
-    val k = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
-    val closedCanny = Mat()
-    Imgproc.dilate(canny, closedCanny, k)
-
-    val otsu = Mat()
-    Imgproc.threshold(blurred, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
-    Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_CLOSE, k)
-
-    val bright165 = Mat()
-    Imgproc.threshold(blurred, bright165, 165.0, 255.0, Imgproc.THRESH_BINARY)
-    Imgproc.morphologyEx(bright165, bright165, Imgproc.MORPH_CLOSE, k)
-
-    val imgArea = (sw * sh).toDouble()
-    val scored = ArrayList<Pair<Double, DetectedCardQuad>>()
-
-    for (binMat in listOf(otsu, bright165, closedCanny)) {
-      val contours = ArrayList<MatOfPoint>()
-      val hierarchy = Mat()
-      Imgproc.findContours(binMat, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
-      hierarchy.release()
-
-      for (cnt in contours) {
-        val area = Imgproc.contourArea(cnt)
-        if (area < imgArea * 0.05 || area > imgArea * 0.85) {
-          cnt.release()
-          continue
-        }
-        val cnt2f = MatOfPoint2f(*cnt.toArray())
-        cnt.release()
-        val peri = Imgproc.arcLength(cnt2f, true)
-        for (eps in doubleArrayOf(0.018, 0.032)) {
-          val approx = MatOfPoint2f()
-          Imgproc.approxPolyDP(cnt2f, approx, eps * peri, true)
-          if (approx.total() == 4L) {
-            val pts = approx.toArray()
-            val intMat = MatOfPoint(*pts)
-            val convex = Imgproc.isContourConvex(intMat)
-            intMat.release()
-            if (convex) {
-              val ordered =
-                DetectedCardQuad.orderPortraitQuad(pts.map { PointF2D(it.x.toFloat(), it.y.toFloat()) })
-              val avgW =
-                (hypot(ordered.topRight.x - ordered.topLeft.x, ordered.topRight.y - ordered.topLeft.y) +
-                  hypot(ordered.bottomRight.x - ordered.bottomLeft.x, ordered.bottomRight.y - ordered.bottomLeft.y)) * 0.5f
-              val avgH =
-                (hypot(ordered.bottomLeft.x - ordered.topLeft.x, ordered.bottomLeft.y - ordered.topLeft.y) +
-                  hypot(ordered.bottomRight.x - ordered.topRight.x, ordered.bottomRight.y - ordered.topRight.y)) * 0.5f
-              val ratio = avgW / avgH.coerceAtLeast(1f)
-              if (ratio in MagicPipelineConstants.MIN_ASPECT_RATIO..MagicPipelineConstants.MAX_ASPECT_RATIO &&
-                hasReasonableCornerAngles(ordered)
-              ) {
-                val normQuad =
-                  DetectedCardQuad(
-                    topLeft = PointF2D((ordered.topLeft.x / sw).coerceIn(0f, 1f), (ordered.topLeft.y / sh).coerceIn(0f, 1f)),
-                    topRight = PointF2D((ordered.topRight.x / sw).coerceIn(0f, 1f), (ordered.topRight.y / sh).coerceIn(0f, 1f)),
-                    bottomRight = PointF2D((ordered.bottomRight.x / sw).coerceIn(0f, 1f), (ordered.bottomRight.y / sh).coerceIn(0f, 1f)),
-                    bottomLeft = PointF2D((ordered.bottomLeft.x / sw).coerceIn(0f, 1f), (ordered.bottomLeft.y / sh).coerceIn(0f, 1f)),
-                  )
-                val ratioErr = abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO)
-                val score = 10.0 - ratioErr * 6.0 + (area / imgArea) * 2.0
-                scored.add(score to normQuad)
-              }
-            }
-          }
-          approx.release()
-        }
-        cnt2f.release()
-      }
-    }
-
-    k.release()
-    canny.release()
-    closedCanny.release()
-    otsu.release()
-    bright165.release()
-    blurred.release()
-    gray.release()
-    bgr.release()
-
-    return scored
-      .sortedByDescending { it.first }
-      .map { it.second }
-      .take(4)
-  }
-
-  private fun hasReasonableCornerAngles(quad: DetectedCardQuad): Boolean {
-    val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
-    for (i in 0 until 4) {
-      val prev = pts[(i + 3) % 4]
-      val cur = pts[i]
-      val next = pts[(i + 1) % 4]
-      val v1x = prev.x - cur.x; val v1y = prev.y - cur.y
-      val v2x = next.x - cur.x; val v2y = next.y - cur.y
-      val l1 = hypot(v1x, v1y); val l2 = hypot(v2x, v2y)
-      if (l1 < 16f || l2 < 16f) return false
-      val cosA = ((v1x * v2x + v1y * v2y) / (l1 * l2)).coerceIn(-1f, 1f)
-      val deg = Math.toDegrees(acos(cosA.toDouble())).toFloat()
-      if (deg < MagicPipelineConstants.MIN_CORNER_ANGLE_DEG || deg > MagicPipelineConstants.MAX_CORNER_ANGLE_DEG) {
-        return false
-      }
-    }
-    return true
-  }
 
   suspend fun renderPrintedCard(
     context: Context,
@@ -1730,17 +1609,18 @@ object BlankCardProcessor {
     )
   }
 
-  private data class RansacEdgeFitOutcome(
+  internal data class RansacEdgeFitOutcome(
     val quad: DetectedCardQuad?,
     val confidence: Float,
   )
 
-  private fun fitFourCardEdgesRansac(
+  internal fun fitFourCardEdgesRansac(
     roiBgr: Mat,
     gray: Mat,
     multiEdge: Mat,
     seedQuad: DetectedCardQuad,
     guideQuad: DetectedCardQuad,
+    useGalleryGeometry: Boolean = false,
   ): RansacEdgeFitOutcome {
     val w = gray.cols()
     val h = gray.rows()
@@ -1916,7 +1796,9 @@ object BlankCardProcessor {
     val bl = intersectLines2D(l2, l3) ?: return RansacEdgeFitOutcome(null, avgConf)
 
     val ordered = DetectedCardQuad.orderPortraitQuad(listOf(tl, tr, br, bl))
-    val valid = validateQuadGeometryAgainstGuide(ordered, guideQuad)
+    val valid =
+      if (useGalleryGeometry) isGalleryQuadGeometryValid(ordered)
+      else validateQuadGeometryAgainstGuide(ordered, guideQuad)
     return RansacEdgeFitOutcome(if (valid) ordered else null, avgConf)
   }
 
@@ -2070,7 +1952,7 @@ object BlankCardProcessor {
     return true
   }
 
-  private fun measureMultiEdgeBoundarySupport(multiEdge: Mat, quad: DetectedCardQuad): Float {
+  internal fun measureMultiEdgeBoundarySupport(multiEdge: Mat, quad: DetectedCardQuad): Float {
     val w = multiEdge.cols(); val h = multiEdge.rows()
     val data = ByteArray(w * h)
     multiEdge.get(0, 0, data)
@@ -2567,12 +2449,12 @@ object BlankCardProcessor {
     return AndroidRect(left, top, right, bottom)
   }
 
-  private fun toRoiQuad(q: DetectedCardQuad, roi: AndroidRect, imgW: Int, imgH: Int): DetectedCardQuad {
+  internal fun toRoiQuad(q: DetectedCardQuad, roi: AndroidRect, imgW: Int, imgH: Int): DetectedCardQuad {
     fun p(pt: PointF2D) = PointF2D(pt.x * imgW - roi.left, pt.y * imgH - roi.top)
     return DetectedCardQuad(p(q.topLeft), p(q.topRight), p(q.bottomRight), p(q.bottomLeft))
   }
 
-  private fun toGlobalNormalizedQuad(roiQ: DetectedCardQuad, roi: AndroidRect, imgW: Int, imgH: Int): DetectedCardQuad {
+  internal fun toGlobalNormalizedQuad(roiQ: DetectedCardQuad, roi: AndroidRect, imgW: Int, imgH: Int): DetectedCardQuad {
     fun p(pt: PointF2D) = PointF2D(((pt.x + roi.left) / imgW).coerceIn(0f, 1f), ((pt.y + roi.top) / imgH).coerceIn(0f, 1f))
     return DetectedCardQuad(p(roiQ.topLeft), p(roiQ.topRight), p(roiQ.bottomRight), p(roiQ.bottomLeft))
   }

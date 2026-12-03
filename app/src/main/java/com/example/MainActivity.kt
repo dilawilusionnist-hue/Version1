@@ -486,6 +486,9 @@ private fun PerformanceFlowHost(
       is PerformanceStage.DetectionFailed -> {
         DetectionFailedScreen(
           message = stage.message,
+          statusMessage = statusBanner,
+          onClearStatus = onClearStatusBanner,
+          onLongPressDebug = onExportDebugImages,
           onRetake = onRetake,
           onBackToHome = onBackToHome,
         )

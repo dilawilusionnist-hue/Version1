@@ -325,16 +325,29 @@ fun DetectingCardScreen(
 @Composable
 fun DetectionFailedScreen(
   message: String,
+  statusMessage: String? = null,
+  onClearStatus: () -> Unit = {},
+  onLongPressDebug: () -> Unit = {},
   onRetake: () -> Unit,
   onBackToHome: () -> Unit,
 ) {
   BackHandler { onRetake() }
+
+  LaunchedEffect(statusMessage) {
+    if (statusMessage != null) {
+      delay(3000)
+      onClearStatus()
+    }
+  }
 
   Box(
     modifier =
       Modifier
         .fillMaxSize()
         .background(ObsidianBg)
+        .pointerInput(Unit) {
+          detectTapGestures(onLongPress = { onLongPressDebug() })
+        }
         .padding(24.dp)
         .testTag("detection_failed_screen"),
     contentAlignment = Alignment.Center,
@@ -368,6 +381,7 @@ fun DetectionFailedScreen(
           style = MaterialTheme.typography.bodyMedium,
           color = MutedText,
           textAlign = TextAlign.Center,
+          modifier = Modifier.testTag("detection_failed_message"),
         )
         Spacer(modifier = Modifier.height(24.dp))
         Button(
@@ -399,6 +413,27 @@ fun DetectionFailedScreen(
         ) {
           Text(text = "Home", color = MutedText)
         }
+      }
+    }
+
+    if (statusMessage != null) {
+      Surface(
+        shape = RoundedCornerShape(50),
+        color = ObsidianCard.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.5f)),
+        modifier =
+          Modifier
+            .align(Alignment.BottomCenter)
+            .navigationBarsPadding()
+            .padding(bottom = 24.dp)
+            .testTag("detection_failed_debug_status"),
+      ) {
+        Text(
+          text = statusMessage,
+          color = SilverText,
+          fontSize = 12.sp,
+          modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        )
       }
     }
   }

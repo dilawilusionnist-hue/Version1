@@ -3,6 +3,8 @@ package com.example.viewmodel
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
+import androidx.core.graphics.scale
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.ExistingWorkPolicy
@@ -287,11 +289,19 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   private val _all52TestState = MutableStateFlow(All52ProgressState())
   val all52TestState: StateFlow<All52ProgressState> = _all52TestState.asStateFlow()
 
+  private data class GalleryDebugSnapshot(
+    val decodedBitmap: Bitmap?,
+    val attemptedQuad: DetectedCardQuad?,
+    val failingStage: String,
+    val debugNotes: String,
+  )
+
   private var isProcessingReveal = false
   private var didStartupPreload = false
   private var lastSourceFromGallery = false
   private var workObserverJob: Job? = null
   private var guideReturnDestination: AppDestination = AppDestination.Home
+  private var galleryDebugSnapshot: GalleryDebugSnapshot? = null
 
   val shouldInterceptVolumeDown: Boolean
     get() {
@@ -575,49 +585,75 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _facebookPublishState.value = FacebookPublishState.Idle
     isProcessingReveal = false
     lastSourceFromGallery = false
+    clearGalleryDebugSnapshot()
     _destination.value = AppDestination.Performance(PerformanceStage.SourceChoice)
   }
 
   fun openCameraFromChoice() {
     lastSourceFromGallery = false
+    clearGalleryDebugSnapshot()
     _destination.value = AppDestination.Performance(PerformanceStage.Camera)
   }
 
   fun onGalleryPhotoPicked(uri: Uri) {
     lastSourceFromGallery = true
+    _statusBanner.value = null
     _destination.value =
       AppDestination.Performance(PerformanceStage.Detecting(ProcessingProgressStage.DETECTING))
     viewModelScope.launch {
-      val decoded = repository.decodePickedPhotoForPerformance(uri)
-      if (decoded == null) {
-        _destination.value =
-          AppDestination.Performance(
-            PerformanceStage.DetectionFailed("Could not read selected gallery image"),
+      when (val decodeOutcome = repository.decodePickedPhotoForPerformance(uri)) {
+        is MagicRepository.GalleryDecodeResult.Failure -> {
+          Log.w("GalleryFlow", "Gallery decode failed: stage=${decodeOutcome.stage}")
+          updateGalleryDebugSnapshot(
+            source = null,
+            attemptedQuad = null,
+            failingStage = decodeOutcome.stage,
+            debugNotes = "uri_decode_failed",
           )
-        return@launch
+          _destination.value =
+            AppDestination.Performance(PerformanceStage.DetectionFailed(decodeOutcome.userMessage))
+        }
+
+        is MagicRepository.GalleryDecodeResult.Success -> {
+          val locateOutcome =
+            withContext(Dispatchers.Default) {
+              BlankCardProcessor.locateForGallery(decodeOutcome.bitmap)
+            }
+          updateGalleryDebugSnapshot(
+            source = decodeOutcome.bitmap,
+            attemptedQuad = locateOutcome.attemptedQuad,
+            failingStage = locateOutcome.failingStage,
+            debugNotes = locateOutcome.debugSummary,
+          )
+          val verified = locateOutcome.target
+          if (verified == null) {
+            Log.w("GalleryFlow", "Gallery detect failed: stage=${locateOutcome.failingStage}")
+            decodeOutcome.bitmap.recycle()
+            val resId =
+              when (locateOutcome.failure) {
+                BlankCardProcessor.GalleryLocateFailure.TOO_SMALL -> R.string.gallery_error_too_small
+                BlankCardProcessor.GalleryLocateFailure.TOO_DARK_OR_BLURRY ->
+                  R.string.gallery_error_dark_or_blurry
+                BlankCardProcessor.GalleryLocateFailure.NOT_FOUND, null ->
+                  R.string.gallery_error_card_not_found
+              }
+            val msg = getApplication<Application>().getString(resId)
+            _destination.value = AppDestination.Performance(PerformanceStage.DetectionFailed(msg))
+          } else {
+            repository.savePendingCapture(decodeOutcome.bitmap)
+            _destination.value =
+              AppDestination.Performance(
+                PerformanceStage.Armed(
+                  captureBitmap = decodeOutcome.bitmap,
+                  target = verified,
+                  originalWidth = decodeOutcome.originalWidth,
+                  originalHeight = decodeOutcome.originalHeight,
+                  decodeMs = decodeOutcome.decodeMs,
+                ),
+              )
+          }
+        }
       }
-      val bmpW = decoded.bitmap.width.toFloat().coerceAtLeast(1f)
-      val bmpH = decoded.bitmap.height.toFloat().coerceAtLeast(1f)
-      val normH = (0.70f * (bmpW / bmpH) / DetectedCardQuad.CARD_ASPECT_RATIO).coerceIn(0.28f, 0.88f)
-      val normW = (normH * DetectedCardQuad.CARD_ASPECT_RATIO * (bmpH / bmpW)).coerceIn(0.24f, 0.88f)
-      val guideQuad =
-        DetectedCardQuad(
-          topLeft = PointF2D(0.5f - normW * 0.5f, 0.5f - normH * 0.5f),
-          topRight = PointF2D(0.5f + normW * 0.5f, 0.5f - normH * 0.5f),
-          bottomRight = PointF2D(0.5f + normW * 0.5f, 0.5f + normH * 0.5f),
-          bottomLeft = PointF2D(0.5f - normW * 0.5f, 0.5f + normH * 0.5f),
-        )
-      onPhotoCaptured(
-        CapturedCameraPayload(
-          workingBitmap = decoded.bitmap,
-          originalWidth = decoded.originalWidth,
-          originalHeight = decoded.originalHeight,
-          decodeMs = decoded.decodeMs,
-          guideQuad = guideQuad,
-          previewQuad = null,
-          fromGallery = true,
-        ),
-      )
     }
   }
 
@@ -695,6 +731,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _showWrongPinText.value = false
     _statusBanner.value = null
     isProcessingReveal = false
+    clearGalleryDebugSnapshot()
     _destination.value = AppDestination.Home
   }
 
@@ -739,9 +776,11 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   fun retakePhoto() {
     _pinDigits.value = ""
     _showWrongPinText.value = false
+    _statusBanner.value = null
     _instagramPublishState.value = InstagramPublishState.Idle
     _facebookPublishState.value = FacebookPublishState.Idle
     isProcessingReveal = false
+    clearGalleryDebugSnapshot()
     val nextStage =
       if (lastSourceFromGallery) PerformanceStage.SourceChoice else PerformanceStage.Camera
     _destination.value = AppDestination.Performance(nextStage)
@@ -1165,11 +1204,64 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun exportDebugPipelineImages() {
     viewModelScope.launch {
+      val snap = galleryDebugSnapshot
+      if (snap != null) {
+        repository.saveGalleryDebugArtifacts(
+          decodedBitmap = snap.decodedBitmap,
+          attemptedQuad = snap.attemptedQuad,
+          failingStage = snap.failingStage,
+          debugNotes = snap.debugNotes,
+        )
+      }
       val (count, path) = repository.inspectDebugPipelineFiles()
       _statusBanner.value =
-        if (count > 0) "$count debug PNGs stored in app private folder ($path)"
-        else "No debug pipeline images available"
+        when {
+          snap != null && count > 0 ->
+            "Saved debug ($count files, stage=${snap.failingStage}) in $path"
+          count > 0 -> "$count debug files stored in app private folder ($path)"
+          else -> "No debug pipeline images available"
+        }
     }
+  }
+
+  private fun updateGalleryDebugSnapshot(
+    source: Bitmap?,
+    attemptedQuad: DetectedCardQuad?,
+    failingStage: String,
+    debugNotes: String,
+  ) {
+    val prev = galleryDebugSnapshot
+    val copy =
+      if (source != null && !source.isRecycled) {
+        val longest = maxOf(source.width, source.height).coerceAtLeast(1)
+        val scale = if (longest > 1200) 1200f / longest.toFloat() else 1f
+        val dw = (source.width * scale).toInt().coerceAtLeast(1)
+        val dh = (source.height * scale).toInt().coerceAtLeast(1)
+        runCatching {
+          if (scale < 1f) source.scale(dw, dh) else source.copy(Bitmap.Config.ARGB_8888, false)
+        }.getOrNull()
+      } else {
+        null
+      }
+    prev?.decodedBitmap?.let { if (!it.isRecycled && it !== copy) it.recycle() }
+    galleryDebugSnapshot =
+      GalleryDebugSnapshot(
+        decodedBitmap = copy,
+        attemptedQuad = attemptedQuad,
+        failingStage = failingStage,
+        debugNotes = debugNotes,
+      )
+  }
+
+  private fun clearGalleryDebugSnapshot() {
+    val prev = galleryDebugSnapshot
+    galleryDebugSnapshot = null
+    prev?.decodedBitmap?.let { if (!it.isRecycled) it.recycle() }
+  }
+
+  override fun onCleared() {
+    clearGalleryDebugSnapshot()
+    super.onCleared()
   }
 
   fun setLockBackground(uri: Uri) {
