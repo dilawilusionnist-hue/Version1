@@ -43,23 +43,10 @@ object MagicPipelineConstants {
 
   // Capture decoding & ROI processing
   const val WORKING_PHOTO_MAX_DIM = 1600
-  const val GALLERY_WORKING_PHOTO_MAX_DIM = 2000
-  const val GALLERY_DETECT_MAX_DIM = 960
   const val MAX_SAVE_PHOTO_DIM = 2800
   const val ROI_MARGIN_FRACTION = 0.34f
   const val VERIFY_FLAT_W = 450
   const val VERIFY_FLAT_H = 630
-
-  // Relaxed whole-image gallery detection tolerances (no live-camera size/center/10-deg gates)
-  const val GALLERY_MIN_AREA_FRACTION = 0.03
-  const val GALLERY_MAX_AREA_FRACTION = 0.94
-  const val GALLERY_MIN_LONG_SHORT_RATIO = 1.25f
-  const val GALLERY_MAX_LONG_SHORT_RATIO = 1.60f
-  const val GALLERY_MAX_TILT_DEGREES = 25f
-  const val GALLERY_MIN_CORNER_ANGLE_DEG = 58f
-  const val GALLERY_MAX_CORNER_ANGLE_DEG = 122f
-  const val GALLERY_MIN_CARD_WHITE_LUMA = 78.0
-  const val GALLERY_MIN_SCENE_LUMA = 24.0
 
   // Printed card ink layer & lighting maps
   const val FLAT_CARD_W = 1500
@@ -120,8 +107,4 @@ object MagicPipelineConstants {
     "occluder_mask.png",
     "final_result.png",
   )
-
-  const val GALLERY_DEBUG_DECODED_NAME = "gallery_debug_decoded.png"
-  const val GALLERY_DEBUG_QUAD_NAME = "gallery_debug_quad_overlay.png"
-  const val GALLERY_DEBUG_STAGE_NAME = "gallery_debug_stage.txt"
 }

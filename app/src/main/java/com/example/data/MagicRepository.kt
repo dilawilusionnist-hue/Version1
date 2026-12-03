@@ -13,7 +13,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.graphics.scale
@@ -24,11 +23,9 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.R
 import com.example.magic.BlankCardProcessor
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.PipelineVerifier
-import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
@@ -75,20 +72,6 @@ class MagicRepository(private val context: Context) {
     val savedUri: Uri? = null,
     val errorMessage: String? = null,
   )
-
-  sealed interface GalleryDecodeResult {
-    data class Success(
-      val bitmap: Bitmap,
-      val originalWidth: Int,
-      val originalHeight: Int,
-      val decodeMs: Long,
-    ) : GalleryDecodeResult
-
-    data class Failure(
-      val stage: String,
-      val userMessage: String,
-    ) : GalleryDecodeResult
-  }
 
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
@@ -287,32 +270,6 @@ class MagicRepository(private val context: Context) {
       context.dataStore.edit { prefs -> prefs.remove(KEY_AFTER_UNLOCK_BG_PATH) }
     }
 
-  suspend fun decodePickedPhotoForPerformance(uri: Uri): GalleryDecodeResult =
-    withContext(Dispatchers.IO) {
-      val t0 = System.nanoTime()
-      val outcome =
-        decodeUriToScaledBitmap(
-          uri = uri,
-          maxDim = MagicPipelineConstants.GALLERY_WORKING_PHOTO_MAX_DIM,
-        )
-      val bmp = outcome.bitmap
-      if (bmp == null) {
-        val stage = outcome.stage.ifBlank { "GALLERY_DECODE_FORMAT" }
-        Log.w(TAG, "Gallery photo decode failed at stage=$stage")
-        return@withContext GalleryDecodeResult.Failure(
-          stage = stage,
-          userMessage = context.getString(R.string.gallery_error_bad_format),
-        )
-      }
-      val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-      GalleryDecodeResult.Success(
-        bitmap = bmp,
-        originalWidth = max(outcome.origWidth, bmp.width),
-        originalHeight = max(outcome.origHeight, bmp.height),
-        decodeMs = dt,
-      )
-    }
-
   suspend fun addOlderGalleryPhotos(uris: List<Uri>): Int =
     withContext(Dispatchers.IO) {
       if (uris.isEmpty()) return@withContext 0
@@ -429,7 +386,7 @@ class MagicRepository(private val context: Context) {
 
   private fun decodeWorkingFileWithInSample(
     path: String,
-    targetMaxDim: Int = MagicPipelineConstants.GALLERY_WORKING_PHOTO_MAX_DIM,
+    targetMaxDim: Int = MagicPipelineConstants.WORKING_PHOTO_MAX_DIM,
   ): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
@@ -472,61 +429,12 @@ class MagicRepository(private val context: Context) {
     }
 
   /**
-   * Saves gallery diagnostic files strictly into app-private `filesDir/debug_pipeline/`
-   * when triggered by the hidden long-press debug action.
-   */
-  suspend fun saveGalleryDebugArtifacts(
-    decodedBitmap: Bitmap?,
-    attemptedQuad: DetectedCardQuad?,
-    failingStage: String,
-    debugSummary: String = "",
-  ): File =
-    withContext(Dispatchers.IO) {
-      debugPipelineDir.mkdirs()
-      val stageFile = File(debugPipelineDir, MagicPipelineConstants.GALLERY_DEBUG_STAGE_NAME)
-      runCatching {
-        stageFile.writeText("stage=$failingStage\nsummary=$debugSummary\n")
-      }
-      if (decodedBitmap != null && !decodedBitmap.isRecycled) {
-        val decodedFile = File(debugPipelineDir, MagicPipelineConstants.GALLERY_DEBUG_DECODED_NAME)
-        runCatching {
-          FileOutputStream(decodedFile).use { out ->
-            decodedBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-          }
-        }
-        val quadOverlay =
-          BlankCardProcessor.renderQuadDebugOverlay(
-            source = decodedBitmap,
-            quad = attemptedQuad,
-            stageLabel = failingStage,
-          )
-        try {
-          val quadFile = File(debugPipelineDir, MagicPipelineConstants.GALLERY_DEBUG_QUAD_NAME)
-          runCatching {
-            FileOutputStream(quadFile).use { out ->
-              quadOverlay.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-          }
-        } finally {
-          if (quadOverlay !== decodedBitmap) quadOverlay.recycle()
-        }
-      }
-      debugPipelineDir
-    }
-
-  /**
    * Returns count and app-private path of generated pipeline debug PNGs/artifacts.
    * Debug images are NEVER exported to public MediaStore gallery.
    */
   suspend fun inspectDebugPipelineFiles(): Pair<Int, String> =
     withContext(Dispatchers.IO) {
-      val allNames =
-        MagicPipelineConstants.DEBUG_IMAGE_NAMES +
-          listOf(
-            MagicPipelineConstants.GALLERY_DEBUG_DECODED_NAME,
-            MagicPipelineConstants.GALLERY_DEBUG_QUAD_NAME,
-          )
-      val count = allNames.count { name -> File(debugPipelineDir, name).exists() }
+      val count = MagicPipelineConstants.DEBUG_IMAGE_NAMES.count { name -> File(debugPipelineDir, name).exists() }
       count to debugPipelineDir.absolutePath
     }
 

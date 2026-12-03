@@ -2,7 +2,7 @@
     <string name="app_name">Mind-Print</string>
     <string name="home_subtitle">CLOSE-UP ILLUSION SUITE</string>
     <string name="action_performance">Performance</string>
-    <string name="action_performance_desc">Camera capture, gallery &amp; stealth reveal</string>
+    <string name="action_performance_desc">Camera capture &amp; stealth reveal</string>
     <string name="action_options">Options</string>
     <string name="action_options_desc">Wallpapers, social publishing &amp; guide</string>
     <string name="camera_permission_title">Camera Access Required</string>
@@ -31,17 +31,10 @@
     <string name="detection_failed_title">Card Not Detected</string>
     <string name="detection_failed_body">Blank white card not detected, retake</string>
     <string name="detection_failed_low_edge_confidence">Edges not clear, use a darker background</string>
-    <string name="gallery_error_bad_format">Image could not be read (format). Try selecting a standard JPEG, PNG, WebP, or HEIC photo from your gallery.</string>
-    <string name="gallery_error_too_small">Card too small in the photo. Move closer or crop so the blank card fills more of the frame.</string>
-    <string name="gallery_error_dark_or_blurry">Photo too dark or blurry. Choose a sharper, well-lit photo where the blank card is clearly visible.</string>
-    <string name="gallery_error_card_not_found">Card not found. Make sure the whole blank white card is clearly visible against a darker background.</string>
     <string name="stage_replacing_title">Printing</string>
     <string name="stage_finishing_title">Finishing</string>
     <string name="action_save_share">Save / Share</string>
     <string name="action_retake">Retake</string>
-    <string name="action_take_camera">Take Camera</string>
-    <string name="action_take_gallery">Take from Gallery</string>
-    <string name="performance_source_title">Performance</string>
     <string name="option_auto_capture_title">Auto capture</string>
     <string name="option_auto_capture_desc">Automatically capture once Ready holds for 0.5 s</string>
     <string name="option_auto_save_title">Auto-save to gallery</string>

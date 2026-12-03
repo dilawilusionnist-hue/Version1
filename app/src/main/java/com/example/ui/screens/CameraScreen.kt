@@ -140,7 +140,6 @@ data class CapturedCameraPayload(
   val decodeMs: Long,
   val guideQuad: DetectedCardQuad,
   val previewQuad: DetectedCardQuad? = null,
-  val fromGallery: Boolean = false,
 )
 
 /**

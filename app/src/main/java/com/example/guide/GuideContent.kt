@@ -225,8 +225,8 @@ object GuideContentRepository {
         title = LocalizedText("Take the photo", "التقاط الصورة"),
         body =
           LocalizedText(
-            "Tap the bottom shutter button when Ready — or turn on Auto capture in Options so holding green Ready for 0.5 s captures automatically.\nYou can also pick an existing blank-card photo via Take from Gallery.",
-            "اضغط على زر الالتقاط بالأسفل عند الجاهزية — أو فعّل Auto capture من الإعدادات ليتم التصوير تلقائياً بعد 0.5 ثانية.\nيمكنك أيضاً اختيار صورة من المعرض عبر Take from Gallery.",
+            "Tap the bottom shutter button when Ready — or turn on Auto capture in Options so holding green Ready for 0.5 s captures automatically.",
+            "اضغط على زر الالتقاط بالأسفل عند الجاهزية — أو فعّل Auto capture من الإعدادات ليتم التصوير تلقائياً بعد 0.5 ثانية.",
           ),
         tip =
           LocalizedText(
@@ -253,7 +253,7 @@ object GuideContentRepository {
         body =
           LocalizedText(
             "1. Press Volume Down on the captured photo to black out the screen.\n2. Tap the black screen -> enter the 4-digit card PIN.\n3. After Printing/Finishing, your After-unlock wallpaper appears — tap anywhere on it to reveal the Result screen (Retake, Save / Share, Publish or Feed/Story).",
-            "1. اضغط زر خفض الصوت لإطفاء الشاشة بالأسود.\n2. اضغط على الشاشة السوداء ثم أدخل الرمز السري.\n3. تظهر خلفية بعد الفتح أولاً — اضغط في أي مكان لتظهر النتيجة مع Retake و Save / Share.",
+            "1. اضغط زر خفض الصوت لإطفاء الشاشة بالأسود.\n2. اضغط على الشاشة السوداء ثم أدخل الرمز السري.\n3. بعد المعالجة تظهر خلفية بعد الفتح أولاً — اضغط في أي مكان لتظهر شاشة النتيجة مع Retake و Save / Share وأزرار النشر أو Feed/Story.",
           ),
         tip =
           LocalizedText(

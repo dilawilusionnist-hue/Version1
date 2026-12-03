@@ -16,7 +16,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
@@ -53,7 +52,6 @@ import com.example.ui.screens.GuidePasscodeDialog
 import com.example.ui.screens.GuideScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.OptionsScreen
-import com.example.ui.screens.PerformanceSourceChoiceScreen
 import com.example.ui.screens.ResultScreen
 import com.example.ui.theme.ArcanaTheme
 import com.example.ui.theme.ObsidianBg
@@ -168,13 +166,6 @@ private fun ArcanaAppRoot(
   val legacyStoragePermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       viewModel.onLegacyStoragePermissionResult(granted)
-    }
-
-  val performanceGalleryPicker =
-    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-      if (uri != null) {
-        viewModel.onGalleryPhotoPicked(uri)
-      }
     }
 
   LaunchedEffect(pendingLegacySavePhoto) {
@@ -354,12 +345,6 @@ private fun ArcanaAppRoot(
           showWrongPinText = showWrongPinText,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
-          onTakeCamera = { viewModel.openCameraFromChoice() },
-          onTakeFromGallery = {
-            performanceGalleryPicker.launch(
-              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-            )
-          },
           onPhotoCaptured = { payload -> viewModel.onPhotoCaptured(payload) },
           onRetake = { viewModel.retakePhoto() },
           onBlackScreenTap = { viewModel.onBlackScreenTapped() },
@@ -440,8 +425,6 @@ private fun PerformanceFlowHost(
   showWrongPinText: Boolean,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
-  onTakeCamera: () -> Unit,
-  onTakeFromGallery: () -> Unit,
   onPhotoCaptured: (CapturedCameraPayload) -> Unit,
   onRetake: () -> Unit,
   onBlackScreenTap: () -> Unit,
@@ -460,14 +443,6 @@ private fun PerformanceFlowHost(
 ) {
   Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
     when (stage) {
-      is PerformanceStage.SourceChoice -> {
-        PerformanceSourceChoiceScreen(
-          onTakeCamera = onTakeCamera,
-          onTakeFromGallery = onTakeFromGallery,
-          onBackToHome = onBackToHome,
-        )
-      }
-
       is PerformanceStage.Camera -> {
         CameraScreen(
           autoCaptureEnabled = autoCaptureEnabled,

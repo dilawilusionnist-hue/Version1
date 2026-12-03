@@ -605,8 +605,6 @@ class PipelineVerificationTest {
       assertEquals(null, MagicRepository.normalizeInstagramUrl("   "))
 
       vm.openPerformance()
-      assertEquals(AppDestination.Performance(PerformanceStage.SourceChoice), vm.destination.value)
-      vm.openCameraFromChoice()
       assertEquals(AppDestination.Performance(PerformanceStage.Camera), vm.destination.value)
 
       repo.setOnlineModeEnabled(false)

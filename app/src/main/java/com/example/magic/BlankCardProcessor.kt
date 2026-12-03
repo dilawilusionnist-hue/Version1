@@ -131,41 +131,18 @@ object BlankCardProcessor {
     val weight: Float = 1f,
   )
 
-  enum class GalleryLocateFailure {
-    TOO_SMALL,
-    TOO_DARK_OR_BLURRY,
-    NOT_FOUND,
-  }
-
-  data class GalleryLocateOutcome(
-    val target: VerifiedBlankCardTarget? = null,
-    val failure: GalleryLocateFailure? = null,
-    val failingStage: String = "",
-    val attemptedQuad: DetectedCardQuad? = null,
-    val debugSummary: String = "",
-  )
-
   fun locateAndVerify(
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad? = null,
-    allowFullFrameSearch: Boolean = false,
   ): VerifiedBlankCardTarget? =
-    locateAndVerifyDetailed(source, guideQuad, previewQuad, allowFullFrameSearch).target
+    locateAndVerifyDetailed(source, guideQuad, previewQuad).target
 
   fun locateAndVerifyDetailed(
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad? = null,
-    allowFullFrameSearch: Boolean = false,
   ): LocateOutcome {
-    if (allowFullFrameSearch) {
-      val gallery = locateForGallery(source)
-      return LocateOutcome(
-        target = gallery.target,
-        lowEdgeConfidence = gallery.failure == GalleryLocateFailure.TOO_DARK_OR_BLURRY,
-      )
-    }
     val t0Ns = System.nanoTime()
     if (source.width < 64 || source.height < 64) return LocateOutcome()
     if (!OpenCvInitializer.ensureLoaded()) return LocateOutcome()
@@ -177,17 +154,6 @@ object BlankCardProcessor {
       t0Ns = t0Ns,
     )
   }
-
-  fun locateForGallery(source: Bitmap): GalleryLocateOutcome = GalleryCardLocator.locate(source)
-
-  internal fun isGalleryQuadGeometryValid(quad: DetectedCardQuad): Boolean =
-    GalleryCardLocator.isGalleryQuadGeometryValid(quad)
-
-  fun renderQuadDebugOverlay(
-    source: Bitmap,
-    quad: DetectedCardQuad?,
-    stageLabel: String,
-  ): Bitmap = GalleryCardLocator.renderQuadDebugOverlay(source, quad, stageLabel)
 
   private fun locateInsideGuideRoi(
     source: Bitmap,
@@ -1614,13 +1580,12 @@ object BlankCardProcessor {
     val confidence: Float,
   )
 
-  internal fun fitFourCardEdgesRansac(
+  private fun fitFourCardEdgesRansac(
     roiBgr: Mat,
     gray: Mat,
     multiEdge: Mat,
     seedQuad: DetectedCardQuad,
     guideQuad: DetectedCardQuad,
-    useGalleryGeometry: Boolean = false,
   ): RansacEdgeFitOutcome {
     val w = gray.cols()
     val h = gray.rows()
@@ -1796,9 +1761,7 @@ object BlankCardProcessor {
     val bl = intersectLines2D(l2, l3) ?: return RansacEdgeFitOutcome(null, avgConf)
 
     val ordered = DetectedCardQuad.orderPortraitQuad(listOf(tl, tr, br, bl))
-    val valid =
-      if (useGalleryGeometry) isGalleryQuadGeometryValid(ordered)
-      else validateQuadGeometryAgainstGuide(ordered, guideQuad)
+    val valid = validateQuadGeometryAgainstGuide(ordered, guideQuad)
     return RansacEdgeFitOutcome(if (valid) ordered else null, avgConf)
   }
 
