@@ -18,10 +18,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
+          java-version: '21'
           distribution: 'temurin'
 
       - name: Setup Gradle
@@ -53,6 +53,15 @@ jobs:
 
       - name: Run Unit & Classic Detection Regression Tests
         run: ./gradlew testDebugUnitTest -PappVersionCode=${{ github.run_number }} --stacktrace
+
+      - name: Upload unit test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug -PappVersionCode=${{ github.run_number }} -PappBuildTime="$(date -u +'%Y-%m-%d %H:%M UTC')" --stacktrace
