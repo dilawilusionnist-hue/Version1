@@ -146,6 +146,7 @@ private fun ArcanaAppRoot(
   val protectGuideWithPasscode by viewModel.protectGuideWithPasscode.collectAsStateWithLifecycle()
   val guideDontShowAgain by viewModel.guideDontShowAgain.collectAsStateWithLifecycle()
   val guideLanguage by viewModel.guideLanguage.collectAsStateWithLifecycle()
+  val guideCompletedChecklistIds by viewModel.guideCompletedChecklistIds.collectAsStateWithLifecycle()
   val showGuidePasscodePrompt by viewModel.showGuidePasscodePrompt.collectAsStateWithLifecycle()
   val pendingLegacySavePhoto by viewModel.pendingLegacyGallerySavePhoto.collectAsStateWithLifecycle()
   val pinDigits by viewModel.pinDigits.collectAsStateWithLifecycle()
@@ -234,6 +235,8 @@ private fun ArcanaAppRoot(
           dontShowAgainChecked = guideDontShowAgain,
           onToggleDontShowAgain = { viewModel.setGuideDontShowAgain(it) },
           onSelectLanguage = { viewModel.setGuideLanguage(it) },
+          completedChecklistIds = guideCompletedChecklistIds,
+          onToggleChecklistItem = { viewModel.toggleGuideChecklistItem(it) },
           onClose = { viewModel.closeGuide() },
         )
       }

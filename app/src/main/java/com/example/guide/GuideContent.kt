@@ -36,6 +36,21 @@ data class LocalizedText(
   fun get(lang: GuideLanguage): String = if (lang == GuideLanguage.AR) ar else en
 }
 
+data class GuideActionLink(
+  val label: LocalizedText,
+  val url: String,
+)
+
+data class GuideCopySnippet(
+  val label: LocalizedText,
+  val value: String,
+)
+
+data class GuideChecklistItem(
+  val id: String,
+  val label: LocalizedText,
+)
+
 data class GuideStepSpec(
   val number: Int,
   val imageAssetName: String,
@@ -44,6 +59,10 @@ data class GuideStepSpec(
   val tip: LocalizedText?,
   val defaultCalloutsEn: List<TutorialCallout>,
   val defaultCalloutsAr: List<TutorialCallout>,
+  val moreDetails: LocalizedText? = null,
+  val actionLinks: List<GuideActionLink> = emptyList(),
+  val copySnippets: List<GuideCopySnippet> = emptyList(),
+  val checklistItems: List<GuideChecklistItem> = emptyList(),
 ) {
   fun calloutsFor(
     lang: GuideLanguage,
@@ -330,55 +349,130 @@ object GuideContentRepository {
       GuideStepSpec(
         number = 9,
         imageAssetName = "tutorial_09.png",
-        title = LocalizedText("Online Mode (Instagram & Facebook Page)", "الوضع أونلاين (إنستغرام وصفحة فيسبوك)"),
+        title = LocalizedText("Instagram & Cloudinary Setup (v27.0)", "إعداد إنستغرام وCloudinary (إصدار v27.0)"),
         body =
           LocalizedText(
-            "Enable Online Mode (Instagram) and/or Post to Facebook Page to publish silently in the background right after entering the PIN (uploading ONCE to Cloudinary and posting to both platforms in parallel):\n1. Instagram: Access Token (if User ID is blank, Test Instagram / publish resolves it via /v26.0/me).\n2. Facebook Page: Page ID + Page Access Token with pages_manage_posts permission.\n3. Cloudinary: Cloud Name + Unsigned Upload Preset (Settings -> Upload).",
-            "فعّل Online Mode (إنستغرام) و/أو Post to Facebook Page للنشر التلقائي فور إدخال الرمز (يتم الرفع مرة واحدة على Cloudinary ثم النشر بالتوازي للمنصتين):\n1. إنستغرام: Access Token (وإذا تركت User ID فارغاً سيتم جلبه تلقائياً عبر الاختبار).\n2. صفحة فيسبوك: Page ID + Page Access Token بصلاحية pages_manage_posts.\n3. Cloudinary: Cloud Name و Unsigned Upload Preset.",
+            "Enable Online Mode in Options to publish silently right after entering the PIN (uploads ONCE to Cloudinary, then posts in parallel to Instagram and/or Facebook Page):\n1. Switch Instagram to a Professional account (Creator or Business).\n2. Open Meta Developers -> Graph API v27.0 -> generate an OAuth User Access Token (IGAA... or EAA..., 50+ chars — never a 32-char App Secret) with instagram_business_basic & instagram_business_content_publish (and pages_manage_posts if posting to Facebook Page).\n3. Paste Token in Options (leave User ID empty — Test Instagram resolves it via /v27.0/me).\n4. Enter Cloudinary Cloud Name + Unsigned Upload Preset (Settings -> Upload -> Signing Mode: Unsigned).",
+            "فعّل Online Mode من الإعدادات للنشر الصامت تلقائياً فور إدخال الرمز (رفع لمرة واحدة على Cloudinary ثم نشر متوازٍ إلى إنستغرام و/أو صفحة فيسبوك):\n1. حوّل حساب إنستغرام إلى حساب احترافي (Business أو Creator).\n2. افتح Meta Developers -> إصدار Graph API v27.0 -> أنشئ OAuth Access Token طويل يبدأ بـ IGAA... أو EAA... (لا تستخدم 32-char App Secret) بصلاحيات instagram_business_basic و instagram_business_content_publish (مع pages_manage_posts عند النشر لصفحة فيسبوك).\n3. الصق التوكن في الإعدادات (يمكنك ترك User ID فارغاً وسيجلبه Test Instagram تلقائياً عبر /v27.0/me).\n4. أضف Cloudinary Cloud Name و Unsigned Upload Preset من Settings -> Upload.",
           ),
         tip =
           LocalizedText(
-            "Tap Test Instagram, Test Facebook, and Test Cloudinary before going live. IG tokens auto-refresh between 24 h and 60 d.",
-            "جرّب Test Instagram وTest Facebook وTest Cloudinary قبل العرض لضمان الجاهزية.",
+            "Verify green Connected chips with Test Instagram and Test Cloudinary before stepping on stage. IG tokens refresh automatically between 24 h and 60 d.",
+            "تأكد من ظهور Connected باللون الأخضر عبر Test Instagram و Test Cloudinary قبل العرض. يتجدد توكن إنستغرام تلقائياً بين 24 ساعة و60 يوماً.",
           ),
         defaultCalloutsEn =
           listOf(
-            TutorialCallout(50f, 30f, "Instagram Token & Cloudinary"),
-            TutorialCallout(50f, 60f, "Facebook Page ID & Token"),
-            TutorialCallout(50f, 80f, "Test IG / FB / Cloudinary"),
+            TutorialCallout(50f, 22f, "Graph API v27.0 selector"),
+            TutorialCallout(50f, 44f, "IGAA / EAA Access Token"),
+            TutorialCallout(50f, 64f, "Cloudinary Unsigned Preset"),
+            TutorialCallout(50f, 82f, "Test IG & Test Cloud"),
           ),
         defaultCalloutsAr =
           listOf(
-            TutorialCallout(50f, 30f, "توكن إنستغرام وCloudinary"),
-            TutorialCallout(50f, 60f, "معرّف وتوكن صفحة فيسبوك"),
-            TutorialCallout(50f, 80f, "اختبار إنستغرام وفيسبوك"),
+            TutorialCallout(50f, 22f, "اختيار إصدار Graph API v27.0"),
+            TutorialCallout(50f, 44f, "توكن IGAA / EAA الصحيح"),
+            TutorialCallout(50f, 64f, "إعداد Cloudinary Unsigned"),
+            TutorialCallout(50f, 82f, "زر Test IG و Test Cloud"),
+          ),
+        moreDetails =
+          LocalizedText(
+            "• Token Hosts: IGAA... tokens automatically route to graph.instagram.com/v27.0; EAA... tokens route to graph.facebook.com/v27.0.\n• Never paste the 32-character hex Meta App Secret — Mind-Print detects it locally before sending any request.\n• Aspect Ratio: 5:7 photos are padded cleanly to 4:5 only on the uploaded Feed copy; your local Pictures/Mind-Print photo stays untouched.\n• Story vs Feed: switch between Feed and Story inside Options anytime.",
+            "• مسار الاستضافة: توكن IGAA... يعمل تلقائياً عبر graph.instagram.com/v27.0 وتوكن EAA... عبر graph.facebook.com/v27.0.\n• لا تضع App Secret المكون من 32 حرفاً — يفحص التطبيق الصيغة محلياً قبل الإرسال.\n• نسبة العرض: تتم ملاءمة منشورات Feed إلى 4:5 عند الرفع فقط دون تعديل النسخة المحفوظة في معرض هاتفك.\n• يمكنك التبديل بين Feed و Story من الإعدادات في أي وقت.",
+          ),
+        actionLinks =
+          listOf(
+            GuideActionLink(LocalizedText("Open Meta Developers", "فتح Meta Developers"), "https://developers.facebook.com"),
+            GuideActionLink(LocalizedText("Open Cloudinary", "فتح Cloudinary"), "https://cloudinary.com/console"),
+            GuideActionLink(LocalizedText("Open Instagram", "فتح إنستغرام"), "https://www.instagram.com"),
+          ),
+        copySnippets =
+          listOf(
+            GuideCopySnippet(
+              LocalizedText("Copy IG Scopes", "نسخ صلاحيات إنستغرام"),
+              "instagram_business_basic,instagram_business_content_publish",
+            ),
+            GuideCopySnippet(
+              LocalizedText("Copy IG API v27.0 Path", "نسخ مسار IG API v27.0"),
+              "https://graph.instagram.com/v27.0/me",
+            ),
+          ),
+        checklistItems =
+          listOf(
+            GuideChecklistItem(
+              id = "ig_pro_account",
+              label = LocalizedText("Instagram converted to Professional (Creator / Business)", "تحويل حساب إنستغرام إلى احترافي (Creator أو Business)"),
+            ),
+            GuideChecklistItem(
+              id = "ig_token_v27",
+              label = LocalizedText("Generated v27.0 IGAA / EAA token and Test Instagram turned green", "إنشاء توكن v27.0 ونجاح Test Instagram باللون الأخضر"),
+            ),
+            GuideChecklistItem(
+              id = "cloudinary_unsigned",
+              label = LocalizedText("Set Cloud Name + Unsigned Upload Preset and Test Cloudinary passed", "ضبط Cloudinary Unsigned ونجاح Test Cloudinary"),
+            ),
           ),
       ),
       GuideStepSpec(
         number = 10,
         imageAssetName = "tutorial_10.png",
-        title = LocalizedText("Troubleshooting", "حل المشاكل الشائعة"),
+        title = LocalizedText("Facebook Page (v27.0) & Troubleshooting", "صفحة فيسبوك (v27.0) وحل المشاكل"),
         body =
           LocalizedText(
-            "• Card not detected / Edges not clear: use a darker matte background and steady lighting.\n• Error 190 (Token expired / invalid): regenerate your IG or FB Page token in Meta Developer Dashboard.\n• Error 200 (Missing permission): ensure your Facebook Page Token includes pages_manage_posts (and pages_read_engagement).\n• Error 80001 (Rate limit) or offline network: WorkManager queues your job and retries with backoff without duplicating an already-succeeded platform.\n• Cloudinary failed: confirm the Upload Preset is set to Unsigned mode.",
-            "• لم يتم اكتشاف الورقة: استخدم خلفية داكنة غير لامعة وإضاءة واضحة.\n• خطأ 190 (انتهاء أو عدم صلاحية التوكن): أعد إنشاء توكن إنستغرام أو صفحة فيسبوك من لوحة Meta.\n• خطأ 200 (صلاحية مفقودة): تأكد من منح التوكن صلاحية pages_manage_posts لصفحة فيسبوك.\n• خطأ 80001 أو انقطاع الشبكة: يحتفظ WorkManager بالمهمة ويعيد المحاولة تلقائياً دون تكرار النشر للمنصة التي نجحت بالفعل.\n• فشل Cloudinary: تأكد من أن Preset مضبوط كـ Unsigned.",
+            "Connect your Facebook Page using Graph API v27.0:\n1. Open Graph API Explorer -> select your App -> set version to v27.0.\n2. Under Permissions select pages_show_list, pages_read_engagement, and pages_manage_posts.\n3. Generate a Page Access Token (or User Token with those permissions) and paste your numeric Page ID + Token in Options -> Test Facebook exchanges and verifies the Page token.\n• Troubleshooting: Error 190 = expired/invalid token; Error 200 = missing Page permission; Error 80001 / offline = queued by WorkManager and retried safely without duplicate posts.",
+            "لربط صفحة فيسبوك عبر Graph API v27.0:\n1. افتح Graph API Explorer واختر تطبيقك ثم حدد الإصدار v27.0.\n2. اختر الصلاحيات: pages_show_list و pages_read_engagement و pages_manage_posts.\n3. انسخ رقم Page ID والتوكن والصقهما في الإعدادات — يقوم Test Facebook بالتحقق واستبدال Page Token الصحيح تلقائياً.\n• حل المشاكل: خطأ 190 = التوكن منتهي أو غير صالح؛ خطأ 200 = نقص صلاحيات الصفحة؛ خطأ 80001 أو انقطاع الشبكة = يُعاد إرسال المهمة تلقائياً عبر WorkManager دون تكرار النشر.",
           ),
         tip =
           LocalizedText(
-            "Feed aspect ratios (such as 5:7 or 3:4) are padded automatically to 4:5 for Instagram without modifying your saved gallery photo.",
-            "يتم ضبط نسبة العرض 5:7 تلقائياً إلى 4:5 لنسخة الرفع فقط دون تعديل صورتك المحفوظة.",
+            "Green Connected appears ONLY after Mind-Print verifies real Page access and pages_manage_posts on v27.0.",
+            "يظهر مؤشر Connected باللون الأخضر فقط بعد التحقق الفعلي من صلاحيات الصفحة و pages_manage_posts على الإصدار v27.0.",
           ),
         defaultCalloutsEn =
           listOf(
-            TutorialCallout(50f, 28f, "Errors 190 / 200 / 80001"),
-            TutorialCallout(50f, 54f, "Unsigned Cloudinary Preset"),
-            TutorialCallout(50f, 78f, "Offline Queue & Retry"),
+            TutorialCallout(50f, 22f, "Page ID & v27.0 API"),
+            TutorialCallout(50f, 48f, "Required 3 Page Scopes"),
+            TutorialCallout(50f, 70f, "Connected / Error 190-200-80001"),
           ),
         defaultCalloutsAr =
           listOf(
-            TutorialCallout(50f, 28f, "أكواد 190 / 200 / 80001"),
-            TutorialCallout(50f, 54f, "إعداد Cloudinary Unsigned"),
-            TutorialCallout(50f, 78f, "إعادة المحاولة بدون تكرار"),
+            TutorialCallout(50f, 22f, "معرّف الصفحة و v27.0"),
+            TutorialCallout(50f, 48f, "صلاحيات الصفحة الثلاث"),
+            TutorialCallout(50f, 70f, "حالة الاتصال وأكواد 190/200/80001"),
+          ),
+        moreDetails =
+          LocalizedText(
+            "• Automatic Page Token Exchange: When you paste a User Token, Mind-Print calls GET /v27.0/{pageId}?fields=access_token (and /v27.0/me/accounts fallback) to obtain the true Page Access Token.\n• Permission Audit: Before saving Connected, the client checks /v27.0/me/permissions and confirms pages_show_list, pages_read_engagement, and pages_manage_posts are granted.\n• Camera & Scan: If you see \"Card not detected\", use a darker matte table and keep overhead glare off the blank card face.",
+            "• جلب توكن الصفحة تلقائياً: عند إدخال User Token يتصل التطبيق بـ GET /v27.0/{pageId}?fields=access_token و /v27.0/me/accounts لاستخراج Page Access Token الصحيح.\n• فحص الصلاحيات: يتأكد التطبيق من منح الصلاحيات الثلاث فعلياً عبر /v27.0/me/permissions قبل إظهار الحالة الخضراء.\n• فحص الكاميرا: إذا ظهر خطأ اكتشاف الورقة، استخدم خلفية داكنة غير لامعة مع تجنب انعكاس الضوء على الورقة.",
+          ),
+        actionLinks =
+          listOf(
+            GuideActionLink(LocalizedText("Open Meta Developers", "فتح Meta Developers"), "https://developers.facebook.com"),
+            GuideActionLink(LocalizedText("Open Graph API Explorer", "فتح أداة Graph API"), "https://developers.facebook.com/tools/explorer/"),
+          ),
+        copySnippets =
+          listOf(
+            GuideCopySnippet(
+              LocalizedText("Copy FB Page Scopes", "نسخ صلاحيات صفحة فيسبوك"),
+              "pages_show_list,pages_read_engagement,pages_manage_posts",
+            ),
+            GuideCopySnippet(
+              LocalizedText("Copy FB API v27.0 Path", "نسخ مسار FB API v27.0"),
+              "https://graph.facebook.com/v27.0/me/accounts",
+            ),
+          ),
+        checklistItems =
+          listOf(
+            GuideChecklistItem(
+              id = "fb_page_id",
+              label = LocalizedText("Copied numeric Facebook Page ID into Options", "نسخ معرّف صفحة فيسبوك الرقمي في الإعدادات"),
+            ),
+            GuideChecklistItem(
+              id = "fb_perms_v27",
+              label = LocalizedText("Granted pages_show_list, pages_read_engagement, pages_manage_posts on v27.0", "منح صلاحيات pages_show_list و pages_read_engagement و pages_manage_posts"),
+            ),
+            GuideChecklistItem(
+              id = "fb_test_green",
+              label = LocalizedText("Tapped Test Facebook and confirmed green Connected status", "نجاح اختبار Test Facebook وظهور Connected باللون الأخضر"),
+            ),
           ),
       ),
       GuideStepSpec(

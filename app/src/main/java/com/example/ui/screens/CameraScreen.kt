@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -18,7 +19,12 @@ import android.util.Size as AndroidSize
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -29,6 +35,7 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.exifinterface.media.ExifInterface
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -36,6 +43,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -92,6 +100,7 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -121,13 +130,19 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.SilverText
+import java.io.ByteArrayInputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 private val ZoneRed = Color(0xFFEF4444)
@@ -214,9 +229,11 @@ fun CameraScreen(
   }
 
   var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
-  var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
+  var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
   var isCapturing by remember { mutableStateOf(false) }
   var captureError by remember { mutableStateOf<String?>(null) }
+  var boundCamera by remember { mutableStateOf<Camera?>(null) }
+  var tapFocusPoint by remember { mutableStateOf<Offset?>(null) }
 
   var liveHint by remember { mutableStateOf(LiveHint.CARD_NOT_DETECTED) }
   var isZoneGreen by remember { mutableStateOf(false) }
@@ -230,19 +247,7 @@ fun CameraScreen(
   val lastAnalyzedMs = remember { AtomicLong(0L) }
   val readyQuadHistory = remember { ArrayDeque<DetectedCardQuad>(MagicPipelineConstants.PREVIEW_QUAD_SMOOTH_FRAMES + 1) }
   val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
-
-  // Fire ONE subtle haptic click when transitioning from RED -> GREEN, and handle optional auto-capture (0.5 s)
-  var previousGreen by remember { mutableStateOf(false) }
-  var autoCaptureFiredForHold by remember { mutableStateOf(false) }
-  LaunchedEffect(isZoneGreen) {
-    if (isZoneGreen && !previousGreen) {
-      triggerReadyHaptic(context, haptic)
-    }
-    if (!isZoneGreen) {
-      autoCaptureFiredForHold = false
-    }
-    previousGreen = isZoneGreen
-  }
+  val captureScope = androidx.compose.runtime.rememberCoroutineScope()
 
   val previewView = remember {
     PreviewView(context).apply {
@@ -250,6 +255,55 @@ fun CameraScreen(
       implementationMode = PreviewView.ImplementationMode.COMPATIBLE
     }
   }
+
+  // Fire ONE subtle haptic click + lock AE/AF/AWB when RED -> GREEN; unlock when leaving GREEN
+  var previousGreen by remember { mutableStateOf(false) }
+  var autoCaptureFiredForHold by remember { mutableStateOf(false) }
+  LaunchedEffect(isZoneGreen, boundCamera, viewWidthPxState, viewHeightPxState) {
+    val cam = boundCamera
+    if (isZoneGreen && !previousGreen) {
+      triggerReadyHaptic(context, haptic)
+      if (cam != null && MagicPipelineConstants.ENABLE_AE_AF_LOCK && viewWidthPxState > 1f && viewHeightPxState > 1f) {
+        runCatching {
+          val centerPt = previewView.meteringPointFactory.createPoint(viewWidthPxState * 0.5f, viewHeightPxState * 0.5f, 0.42f)
+          val lockAction =
+            FocusMeteringAction.Builder(
+              centerPt,
+              FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB,
+            )
+              .disableAutoCancel()
+              .build()
+          cam.cameraControl.startFocusAndMetering(lockAction)
+        }
+      }
+    }
+    if (!isZoneGreen) {
+      autoCaptureFiredForHold = false
+      if (previousGreen && cam != null && MagicPipelineConstants.ENABLE_AE_AF_LOCK) {
+        runCatching {
+          cam.cameraControl.cancelFocusAndMetering()
+          val centerPt = previewView.meteringPointFactory.createPoint(viewWidthPxState * 0.5f, viewHeightPxState * 0.5f, 0.42f)
+          val contAction =
+            FocusMeteringAction.Builder(
+              centerPt,
+              FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB,
+            )
+              .setAutoCancelDuration(3, TimeUnit.SECONDS)
+              .build()
+          cam.cameraControl.startFocusAndMetering(contAction)
+        }
+      }
+    }
+    previousGreen = isZoneGreen
+  }
+
+  LaunchedEffect(tapFocusPoint) {
+    if (tapFocusPoint != null) {
+      delay(900)
+      tapFocusPoint = null
+    }
+  }
+
   val sharedAspectSelector = remember {
     ResolutionSelector.Builder()
       .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
@@ -267,10 +321,12 @@ fun CameraScreen(
       .build()
   }
   val imageCapture = remember {
-    ImageCapture.Builder()
-      .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-      .setResolutionSelector(captureResolutionSelector)
-      .build()
+    val builder =
+      ImageCapture.Builder()
+        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+        .setResolutionSelector(captureResolutionSelector)
+    applyHardwareStabilization(builder)
+    builder.build()
   }
   val imageAnalysis = remember {
     val analysisRes =
@@ -295,65 +351,66 @@ fun CameraScreen(
     if (!isCapturing && !isDisposed.get()) {
       isCapturing = true
       captureError = null
-      imageCapture.takePicture(
-        cameraExecutor,
-        object : ImageCapture.OnImageCapturedCallback() {
-          override fun onCaptureSuccess(image: ImageProxy) {
-            val decoded =
-              try {
-                decodeCapturedWorkingBitmap(
-                  image = image,
-                  mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
-                )
-              } finally {
-                runCatching { image.close() }
-              }
+      val mirrorFront = lensFacing == CameraSelector.LENS_FACING_FRONT
+      val averagedPreviewSnapshot = LiveCardAnalyzer.averageQuads(readyQuadHistory.toList())
+      val vwSnap = viewWidthPxState
+      val vhSnap = viewHeightPxState
+      val fwSnap = frameWidthPxState
+      val fhSnap = frameHeightPxState
 
-            val guideQuad =
-              decoded?.let { d ->
-                computeGuideQuadOnBitmap(
-                  bitmapWidth = d.bitmap.width,
-                  bitmapHeight = d.bitmap.height,
-                  viewWidth = viewWidthPxState,
-                  viewHeight = viewHeightPxState,
-                  frameWidth = frameWidthPxState,
-                  frameHeight = frameHeightPxState,
-                )
-              } ?: DetectedCardQuad(
-                topLeft = PointF2D(0.15f, 0.22f),
-                topRight = PointF2D(0.85f, 0.22f),
-                bottomRight = PointF2D(0.85f, 0.78f),
-                bottomLeft = PointF2D(0.15f, 0.78f),
+      captureScope.launch {
+        val decoded =
+          withContext(Dispatchers.Default) {
+            if (MagicPipelineConstants.ENABLE_BURST_SHARPNESS_SELECT) {
+              captureSharpestBurstFrame(
+                imageCapture = imageCapture,
+                executor = cameraExecutor,
+                mirror = mirrorFront,
+                burstCount = MagicPipelineConstants.BURST_CAPTURE_COUNT,
+                budgetMs = MagicPipelineConstants.BURST_CAPTURE_BUDGET_MS,
               )
-
-            mainExecutor.execute {
-              isCapturing = false
-              if (decoded != null) {
-                val averagedPreview = LiveCardAnalyzer.averageQuads(readyQuadHistory.toList())
-                onPhotoCaptured(
-                  CapturedCameraPayload(
-                    workingBitmap = decoded.bitmap,
-                    originalWidth = decoded.originalWidth,
-                    originalHeight = decoded.originalHeight,
-                    decodeMs = decoded.decodeMs,
-                    guideQuad = guideQuad,
-                    previewQuad = averagedPreview,
-                  ),
-                )
-              } else {
-                captureError = "Failed to decode captured photo"
-              }
+            } else {
+              captureSingleDecodedFrame(imageCapture, cameraExecutor, mirrorFront)
             }
           }
 
-          override fun onError(exception: ImageCaptureException) {
-            mainExecutor.execute {
-              isCapturing = false
-              captureError = "Capture failed, please try again"
-            }
-          }
-        },
-      )
+        if (MagicPipelineConstants.ENABLE_AE_AF_LOCK) {
+          runCatching { boundCamera?.cameraControl?.cancelFocusAndMetering() }
+        }
+
+        val guideQuad =
+          decoded?.let { d ->
+            computeGuideQuadOnBitmap(
+              bitmapWidth = d.bitmap.width,
+              bitmapHeight = d.bitmap.height,
+              viewWidth = vwSnap,
+              viewHeight = vhSnap,
+              frameWidth = fwSnap,
+              frameHeight = fhSnap,
+            )
+          } ?: DetectedCardQuad(
+            topLeft = PointF2D(0.15f, 0.22f),
+            topRight = PointF2D(0.85f, 0.22f),
+            bottomRight = PointF2D(0.85f, 0.78f),
+            bottomLeft = PointF2D(0.15f, 0.78f),
+          )
+
+        isCapturing = false
+        if (decoded != null) {
+          onPhotoCaptured(
+            CapturedCameraPayload(
+              workingBitmap = decoded.bitmap,
+              originalWidth = decoded.originalWidth,
+              originalHeight = decoded.originalHeight,
+              decodeMs = decoded.decodeMs,
+              guideQuad = guideQuad,
+              previewQuad = averagedPreviewSnapshot,
+            ),
+          )
+        } else {
+          captureError = "Capture failed, please try again"
+        }
+      }
     }
   }
 
@@ -383,9 +440,12 @@ fun CameraScreen(
             captureError = "Camera unavailable on this device"
             return@addListener
           }
-        val preview =
+        val previewBuilder =
           Preview.Builder()
             .setResolutionSelector(sharedAspectSelector)
+        applyHardwareStabilization(previewBuilder)
+        val preview =
+          previewBuilder
             .build()
             .also { it.surfaceProvider = previewView.surfaceProvider }
         val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
@@ -448,13 +508,32 @@ fun CameraScreen(
 
         try {
           cameraProvider.unbindAll()
-          cameraProvider.bindToLifecycle(
-            lifecycleOwner,
-            selector,
-            preview,
-            imageCapture,
-            imageAnalysis,
-          )
+          val cam =
+            cameraProvider.bindToLifecycle(
+              lifecycleOwner,
+              selector,
+              preview,
+              imageCapture,
+              imageAnalysis,
+            )
+          boundCamera = cam
+          // Strictly lock 1x optical zoom (disable digital zoom) & kick off centered 5:7 AF/AE/AWB metering
+          runCatching {
+            cam.cameraControl.setZoomRatio(1f)
+            val centerPt = previewView.meteringPointFactory.createPoint(
+              viewWidthPxState.coerceAtLeast(2f) * 0.5f,
+              viewHeightPxState.coerceAtLeast(2f) * 0.5f,
+              0.42f,
+            )
+            val focusAction =
+              FocusMeteringAction.Builder(
+                centerPt,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB,
+              )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            cam.cameraControl.startFocusAndMetering(focusAction)
+          }
         } catch (_: Exception) {
           captureError = "Camera unavailable on this device"
         }
@@ -487,7 +566,27 @@ fun CameraScreen(
 
     AndroidView(
       factory = { previewView },
-      modifier = Modifier.fillMaxSize(),
+      modifier =
+        Modifier
+          .fillMaxSize()
+          .pointerInput(boundCamera) {
+            detectTapGestures { offset ->
+              tapFocusPoint = offset
+              boundCamera?.let { cam ->
+                runCatching {
+                  val pt = previewView.meteringPointFactory.createPoint(offset.x, offset.y, 0.22f)
+                  val action =
+                    FocusMeteringAction.Builder(
+                      pt,
+                      FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB,
+                    )
+                      .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                      .build()
+                  cam.cameraControl.startFocusAndMetering(action)
+                }
+              }
+            }
+          },
     )
 
     // Semi-transparent RED -> GREEN card zone + outside scrim + corner marks + center target circle
@@ -553,6 +652,15 @@ fun CameraScreen(
         style = Stroke(width = 1.6.dp.toPx()),
       )
       drawCircle(color = zoneColor.copy(alpha = 0.92f), radius = 2.5.dp.toPx(), center = Offset(cx, cy))
+
+      tapFocusPoint?.let { tap ->
+        drawCircle(
+          color = ChampagneGold.copy(alpha = 0.92f),
+          radius = 28.dp.toPx(),
+          center = tap,
+          style = Stroke(width = 2.dp.toPx()),
+        )
+      }
     }
 
     // Live hint pill above the centered 5:7 zone
@@ -873,7 +981,31 @@ private fun decodeCapturedWorkingBitmap(image: ImageProxy, mirror: Boolean): Dec
   BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
   if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-  val rotation = image.imageInfo.rotationDegrees
+  val exifOrientation =
+    runCatching {
+      ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+        ExifInterface.TAG_ORIENTATION,
+        ExifInterface.ORIENTATION_NORMAL,
+      )
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+  val rotation =
+    if (image.imageInfo.rotationDegrees != 0) {
+      image.imageInfo.rotationDegrees
+    } else {
+      when (exifOrientation) {
+        ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
+        ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180
+        ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
+        else -> 0
+      }
+    }
+  val exifFlipH =
+    image.imageInfo.rotationDegrees == 0 &&
+      (exifOrientation == ExifInterface.ORIENTATION_FLIP_HORIZONTAL ||
+        exifOrientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+        exifOrientation == ExifInterface.ORIENTATION_TRANSVERSE)
+
   val swapDims = rotation == 90 || rotation == 270
   val origW = if (swapDims) bounds.outHeight else bounds.outWidth
   val origH = if (swapDims) bounds.outWidth else bounds.outHeight
@@ -904,13 +1036,14 @@ private fun decodeCapturedWorkingBitmap(image: ImageProxy, mirror: Boolean): Dec
   }
   val decodedRaw = raw ?: return null
 
+  val effectiveMirror = mirror xor exifFlipH
   val matrix = Matrix().apply {
     if (rotation != 0) postRotate(rotation.toFloat())
-    if (mirror) postScale(-1f, 1f)
+    if (effectiveMirror) postScale(-1f, 1f)
   }
 
   val oriented =
-    if (rotation != 0 || mirror) {
+    if (rotation != 0 || effectiveMirror) {
       try {
         val transformed = Bitmap.createBitmap(decodedRaw, 0, 0, decodedRaw.width, decodedRaw.height, matrix, true)
         if (transformed != decodedRaw) decodedRaw.recycle()
@@ -941,4 +1074,127 @@ private fun decodeCapturedWorkingBitmap(image: ImageProxy, mirror: Boolean): Dec
 
   val decodeMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
   return DecodedWorkingPhoto(working, origW, origH, decodeMs)
+}
+
+@OptIn(ExperimentalCamera2Interop::class)
+private fun <T> applyHardwareStabilization(builder: androidx.camera.core.ExtendableBuilder<T>) {
+  runCatching {
+    Camera2Interop.Extender(builder)
+      .setCaptureRequestOption(
+        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON,
+      )
+      .setCaptureRequestOption(
+        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
+      )
+  }
+}
+
+private suspend fun captureSingleDecodedFrame(
+  imageCapture: ImageCapture,
+  executor: java.util.concurrent.Executor,
+  mirror: Boolean,
+): DecodedWorkingPhoto? =
+  suspendCancellableCoroutine { cont ->
+    imageCapture.takePicture(
+      executor,
+      object : ImageCapture.OnImageCapturedCallback() {
+        override fun onCaptureSuccess(image: ImageProxy) {
+          val decoded =
+            try {
+              decodeCapturedWorkingBitmap(image = image, mirror = mirror)
+            } finally {
+              runCatching { image.close() }
+            }
+          if (cont.isActive) cont.resume(decoded) else decoded?.bitmap?.recycle()
+        }
+
+        override fun onError(exception: ImageCaptureException) {
+          if (cont.isActive) cont.resume(null)
+        }
+      },
+    )
+  }
+
+/**
+ * Rapidly captures up to [burstCount] frames inside [budgetMs] and retains only the frame with
+ * the highest center-ROI Laplacian sharpness variance, recycling all other frames immediately.
+ * Falls back cleanly to a single frame if burst captures time out or error.
+ */
+private suspend fun captureSharpestBurstFrame(
+  imageCapture: ImageCapture,
+  executor: java.util.concurrent.Executor,
+  mirror: Boolean,
+  burstCount: Int,
+  budgetMs: Long,
+): DecodedWorkingPhoto? {
+  val tStart = SystemClock.elapsedRealtime()
+  var best: DecodedWorkingPhoto? = null
+  var bestSharpness = -1.0
+
+  for (idx in 0 until burstCount) {
+    if (idx > 0 && (SystemClock.elapsedRealtime() - tStart) >= budgetMs) {
+      break
+    }
+    val candidate = captureSingleDecodedFrame(imageCapture, executor, mirror) ?: continue
+    val sharpness = measureBitmapCenterLaplacianVariance(candidate.bitmap)
+    if (best == null || sharpness > bestSharpness) {
+      best?.bitmap?.recycle()
+      best = candidate
+      bestSharpness = sharpness
+    } else {
+      candidate.bitmap.recycle()
+    }
+  }
+  return best
+}
+
+internal fun measureBitmapCenterLaplacianVariance(bitmap: Bitmap): Double {
+  val w = bitmap.width
+  val h = bitmap.height
+  if (w < 32 || h < 32) return 0.0
+  val sw = 180
+  val sh = 240
+  val x0 = (w * 0.20f).roundToInt().coerceIn(0, w - 2)
+  val y0 = (h * 0.20f).roundToInt().coerceIn(0, h - 2)
+  val cw = (w * 0.60f).roundToInt().coerceIn(8, w - x0)
+  val ch = (h * 0.60f).roundToInt().coerceIn(8, h - y0)
+
+  val stepX = max(1, cw / sw)
+  val stepY = max(1, ch / sh)
+  val gw = cw / stepX
+  val gh = ch / stepY
+  if (gw < 8 || gh < 8) return 0.0
+
+  val rowPx = IntArray(cw)
+  val luma = DoubleArray(gw * gh)
+  for (gy in 0 until gh) {
+    bitmap.getPixels(rowPx, 0, cw, x0, y0 + gy * stepY, cw, 1)
+    val rowOff = gy * gw
+    for (gx in 0 until gw) {
+      val c = rowPx[gx * stepX]
+      val r = (c ushr 16) and 0xFF
+      val g = (c ushr 8) and 0xFF
+      val b = c and 0xFF
+      luma[rowOff + gx] = 0.299 * r + 0.587 * g + 0.114 * b
+    }
+  }
+
+  var sum = 0.0
+  var sumSq = 0.0
+  var n = 0
+  for (y in 1 until gh - 1) {
+    val row = y * gw
+    for (x in 1 until gw - 1) {
+      val idx = row + x
+      val lap = 4.0 * luma[idx] - luma[idx - 1] - luma[idx + 1] - luma[idx - gw] - luma[idx + gw]
+      sum += lap
+      sumSq += lap * lap
+      n++
+    }
+  }
+  if (n == 0) return 0.0
+  val mean = sum / n
+  return (sumSq / n) - mean * mean
 }

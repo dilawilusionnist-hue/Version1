@@ -922,4 +922,125 @@ class PipelineVerificationTest {
     assertEquals(0, refined[40 * w + (trueFingerRight + 2)].toInt() and 0xFF)
     assertEquals(0, refined[40 * w + (trueFingerRight + 3)].toInt() and 0xFF)
   }
+
+  @Test
+  fun `camera burst sharpness metric and glare-stain-nonflat diagnostics distinguish sharp, glared, speckled, and stained cards`() {
+    // 1. Burst sharpness ranking (sharp center pattern > blurred pattern)
+    val sharpBmp = android.graphics.Bitmap.createBitmap(120, 160, android.graphics.Bitmap.Config.ARGB_8888)
+    val blurryBmp = android.graphics.Bitmap.createBitmap(120, 160, android.graphics.Bitmap.Config.ARGB_8888)
+    for (y in 0 until 160) {
+      for (x in 0 until 120) {
+        val sharpV = if (((x / 4) + (y / 4)) % 2 == 0) 240 else 40
+        sharpBmp.setPixel(x, y, (0xFF shl 24) or (sharpV shl 16) or (sharpV shl 8) or sharpV)
+        val blurryV = 135 + ((x + y) % 5)
+        blurryBmp.setPixel(x, y, (0xFF shl 24) or (blurryV shl 16) or (blurryV shl 8) or blurryV)
+      }
+    }
+    val sharpScore = com.example.ui.screens.measureBitmapCenterLaplacianVariance(sharpBmp)
+    val blurryScore = com.example.ui.screens.measureBitmapCenterLaplacianVariance(blurryBmp)
+    sharpBmp.recycle()
+    blurryBmp.recycle()
+    assertTrue("Sharp score ($sharpScore) must clearly exceed blurry score ($blurryScore)", sharpScore > blurryScore * 4.0)
+
+    // 2. Live hints include glare, non-flat, and stain states while keeping single Ready state
+    assertFalse(LiveCardAnalyzer.LiveHint.GLARE_DETECTED.isReady)
+    assertFalse(LiveCardAnalyzer.LiveHint.CARD_NOT_FLAT.isReady)
+    assertFalse(LiveCardAnalyzer.LiveHint.CARD_STAINED.isReady)
+    assertEquals(1, LiveCardAnalyzer.LiveHint.entries.count { it.isReady })
+
+    // 3. Blank card evaluator: accepts small dust specks, rejects glare hotspot & large stain with explicit failingStage
+    val fw = 120
+    val fh = 168
+    val baseBlank = ByteArray(fw * fh * 3) { 212.toByte() }
+
+    // 3a. Small 2x2 dust speck -> still accepted for auto-clean
+    val speckled = baseBlank.copyOf()
+    for (y in 44..45) for (x in 52..53) {
+      val p = (y * fw + x) * 3
+      speckled[p] = 75; speckled[p + 1] = 75; speckled[p + 2] = 75
+    }
+    val speckRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(speckled, fw, fh)
+    assertTrue("Blank card with small dust speck must pass scan", speckRes.isBlankWhiteCard)
+
+    // 3b. Strong specular glare hotspot (> 5% of interior >= 253 on 212-luma card) -> rejected
+    val glared = baseBlank.copyOf()
+    for (y in 40..72) for (x in 36..72) {
+      val p = (y * fw + x) * 3
+      glared[p] = 254.toByte(); glared[p + 1] = 254.toByte(); glared[p + 2] = 254.toByte()
+    }
+    val glareRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(glared, fw, fh)
+    assertFalse("Glare hotspot must be rejected", glareRes.isBlankWhiteCard)
+    assertEquals("glare_hotspot", glareRes.failingStage)
+    assertFalse(glareRes.failureReason.isNullOrBlank())
+    assertFalse(glareRes.failureTip.isNullOrBlank())
+
+    // 3c. Large stain (> 3% contiguous stain) -> rejected
+    val stained = baseBlank.copyOf()
+    for (y in 42..76) for (x in 38..74) {
+      val p = (y * fw + x) * 3
+      stained[p] = 115; stained[p + 1] = 120; stained[p + 2] = 125
+    }
+    val stainRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(stained, fw, fh)
+    assertFalse("Large stain must be rejected", stainRes.isBlankWhiteCard)
+    assertEquals("large_stain", stainRes.failingStage)
+    assertFalse(stainRes.failureTip.isNullOrBlank())
+
+    // 4. Speck & hairline crease inpainting cleans minor defects without touching hand or large mark
+    val cw = 160
+    val ch = 224
+    val cleanTarget = ByteArray(cw * ch * 3) { 210.toByte() }
+    val handMask = BooleanArray(cw * ch)
+    // Dust speck at (40, 40)
+    for (y in 40..41) for (x in 40..41) {
+      val p = (y * cw + x) * 3
+      cleanTarget[p] = 60; cleanTarget[p + 1] = 60; cleanTarget[p + 2] = 60
+    }
+    // Hairline crease y = 80, x = 50..74
+    for (x in 50..74) {
+      val p = (80 * cw + x) * 3
+      cleanTarget[p] = 135.toByte(); cleanTarget[p + 1] = 135.toByte(); cleanTarget[p + 2] = 135.toByte()
+    }
+    // Protected hand pixel inside handExcluded
+    handMask[190 * cw + 80] = true
+    cleanTarget[(190 * cw + 80) * 3] = 110.toByte()
+    cleanTarget[(190 * cw + 80) * 3 + 1] = 135.toByte()
+    cleanTarget[(190 * cw + 80) * 3 + 2] = 185.toByte()
+
+    val cleanReport = BlankCardProcessor.cleanSmallBlankCardDefectsPure(cleanTarget, cw, ch, handMask)
+    assertTrue("Expected dust + crease components cleaned", cleanReport.cleanedComponents >= 2)
+    assertTrue("Dust speck should blend back to paper (>=190)", (cleanTarget[(40 * cw + 40) * 3].toInt() and 0xFF) >= 190)
+    assertTrue("Hairline crease should blend back to paper (>=190)", (cleanTarget[(80 * cw + 60) * 3].toInt() and 0xFF) >= 190)
+    assertEquals("Protected hand pixel must remain untouched", 110, cleanTarget[(190 * cw + 80) * 3].toInt() and 0xFF)
+
+    // 5. Realistic finish softness constant separated from sharp adaptive blur invariant
+    assertTrue(MagicPipelineConstants.INK_EDGE_SOFTNESS_SIGMA in 0.4..0.9)
+    assertTrue(MagicPipelineConstants.PAPER_GRAIN_SHOWTHROUGH_FRAC in 0.3f..0.6f)
+  }
+
+  @Test
+  fun `cleaned AS and 2S assets preserve resolution, crisp pure white margins, and zero dark border artifacts`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    listOf(PlayingCard(Suit.SPADES, Rank.ACE), PlayingCard(Suit.SPADES, Rank.TWO)).forEach { card ->
+      val bmp = CardAssetLoader.getCachedCardBitmap(context, card)
+      assertEquals(1500, bmp.width)
+      assertEquals(2100, bmp.height)
+      val pixels = IntArray(bmp.width * bmp.height)
+      bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+
+      var borderNonWhite = 0
+      for (y in 0 until bmp.height) {
+        val row = y * bmp.width
+        for (x in 0 until bmp.width) {
+          if (y < 12 || y >= bmp.height - 12 || x < 12 || x >= bmp.width - 12) {
+            val c = pixels[row + x]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            if (r < 250 || g < 250 || b < 250) borderNonWhite++
+          }
+        }
+      }
+      assertEquals("${card.assetFileName} 12px outer border must be spotless white", 0, borderNonWhite)
+    }
+  }
 }

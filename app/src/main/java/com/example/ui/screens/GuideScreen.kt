@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
@@ -50,8 +51,12 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Share
@@ -93,11 +98,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -133,17 +142,22 @@ fun GuideScreen(
   dontShowAgainChecked: Boolean,
   onToggleDontShowAgain: (Boolean) -> Unit,
   onSelectLanguage: (GuideLanguage) -> Unit,
+  completedChecklistIds: Set<String> = emptySet(),
+  onToggleChecklistItem: (String) -> Unit = {},
   onClose: () -> Unit,
 ) {
   BackHandler { onClose() }
 
   val context = LocalContext.current
+  val clipboardManager = LocalClipboardManager.current
+  val uriHandler = LocalUriHandler.current
   val steps = GuideContentRepository.STEPS
   val pagerState = rememberPagerState(initialPage = 0, pageCount = { steps.size })
   val scope = rememberCoroutineScope()
 
   val jsonCallouts = remember { GuideContentRepository.loadStepsJsonOverrides(context) }
   var zoomedStepIndex by rememberSaveable { mutableStateOf<Int?>(null) }
+  var copiedSnippetKey by remember { mutableStateOf<String?>(null) }
 
   val layoutDir = if (language == GuideLanguage.AR) LayoutDirection.Rtl else LayoutDirection.Ltr
 
@@ -384,6 +398,214 @@ fun GuideScreen(
                         style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
                         color = SilverText.copy(alpha = 0.92f),
                       )
+                    }
+                  }
+                }
+              }
+
+              // Rich interactive walkthrough sections (ONLY attached on IG & FB setup steps 9 & 10)
+              if (
+                step.moreDetails != null ||
+                  step.actionLinks.isNotEmpty() ||
+                  step.copySnippets.isNotEmpty() ||
+                  step.checklistItems.isNotEmpty()
+              ) {
+                var expandedMore by rememberSaveable(step.number) { mutableStateOf(false) }
+
+                val detailsObj = step.moreDetails
+                if (detailsObj != null) {
+                  Spacer(modifier = Modifier.height(10.dp))
+                  Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = ObsidianCardElevated,
+                    border = BorderStroke(1.dp, ObsidianBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                  ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                      Row(
+                        modifier =
+                          Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .clickable { expandedMore = !expandedMore }
+                            .padding(horizontal = 14.dp)
+                            .testTag("guide_more_details_toggle_${step.number}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                      ) {
+                        Text(
+                          text = if (language == GuideLanguage.AR) "تفاصيل إضافية" else "More details",
+                          style = MaterialTheme.typography.labelLarge,
+                          color = ChampagneGold,
+                          fontWeight = FontWeight.Bold,
+                        )
+                        Icon(
+                          imageVector = if (expandedMore) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                          contentDescription = if (language == GuideLanguage.AR) "عرض المزيد" else "Toggle details",
+                          tint = ChampagneGold,
+                        )
+                      }
+                      AnimatedVisibility(visible = expandedMore) {
+                        Text(
+                          text = detailsObj.get(language),
+                          style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
+                          color = SilverText.copy(alpha = 0.92f),
+                          modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                        )
+                      }
+                    }
+                  }
+                }
+
+                if (step.actionLinks.isNotEmpty()) {
+                  Spacer(modifier = Modifier.height(10.dp))
+                  FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                  ) {
+                    step.actionLinks.forEachIndexed { idx, link ->
+                      OutlinedButton(
+                        onClick = { runCatching { uriHandler.openUri(link.url) } },
+                        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.height(48.dp).testTag("guide_link_${step.number}_$idx"),
+                      ) {
+                        Icon(
+                          imageVector = Icons.Rounded.OpenInNew,
+                          contentDescription = null,
+                          tint = ChampagneGold,
+                          modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                          text = link.label.get(language),
+                          color = SilverText,
+                          fontSize = 12.sp,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                    }
+                  }
+                }
+
+                if (step.copySnippets.isNotEmpty()) {
+                  Spacer(modifier = Modifier.height(10.dp))
+                  Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    step.copySnippets.forEachIndexed { idx, snippet ->
+                      val snipKey = "${step.number}_$idx"
+                      val isCopied = copiedSnippetKey == snipKey
+                      Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianCard,
+                        border = BorderStroke(1.dp, if (isCopied) Color(0xFF22C55E) else ObsidianBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                      ) {
+                        Row(
+                          modifier =
+                            Modifier
+                              .fillMaxWidth()
+                              .height(48.dp)
+                              .clickable {
+                                clipboardManager.setText(AnnotatedString(snippet.value))
+                                copiedSnippetKey = snipKey
+                              }
+                              .padding(horizontal = 12.dp)
+                              .testTag("guide_copy_${step.number}_$idx"),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                          Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                              text = snippet.label.get(language),
+                              style = MaterialTheme.typography.labelMedium,
+                              color = ChampagneGold,
+                              fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                              text = snippet.value,
+                              fontSize = 11.sp,
+                              color = MutedText,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis,
+                            )
+                          }
+                          Spacer(modifier = Modifier.width(8.dp))
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                              imageVector = if (isCopied) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                              contentDescription = if (language == GuideLanguage.AR) "نسخ" else "Copy",
+                              tint = if (isCopied) Color(0xFF22C55E) else ChampagneGold,
+                              modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                              text =
+                                when {
+                                  isCopied && language == GuideLanguage.AR -> "تم النسخ"
+                                  isCopied -> "Copied"
+                                  language == GuideLanguage.AR -> "نسخ"
+                                  else -> "Copy"
+                                },
+                              fontSize = 11.sp,
+                              color = if (isCopied) Color(0xFF22C55E) else ChampagneGold,
+                              fontWeight = FontWeight.Bold,
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+
+                if (step.checklistItems.isNotEmpty()) {
+                  Spacer(modifier = Modifier.height(10.dp))
+                  Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = ObsidianCard,
+                    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth(),
+                  ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                      Text(
+                        text = if (language == GuideLanguage.AR) "قائمة التحقق التفاعلية" else "Setup Checklist",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ChampagneGold,
+                        fontWeight = FontWeight.Bold,
+                      )
+                      Spacer(modifier = Modifier.height(4.dp))
+                      step.checklistItems.forEach { item ->
+                        val checked = item.id in completedChecklistIds
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          modifier =
+                            Modifier
+                              .fillMaxWidth()
+                              .height(48.dp)
+                              .clip(RoundedCornerShape(10.dp))
+                              .clickable { onToggleChecklistItem(item.id) }
+                              .testTag("guide_checklist_${item.id}"),
+                        ) {
+                          Checkbox(
+                            checked = checked,
+                            onCheckedChange = { onToggleChecklistItem(item.id) },
+                            colors =
+                              CheckboxDefaults.colors(
+                                checkedColor = ChampagneGold,
+                                uncheckedColor = MutedText,
+                                checkmarkColor = ObsidianBg,
+                              ),
+                          )
+                          Text(
+                            text = item.label.get(language),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (checked) ChampagneGold else SilverText,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                          )
+                        }
+                      }
                     }
                   }
                 }
@@ -1129,17 +1351,33 @@ private fun MockScreenIllustration(
     }
 
     9 -> {
-      // Online Mode settings form mock
+      // Instagram & Cloudinary v27.0 setup UI mock
       Column(
         modifier = modifier.background(ObsidianBg).padding(12.dp),
         verticalArrangement = Arrangement.Center,
       ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-          Icon(Icons.Rounded.Public, contentDescription = null, tint = Color(0xFF22C55E), modifier = Modifier.size(14.dp))
-          Text("Instagram publishing", fontSize = 9.sp, color = SilverText, fontWeight = FontWeight.Bold)
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(Icons.Rounded.Public, contentDescription = null, tint = Color(0xFF22C55E), modifier = Modifier.size(13.dp))
+            Text("Instagram v27.0", fontSize = 8.sp, color = SilverText, fontWeight = FontWeight.Bold)
+          }
+          Box(
+            modifier =
+              Modifier
+                .clip(RoundedCornerShape(50))
+                .background(Color(0xFF22C55E).copy(alpha = 0.2f))
+                .border(1.dp, Color(0xFF22C55E), RoundedCornerShape(50))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+          ) {
+            Text("Connected", fontSize = 6.sp, color = Color(0xFF22C55E), fontWeight = FontWeight.Bold)
+          }
         }
         Spacer(modifier = Modifier.height(6.dp))
-        listOf("Instagram User ID", "Access Token ••••••", "Cloudinary Cloud Name", "Unsigned Upload Preset").forEach { f ->
+        listOf("API Version: v27.0", "IGAA / EAA Token ••••••", "Cloudinary Unsigned Preset").forEach { f ->
           Box(
             modifier =
               Modifier
@@ -1148,11 +1386,11 @@ private fun MockScreenIllustration(
                 .height(20.dp)
                 .clip(RoundedCornerShape(5.dp))
                 .background(ObsidianCardElevated)
-                .border(1.dp, ObsidianBorder, RoundedCornerShape(5.dp))
+                .border(1.dp, ChampagneGold.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
                 .padding(horizontal = 6.dp),
             contentAlignment = Alignment.CenterStart,
           ) {
-            Text(f, fontSize = 7.sp, color = MutedText)
+            Text(f, fontSize = 7.sp, color = SilverText)
           }
         }
         Spacer(modifier = Modifier.height(6.dp))
@@ -1174,30 +1412,48 @@ private fun MockScreenIllustration(
     }
 
     10 -> {
-      // Troubleshooting mock
+      // Facebook Page v27.0 permissions + error status mock
       Column(
         modifier = modifier.background(ObsidianBg).padding(12.dp),
         verticalArrangement = Arrangement.Center,
       ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text("Facebook v27.0", fontSize = 8.sp, color = ChampagneGold, fontWeight = FontWeight.Bold)
+          Box(
+            modifier =
+              Modifier
+                .clip(RoundedCornerShape(50))
+                .background(Color(0xFF22C55E).copy(alpha = 0.2f))
+                .border(1.dp, Color(0xFF22C55E), RoundedCornerShape(50))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+          ) {
+            Text("Connected", fontSize = 6.sp, color = Color(0xFF22C55E), fontWeight = FontWeight.Bold)
+          }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
         listOf(
-          "Use darker matte surface" to ChampagneGold,
-          "Hold steady until Ready" to Color(0xFF22C55E),
-          "Token expired -> renew in Meta" to CrimsonSuit,
+          "Page ID & v27.0 Token" to ChampagneGold,
+          "pages_show_list + read + manage_posts" to Color(0xFF22C55E),
+          "190/200/80001 Safe Retry" to CrimsonSuit,
         ).forEach { (msg, col) ->
           Row(
             modifier =
               Modifier
                 .fillMaxWidth()
-                .padding(vertical = 5.dp)
+                .padding(vertical = 4.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(ObsidianCardElevated)
                 .border(1.dp, col.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                .padding(8.dp),
+                .padding(7.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = col, modifier = Modifier.size(14.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(msg, fontSize = 8.sp, color = SilverText)
+            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = col, modifier = Modifier.size(12.dp))
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(msg, fontSize = 7.sp, color = SilverText, maxLines = 1, overflow = TextOverflow.Ellipsis)
           }
         }
       }

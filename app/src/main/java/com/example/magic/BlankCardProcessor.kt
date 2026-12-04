@@ -107,6 +107,9 @@ object BlankCardProcessor {
   data class LocateOutcome(
     val target: VerifiedBlankCardTarget? = null,
     val lowEdgeConfidence: Boolean = false,
+    val failureReason: String? = null,
+    val failureTip: String? = null,
+    val failingStage: String? = null,
   )
 
   data class PrintedCardOutput(
@@ -185,6 +188,7 @@ object BlankCardProcessor {
       localPreview?.let { candidates.add(it to false) }
       candidates.add(localGuide to false)
 
+      var lastUniformity: LiveCardAnalyzer.BlankCardUniformityResult? = null
       for ((candLocal, isRefined) in candidates) {
         if (!validateQuadGeometryAgainstGuide(candLocal, localGuide)) continue
         if (!isRefined && localPreview == null && detection.edgeConfidence < MagicPipelineConstants.LOW_CONFIDENCE_EDGE_THRESHOLD) {
@@ -195,7 +199,21 @@ object BlankCardProcessor {
           val flatBytes = ByteArray(vw * vh * 3)
           warped.get(0, 0, flatBytes)
           val blankCheck = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(flatBytes, vw, vh)
+          lastUniformity = blankCheck
           if (blankCheck.isBlankWhiteCard) {
+            if (
+              MagicPipelineConstants.ENABLE_GLARE_NONFLAT_HINTS &&
+                detection.maxEdgeCurvatureFrac > MagicPipelineConstants.MAX_BORDER_CURVE_DEV_FRAC
+            ) {
+              Log.w(TAG, "Blank card rejected stage=non_flat_card curveFrac=${detection.maxEdgeCurvatureFrac}")
+              return LocateOutcome(
+                target = null,
+                lowEdgeConfidence = false,
+                failureReason = "Card appears bent or curved",
+                failureTip = "Hold the blank card flat inside the frame and retake",
+                failingStage = "non_flat_card",
+              )
+            }
             val globalQuad = toGlobalNormalizedQuad(candLocal, roiBounds, source.width, source.height)
             val detectMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(1L)
             return LocateOutcome(
@@ -215,20 +233,34 @@ object BlankCardProcessor {
 
       if (detection.edgeConfidence < MagicPipelineConstants.LOW_CONFIDENCE_EDGE_THRESHOLD) {
         val guideWarp = warpRoiToFlat(roiBgr, localPreview ?: localGuide, vw, vh)
-        val hasBlankCard =
+        val guideUniformity =
           try {
             val bytes = ByteArray(vw * vh * 3)
             guideWarp.get(0, 0, bytes)
-            LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(bytes, vw, vh).isBlankWhiteCard
+            LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(bytes, vw, vh)
           } finally {
             guideWarp.release()
           }
-        if (hasBlankCard) {
-          Log.w(TAG, "Low edge confidence (${detection.edgeConfidence}); requesting darker background")
-          return LocateOutcome(target = null, lowEdgeConfidence = true)
+        if (guideUniformity.isBlankWhiteCard) {
+          Log.w(TAG, "Blank card rejected stage=low_edge_confidence edgeConf=${detection.edgeConfidence}")
+          return LocateOutcome(
+            target = null,
+            lowEdgeConfidence = true,
+            failingStage = "low_edge_confidence",
+          )
         }
+        if (lastUniformity == null) lastUniformity = guideUniformity
       }
-      return LocateOutcome(target = null, lowEdgeConfidence = false)
+
+      val rejStage = lastUniformity?.failingStage ?: "card_not_detected"
+      Log.w(TAG, "Blank card rejected stage=$rejStage")
+      return LocateOutcome(
+        target = null,
+        lowEdgeConfidence = false,
+        failureReason = lastUniformity?.failureReason,
+        failureTip = lastUniformity?.failureTip,
+        failingStage = rejStage,
+      )
     } finally {
       roiBgr.release()
     }
@@ -350,6 +382,26 @@ object BlankCardProcessor {
     )
 
     val flatHandExcluded = buildFlatHandExclusionMask(unifiedHandMask, roiW, roiH, workW, workH, hRoiToFlat, 240, 336)
+    val fullResHandExcluded =
+      if (MagicPipelineConstants.ENABLE_SPECK_INPAINTING && unifiedHandMask != null) {
+        buildFlatHandExclusionMask(unifiedHandMask, roiW, roiH, workW, workH, hRoiToFlat, workW, workH)
+      } else {
+        null
+      }
+
+    // Auto-clean small specks and thin hairline creases (<1.5% card width) on blank card before blending
+    val flatCount3 = workW * workH * 3
+    var cleanedBlankFlatBytes: ByteArray? = null
+    if (MagicPipelineConstants.ENABLE_SPECK_INPAINTING) {
+      val blankBytes = ByteArray(flatCount3)
+      pool.flatBlankBgr.get(0, 0, blankBytes)
+      val cleanStats = cleanSmallBlankCardDefectsPure(blankBytes, workW, workH, fullResHandExcluded)
+      if (cleanStats.cleanedPixels > 0) {
+        pool.flatBlankBgr.put(0, 0, blankBytes)
+      }
+      cleanedBlankFlatBytes = blankBytes
+    }
+
     val sceneStats =
       measureBlankCardSceneStats(
         roiBgr = pool.roiBgr,
@@ -370,8 +422,14 @@ object BlankCardProcessor {
       pool = pool,
     )
 
-    if (sceneStats.blurSigma >= 0.20) {
-      Imgproc.GaussianBlur(pool.workInkBgr, pool.workInkBgr, Size(0.0, 0.0), sceneStats.blurSigma)
+    val effectiveBlurSigma =
+      if (MagicPipelineConstants.ENABLE_REALISTIC_PRINT_FINISH) {
+        max(sceneStats.blurSigma, MagicPipelineConstants.INK_EDGE_SOFTNESS_SIGMA)
+      } else {
+        sceneStats.blurSigma
+      }
+    if (effectiveBlurSigma >= 0.20) {
+      Imgproc.GaussianBlur(pool.workInkBgr, pool.workInkBgr, Size(0.0, 0.0), effectiveBlurSigma)
     } else if (MagicPipelineConstants.UNSHARP_AMOUNT > 0.0) {
       val softInk = Mat()
       Imgproc.GaussianBlur(pool.workInkBgr, softInk, Size(0.0, 0.0), 0.85)
@@ -386,7 +444,6 @@ object BlankCardProcessor {
       softInk.release()
     }
 
-    val flatCount3 = workW * workH * 3
     pool.flatInkBytes = pool.ensureExactByteBuf(pool.flatInkBytes, flatCount3)
     pool.flatIllumBytes = pool.ensureExactByteBuf(pool.flatIllumBytes, flatCount3)
     pool.printedFlatBytes = pool.ensureExactByteBuf(pool.printedFlatBytes, flatCount3)
@@ -394,7 +451,7 @@ object BlankCardProcessor {
     pool.workInkBgr.get(0, 0, pool.flatInkBytes)
     pool.flatIllumBgr.get(0, 0, pool.flatIllumBytes)
 
-    // Multiply blend (`paper_illumination_map * new_ink_layer`) + deterministic fixed-seed luminance grain (40% in ink)
+    // Multiply blend (`paper_illumination_map * new_ink_layer`) + real card paper grain + deterministic grain
     multiplyBlendWithDeterministicGrain(
       inkLayerBgr = pool.flatInkBytes,
       illumMapBgr = pool.flatIllumBytes,
@@ -403,6 +460,7 @@ object BlankCardProcessor {
       height = workH,
       noiseSigma = sceneStats.noiseSigma,
       seed = FIXED_GRAIN_SEED,
+      realBlankBgr = if (MagicPipelineConstants.ENABLE_REALISTIC_PRINT_FINISH) cleanedBlankFlatBytes else null,
     )
     pool.printedFlatBgr.create(workH, workW, CvType.CV_8UC3)
     pool.printedFlatBgr.put(0, 0, pool.printedFlatBytes)
@@ -726,18 +784,35 @@ object BlankCardProcessor {
         val nr = (r * stockScaleR).coerceIn(0f, 255f)
         val normMin = min(nb, min(ng, nr))
         val normSpread = max(nb, max(ng, nr)) - normMin
-        if (normMin >= 242f && normSpread <= 20f) {
+        // Remove faint Bicycle linen weave in near-white neutral paper regions while preserving crisp ink
+        val isPureWhitePaper =
+          if (MagicPipelineConstants.ENABLE_PAPER_TEXTURE_REMOVAL) {
+            normMin >= 235f && normSpread <= 18f
+          } else {
+            normMin >= 242f && normSpread <= 20f
+          }
+        if (isPureWhitePaper) {
           scaledBytes[p] = 255.toByte()
           scaledBytes[p + 1] = 255.toByte()
           scaledBytes[p + 2] = 255.toByte()
         } else {
+          // Softly compress pale neutral linen troughs (220..235) toward 255 white
+          val weaveFade =
+            if (MagicPipelineConstants.ENABLE_PAPER_TEXTURE_REMOVAL && normMin in 220f..235f && normSpread <= 16f) {
+              ((normMin - 220f) / 15f).coerceIn(0f, 1f)
+            } else {
+              0f
+            }
+          val cb = nb + (255f - nb) * weaveFade
+          val cg = ng + (255f - ng) * weaveFade
+          val cr = nr + (255f - nr) * weaveFade
           // Smooth shadow black-lift & subtle scene warmth attenuation toward 255 white
-          val liftWeightB = 1f - nb / 255f
-          val liftWeightG = 1f - ng / 255f
-          val liftWeightR = 1f - nr / 255f
-          val ob = ((blackLift + (nb / 255f) * (255f - blackLift)) * (1f + (warmB - 1f) * liftWeightB)).roundToInt().coerceIn(0, 255)
-          val og = ((blackLift + (ng / 255f) * (255f - blackLift)) * (1f + (warmG - 1f) * liftWeightG)).roundToInt().coerceIn(0, 255)
-          val or_ = ((blackLift + (nr / 255f) * (255f - blackLift)) * (1f + (warmR - 1f) * liftWeightR)).roundToInt().coerceIn(0, 255)
+          val liftWeightB = 1f - cb / 255f
+          val liftWeightG = 1f - cg / 255f
+          val liftWeightR = 1f - cr / 255f
+          val ob = ((blackLift + (cb / 255f) * (255f - blackLift)) * (1f + (warmB - 1f) * liftWeightB)).roundToInt().coerceIn(0, 255)
+          val og = ((blackLift + (cg / 255f) * (255f - blackLift)) * (1f + (warmG - 1f) * liftWeightG)).roundToInt().coerceIn(0, 255)
+          val or_ = ((blackLift + (cr / 255f) * (255f - blackLift)) * (1f + (warmR - 1f) * liftWeightR)).roundToInt().coerceIn(0, 255)
           scaledBytes[p] = ob.toByte()
           scaledBytes[p + 1] = og.toByte()
           scaledBytes[p + 2] = or_.toByte()
@@ -789,9 +864,140 @@ object BlankCardProcessor {
     pool.workInkBgr.put(0, 0, scaledBytes)
   }
 
+  internal data class BlankDefectCleanReport(
+    val cleanedComponents: Int,
+    val cleanedPixels: Int,
+    val skippedLargeDefectCount: Int,
+  )
+
+  /**
+   * Pure-Kotlin paper-preserving local inpainting for small specks, dark dust, and thin hairline
+   * creases (<1.5% card width) on the flat blank card BEFORE illumination modeling & blending.
+   * Large stains or occluded hand regions are never smudged.
+   */
+  internal fun cleanSmallBlankCardDefectsPure(
+    flatBgr: ByteArray,
+    w: Int,
+    h: Int,
+    handExcluded: BooleanArray? = null,
+  ): BlankDefectCleanReport {
+    val total = w * h
+    if (w < 16 || h < 16 || flatBgr.size < total * 3) {
+      return BlankDefectCleanReport(0, 0, 0)
+    }
+
+    val luma = IntArray(total)
+    for (i in 0 until total) {
+      val p = i * 3
+      val b = flatBgr[p].toInt() and 0xFF
+      val g = flatBgr[p + 1].toInt() and 0xFF
+      val r = flatBgr[p + 2].toInt() and 0xFF
+      luma[i] = (299 * r + 587 * g + 114 * b) / 1000
+    }
+
+    val suspect = BooleanArray(total)
+    val marginX = (w * 0.02f).roundToInt().coerceAtLeast(3)
+    val marginY = (h * 0.02f).roundToInt().coerceAtLeast(3)
+    val ringR = (w * 0.025f).roundToInt().coerceIn(4, 10)
+    val maxSpeckSpan = (w * MagicPipelineConstants.CREASE_SPECK_MAX_WIDTH_FRAC).roundToInt().coerceAtLeast(3)
+
+    for (y in marginY until h - marginY) {
+      val row = y * w
+      val ry0 = max(marginY, y - ringR)
+      val ry1 = min(h - marginY - 1, y + ringR)
+      for (x in marginX until w - marginX) {
+        val idx = row + x
+        if (handExcluded != null && handExcluded[idx]) continue
+        val cL = luma[idx]
+        // Fast surrounding 4-point paper reference before full ring lookup
+        val ref1 = luma[ry0 * w + x]
+        val ref2 = luma[ry1 * w + x]
+        val rx0 = max(marginX, x - ringR)
+        val rx1 = min(w - marginX - 1, x + ringR)
+        val ref3 = luma[row + rx0]
+        val ref4 = luma[row + rx1]
+        val localEst = (max(ref1, ref2) + max(ref3, ref4)) / 2
+        if (localEst >= 115 && localEst - cL >= 20) {
+          suspect[idx] = true
+        }
+      }
+    }
+
+    val visited = BooleanArray(total)
+    val queue = IntArray(total)
+    val origCopy = flatBgr.copyOf()
+    var cleanedComponents = 0
+    var cleanedPixels = 0
+    var skippedLarge = 0
+
+    for (start in 0 until total) {
+      if (!suspect[start] || visited[start]) continue
+      var qh = 0
+      var qt = 0
+      queue[qt++] = start
+      visited[start] = true
+      var minX = start % w; var maxX = minX
+      var minY = start / w; var maxY = minY
+      while (qh < qt) {
+        val cur = queue[qh++]
+        val cx = cur % w; val cy = cur / w
+        if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+        if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+        if (cx > 0 && suspect[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; queue[qt++] = cur - 1 }
+        if (cx + 1 < w && suspect[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; queue[qt++] = cur + 1 }
+        if (cy > 0 && suspect[cur - w] && !visited[cur - w]) { visited[cur - w] = true; queue[qt++] = cur - w }
+        if (cy + 1 < h && suspect[cur + w] && !visited[cur + w]) { visited[cur + w] = true; queue[qt++] = cur + w }
+      }
+      val spanW = maxX - minX + 1
+      val spanH = maxY - minY + 1
+      val minSpan = min(spanW, spanH)
+      val maxAreaSmall = (total * 0.008).roundToInt().coerceAtLeast(16)
+      val isCleanableSmallOrCrease =
+        qt <= maxAreaSmall && (max(spanW, spanH) <= maxSpeckSpan || minSpan <= 3)
+      if (!isCleanableSmallOrCrease) {
+        skippedLarge++
+        continue
+      }
+
+      cleanedComponents++
+      val sampleR = max(4, min(8, ringR))
+      for (i in 0 until qt) {
+        val cur = queue[i]
+        val cx = cur % w
+        val cy = cur / w
+        var sumB = 0.0; var sumG = 0.0; var sumR = 0.0; var wSum = 0.0
+        val sy0 = max(0, cy - sampleR); val sy1 = min(h - 1, cy + sampleR)
+        val sx0 = max(0, cx - sampleR); val sx1 = min(w - 1, cx + sampleR)
+        for (ny in sy0..sy1) {
+          val nRow = ny * w
+          for (nx in sx0..sx1) {
+            val nIdx = nRow + nx
+            if (suspect[nIdx] || (handExcluded != null && handExcluded[nIdx])) continue
+            val d2 = ((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy)).toDouble().coerceAtLeast(1.0)
+            val wt = 1.0 / d2
+            val np = nIdx * 3
+            sumB += (origCopy[np].toInt() and 0xFF) * wt
+            sumG += (origCopy[np + 1].toInt() and 0xFF) * wt
+            sumR += (origCopy[np + 2].toInt() and 0xFF) * wt
+            wSum += wt
+          }
+        }
+        if (wSum > 0.0) {
+          val cp = cur * 3
+          flatBgr[cp] = (sumB / wSum).roundToInt().coerceIn(0, 255).toByte()
+          flatBgr[cp + 1] = (sumG / wSum).roundToInt().coerceIn(0, 255).toByte()
+          flatBgr[cp + 2] = (sumR / wSum).roundToInt().coerceIn(0, 255).toByte()
+          cleanedPixels++
+        }
+      }
+    }
+    return BlankDefectCleanReport(cleanedComponents, cleanedPixels, skippedLarge)
+  }
+
   /**
    * Pure-Kotlin multiply blend (`paper_illumination_map * new_ink_layer / 255`) combined with
-   * deterministic fixed-seed luminance-only paper grain (attenuated to 40% inside printed ink).
+   * optional real blank-card micro-texture show-through and deterministic fixed-seed luminance-only
+   * paper grain (attenuated to 40% inside printed ink).
    */
   internal fun multiplyBlendWithDeterministicGrain(
     inkLayerBgr: ByteArray,
@@ -801,10 +1007,13 @@ object BlankCardProcessor {
     height: Int,
     noiseSigma: Double,
     seed: Long = FIXED_GRAIN_SEED,
+    realBlankBgr: ByteArray? = null,
   ) {
     var rng = seed xor 0x6E3779B97F4A7C15L
     val inkScale = MagicPipelineConstants.GRAIN_INK_SCALE
     val sigmaF = noiseSigma.toFloat().coerceAtLeast(0f)
+    val hasRealTexture = realBlankBgr != null && realBlankBgr.size == inkLayerBgr.size
+    val showThroughFrac = MagicPipelineConstants.PAPER_GRAIN_SHOWTHROUGH_FRAC
     val total = width * height
 
     for (idx in 0 until total) {
@@ -830,6 +1039,18 @@ object BlankCardProcessor {
           else -> inkScale + (1.0f - inkScale) * ((minCh - 180) / 52f)
         }
 
+      // Extract bounded zero-mean high-frequency micro-texture from the real camera card surface
+      var realTexDelta = 0
+      if (hasRealTexture && realBlankBgr != null) {
+        val rb = realBlankBgr[p].toInt() and 0xFF
+        val rg = realBlankBgr[p + 1].toInt() and 0xFF
+        val rr = realBlankBgr[p + 2].toInt() and 0xFF
+        val realLuma = 0.299f * rr + 0.587f * rg + 0.114f * rb
+        val illumLuma = 0.299f * lr + 0.587f * lg + 0.114f * lb
+        val diff = (realLuma - illumLuma).coerceIn(-12f, 12f)
+        realTexDelta = (diff * showThroughFrac * inkFactor).roundToInt()
+      }
+
       rng = rng xor (rng shl 13)
       rng = rng xor (rng ushr 7)
       rng = rng xor (rng shl 17)
@@ -838,7 +1059,7 @@ object BlankCardProcessor {
       val u3 = (((rng ushr 32) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
       val u4 = (((rng ushr 48) and 0xFFFFL).toInt() - 32768) * (1f / 65536f)
       val gauss = ((u1 + u2 + u3 + u4) * 1.7320508f).coerceIn(-2.6f, 2.6f)
-      val dy = (gauss * sigmaF * inkFactor).roundToInt()
+      val dy = (gauss * sigmaF * inkFactor).roundToInt() + realTexDelta
 
       outPrintedBgr[p] = (mb + dy).coerceIn(0, 255).toByte()
       outPrintedBgr[p + 1] = (mg + dy).coerceIn(0, 255).toByte()
@@ -1439,6 +1660,7 @@ object BlankCardProcessor {
   private data class MultiCueDetectionResult(
     val ransacQuad: DetectedCardQuad?,
     val edgeConfidence: Float,
+    val maxEdgeCurvatureFrac: Float = 0f,
   )
 
   private fun refineCardQuadWithMultiCueRansac(
@@ -1547,6 +1769,7 @@ object BlankCardProcessor {
 
     var bestRansacQuad: DetectedCardQuad? = null
     var bestConfidence = 0f
+    var bestCurvature = 0f
 
     for (seed in seeds) {
       val fitResult = fitFourCardEdgesRansac(roiBgr, gray, multiEdge, seed, localGuide)
@@ -1556,6 +1779,7 @@ object BlankCardProcessor {
       if (fitResult.quad != null && validateQuadGeometryAgainstGuide(fitResult.quad, localGuide)) {
         bestRansacQuad = fitResult.quad
         bestConfidence = max(bestConfidence, fitResult.confidence)
+        bestCurvature = fitResult.maxEdgeCurvatureFrac
         break
       }
     }
@@ -1572,12 +1796,14 @@ object BlankCardProcessor {
     return MultiCueDetectionResult(
       ransacQuad = bestRansacQuad ?: coarseBest?.takeIf { validateQuadGeometryAgainstGuide(it, localGuide) },
       edgeConfidence = finalConfidence,
+      maxEdgeCurvatureFrac = bestCurvature,
     )
   }
 
   internal data class RansacEdgeFitOutcome(
     val quad: DetectedCardQuad?,
     val confidence: Float,
+    val maxEdgeCurvatureFrac: Float = 0f,
   )
 
   private fun fitFourCardEdgesRansac(
@@ -1635,6 +1861,9 @@ object BlankCardProcessor {
 
     val lines = arrayOfNulls<FittedLine2D>(4)
     val confs = FloatArray(4)
+    val allSamples = Array<List<EdgeSamplePoint>>(4) { emptyList() }
+    var cardShortSide = 200f
+    val stations = 32
 
     for (edgeIdx in 0 until 4) {
       val a = corners[edgeIdx]
@@ -1643,6 +1872,7 @@ object BlankCardProcessor {
       val edy = b.y - a.y
       val len = hypot(edx, edy)
       if (len < 30f) return RansacEdgeFitOutcome(null, 0f)
+      cardShortSide = if (edgeIdx == 0) len else min(cardShortSide, len)
 
       var nx = edy / len
       var ny = -edx / len
@@ -1665,10 +1895,10 @@ object BlankCardProcessor {
         return r >= b + 16 && cb in 74f..131f && cr in 132f..182f
       }
 
-      val samples = ArrayList<EdgeSamplePoint>(28)
+      val samples = ArrayList<EdgeSamplePoint>(stations)
       val scanScores = FloatArray(45) // s in -22..22
-      for (k in 0 until 28) {
-        val t = 0.14f + (0.72f * k / 27f)
+      for (k in 0 until stations) {
+        val t = 0.12f + (0.76f * k / (stations - 1))
         val bx = a.x + edx * t
         val by = a.y + edy * t
 
@@ -1718,14 +1948,15 @@ object BlankCardProcessor {
         }
       }
 
-      val fitted = fitLineRansac2D(samples, seed = 0x1234L + edgeIdx, inlierThresholdPx = 2.0f, totalStations = 28)
+      allSamples[edgeIdx] = samples
+      val fitted = fitLineRansac2D(samples, seed = 0x1234L + edgeIdx, inlierThresholdPx = 1.9f, totalStations = stations)
       lines[edgeIdx] = fitted
-      confs[edgeIdx] = fitted?.confidence ?: (samples.size / 28f * 0.4f)
+      confs[edgeIdx] = fitted?.confidence ?: (samples.size.toFloat() / stations * 0.4f)
     }
 
-    val validCount = lines.count { it != null && it.inlierCount >= 7 }
+    val validCount = lines.count { it != null && it.inlierCount >= 8 }
     if (validCount == 3) {
-      val weakIdx = lines.indexOfFirst { it == null || it.inlierCount < 7 }
+      val weakIdx = lines.indexOfFirst { it == null || it.inlierCount < 8 }
       val oppIdx = (weakIdx + 2) % 4
       val adjA = lines[(weakIdx + 1) % 4]
       val adjB = lines[(weakIdx + 3) % 4]
@@ -1744,25 +1975,37 @@ object BlankCardProcessor {
           val oppMidY = (p1.y + p2.y) * 0.5f
           val sign = if ((seedEdgeMidX - oppMidX) * opp.nx + (seedEdgeMidY - oppMidY) * opp.ny >= 0f) 1f else -1f
           val dNew = -(opp.nx * (oppMidX + sign * opp.nx * targetSpan) + opp.ny * (oppMidY + sign * opp.ny * targetSpan))
-          lines[weakIdx] = FittedLine2D(opp.nx, opp.ny, dNew, inlierCount = 7, totalSamples = 28)
+          lines[weakIdx] = FittedLine2D(opp.nx, opp.ny, dNew, inlierCount = 8, totalSamples = stations)
         }
+      }
+    }
+
+    var maxCurvatureFrac = 0f
+    for (edgeIdx in 0 until 4) {
+      val line = lines[edgeIdx] ?: continue
+      val pts = allSamples[edgeIdx]
+      if (pts.size >= 14 && cardShortSide > 30f) {
+        val devs = pts.map { abs(line.nx * it.x + line.ny * it.y + line.d) }.sorted()
+        val p90 = devs[(devs.size * 0.90f).toInt().coerceIn(0, devs.lastIndex)]
+        val devFrac = p90 / cardShortSide
+        if (devFrac > maxCurvatureFrac) maxCurvatureFrac = devFrac
       }
     }
 
     val avgConf = (confs[0] + confs[1] + confs[2] + confs[3]) * 0.25f
     val l0 = lines[0]; val l1 = lines[1]; val l2 = lines[2]; val l3 = lines[3]
     if (l0 == null || l1 == null || l2 == null || l3 == null) {
-      return RansacEdgeFitOutcome(null, avgConf)
+      return RansacEdgeFitOutcome(null, avgConf, maxCurvatureFrac)
     }
 
-    val tl = intersectLines2D(l3, l0) ?: return RansacEdgeFitOutcome(null, avgConf)
-    val tr = intersectLines2D(l0, l1) ?: return RansacEdgeFitOutcome(null, avgConf)
-    val br = intersectLines2D(l1, l2) ?: return RansacEdgeFitOutcome(null, avgConf)
-    val bl = intersectLines2D(l2, l3) ?: return RansacEdgeFitOutcome(null, avgConf)
+    val tl = intersectLines2D(l3, l0) ?: return RansacEdgeFitOutcome(null, avgConf, maxCurvatureFrac)
+    val tr = intersectLines2D(l0, l1) ?: return RansacEdgeFitOutcome(null, avgConf, maxCurvatureFrac)
+    val br = intersectLines2D(l1, l2) ?: return RansacEdgeFitOutcome(null, avgConf, maxCurvatureFrac)
+    val bl = intersectLines2D(l2, l3) ?: return RansacEdgeFitOutcome(null, avgConf, maxCurvatureFrac)
 
     val ordered = DetectedCardQuad.orderPortraitQuad(listOf(tl, tr, br, bl))
     val valid = validateQuadGeometryAgainstGuide(ordered, guideQuad)
-    return RansacEdgeFitOutcome(if (valid) ordered else null, avgConf)
+    return RansacEdgeFitOutcome(if (valid) ordered else null, avgConf, maxCurvatureFrac)
   }
 
   internal fun fitLineRansac2D(

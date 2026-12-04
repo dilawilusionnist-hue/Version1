@@ -113,14 +113,26 @@ class SecureInstagramTokenStore(
   fun updateVerifiedFacebookPage(
     pageId: String? = null,
     pageName: String,
+    resolvedPageAccessToken: String? = null,
   ): InstagramSettings {
     val current = readSettingsSync()
     val cleanPageId = pageId?.let(::sanitizeCredentialField).orEmpty()
+    val cleanResolvedToken = resolvedPageAccessToken?.let(::sanitizeInstagramToken).orEmpty()
     prefs.edit {
       if (cleanPageId.isNotBlank() && current.facebookPageId.isBlank()) {
         putString(KEY_FB_PAGE_ID, cleanPageId)
       }
+      if (cleanResolvedToken.isNotBlank() && cleanResolvedToken != current.facebookPageAccessToken) {
+        putString(KEY_FB_PAGE_ACCESS_TOKEN, cleanResolvedToken)
+      }
       putString(KEY_VERIFIED_FB_PAGE_NAME, pageName.trim())
+    }
+    return readSettingsSync().also { _settingsFlow.value = it }
+  }
+
+  fun clearVerifiedFacebookPage(): InstagramSettings {
+    prefs.edit {
+      putString(KEY_VERIFIED_FB_PAGE_NAME, "")
     }
     return readSettingsSync().also { _settingsFlow.value = it }
   }

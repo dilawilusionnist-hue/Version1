@@ -76,8 +76,8 @@ data class InstagramSettings(
     const val ONE_DAY_MS: Long = 24L * 60L * 60L * 1000L
     const val SEVEN_DAYS_MS: Long = 7L * ONE_DAY_MS
     const val SIXTY_DAYS_MS: Long = 60L * ONE_DAY_MS
-    const val DEFAULT_GRAPH_API_VERSION = "v26.0"
-    val SUPPORTED_GRAPH_API_VERSIONS = listOf("v26.0", "v25.0", "v22.0", "v21.0")
+    const val DEFAULT_GRAPH_API_VERSION = "v27.0"
+    val SUPPORTED_GRAPH_API_VERSIONS = listOf("v27.0", "v26.0", "v25.0", "v22.0", "v21.0")
   }
 }
 

@@ -228,6 +228,14 @@ class InstagramPublishWorker(
                   pageAccessToken = settings.facebookPageAccessToken,
                   imageUrl = secureUrl,
                   caption = effectiveCaption,
+                  graphApiVersion = settings.graphApiVersion,
+                  onResolvedPageToken = { resolvedName, resolvedTok ->
+                    tokenStore.updateVerifiedFacebookPage(
+                      pageId = settings.facebookPageId,
+                      pageName = resolvedName.ifBlank { settings.verifiedFacebookPageName.ifBlank { settings.facebookPageId } },
+                      resolvedPageAccessToken = resolvedTok,
+                    )
+                  },
                 )
               }
             } else {
@@ -311,6 +319,12 @@ class InstagramPublishWorker(
           fbSucceeded = false
           fbErrMsg = fbRes.message
           fbRawErr = fbRes.rawDetail
+          if (fbRes.code == InstagramErrorCode.TOKEN_EXPIRED ||
+            fbRes.code == InstagramErrorCode.INVALID_TOKEN ||
+            fbRes.code == InstagramErrorCode.MISSING_PERMISSIONS
+          ) {
+            tokenStore.clearVerifiedFacebookPage()
+          }
           fbAuthExpired =
             fbRes.code == InstagramErrorCode.TOKEN_EXPIRED ||
               fbRes.code == InstagramErrorCode.INVALID_TOKEN

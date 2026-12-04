@@ -97,7 +97,7 @@ class InstagramIntegrationTest {
       assertEquals("MEDIA_CREATOR", profile.accountType)
 
       val req = server.takeRequest()
-      assertEquals("/v26.0/me", req.requestUrl!!.encodedPath)
+      assertEquals("/v27.0/me", req.requestUrl!!.encodedPath)
       assertEquals("user_id,username", req.requestUrl!!.queryParameter("fields"))
       assertEquals("ig_long_lived_token+123", req.requestUrl!!.queryParameter("access_token"))
       assertTrue(
@@ -239,7 +239,7 @@ class InstagramIntegrationTest {
     }
 
   @Test
-  fun `feed and story publishing via v26 Graph API uploads, polls, publishes, and maps errors`(): Unit =
+  fun `feed and story publishing via v27 Graph API uploads, polls, publishes, and maps errors`(): Unit =
     runBlocking {
       val now = 1_700_000_000_000L
       val client = newClient { now }
@@ -286,7 +286,7 @@ class InstagramIntegrationTest {
         assertEquals("/v1_1/demo_cloud/image/upload", rUpload.requestUrl!!.encodedPath)
 
         val rCreateFeed = server.takeRequest()
-        assertEquals("/v26.0/17841400999/media", rCreateFeed.requestUrl!!.encodedPath)
+        assertEquals("/v27.0/17841400999/media", rCreateFeed.requestUrl!!.encodedPath)
         assertEquals("Bearer long_tok", rCreateFeed.getHeader("Authorization"))
         val feedBody = java.net.URLDecoder.decode(rCreateFeed.body.readUtf8(), "UTF-8")
         assertTrue(feedBody.contains("https://res.cloudinary.com"))
@@ -296,7 +296,7 @@ class InstagramIntegrationTest {
         server.takeRequest() // IN_PROGRESS
         server.takeRequest() // FINISHED
         val rPubFeed = server.takeRequest()
-        assertEquals("/v26.0/17841400999/media_publish", rPubFeed.requestUrl!!.encodedPath)
+        assertEquals("/v27.0/17841400999/media_publish", rPubFeed.requestUrl!!.encodedPath)
         assertEquals("Bearer long_tok", rPubFeed.getHeader("Authorization"))
         assertTrue(rPubFeed.body.readUtf8().contains("creation_feed_1"))
 
@@ -429,6 +429,33 @@ class InstagramIntegrationTest {
     val parsed = GuideContentRepository.parseStepsJson(json)
     assertEquals(2, parsed["tutorial_04.png"]?.size)
     assertEquals("Hint Bar", parsed["tutorial_04.png"]?.first()?.label)
+
+    // Verify ONLY IG (step 9) and FB (step 10) carry expanded interactive v27.0 setup fields
+    val igStep = GuideContentRepository.STEPS[8]
+    val fbStep = GuideContentRepository.STEPS[9]
+    assertTrue(igStep.body.en.contains("v27.0"))
+    assertTrue(igStep.body.ar.contains("v27.0"))
+    assertTrue(fbStep.body.en.contains("v27.0"))
+    assertTrue(fbStep.body.ar.contains("v27.0"))
+    assertFalse(fbStep.body.en.contains("Graph API v27.0") && igStep.body.en.contains("v26.0"))
+    assertNotNull(igStep.moreDetails)
+    assertNotNull(fbStep.moreDetails)
+    assertTrue(igStep.actionLinks.any { it.url.contains("developers.facebook.com") })
+    assertTrue(igStep.actionLinks.any { it.url.contains("cloudinary.com") })
+    assertTrue(igStep.actionLinks.any { it.url.contains("instagram.com") })
+    assertTrue(fbStep.copySnippets.any { it.value == "pages_show_list,pages_read_engagement,pages_manage_posts" })
+    assertTrue(igStep.copySnippets.any { it.value == "instagram_business_basic,instagram_business_content_publish" })
+    assertTrue(igStep.checklistItems.size >= 3 && fbStep.checklistItems.size >= 3)
+    assertTrue(GuideContentRepository.STEPS.subList(0, 8).all { it.checklistItems.isEmpty() && it.moreDetails == null })
+    assertTrue(GuideContentRepository.STEPS.subList(10, 12).all { it.checklistItems.isEmpty() && it.moreDetails == null })
+
+    runBlocking {
+      val repo = com.example.data.MagicRepository(context)
+      repo.setGuideChecklistItemCompleted("ig_token_v27", true)
+      assertTrue("ig_token_v27" in repo.guideCompletedChecklistIds.first())
+      repo.setGuideChecklistItemCompleted("ig_token_v27", false)
+      assertFalse("ig_token_v27" in repo.guideCompletedChecklistIds.first())
+    }
   }
 
   @Test
@@ -539,7 +566,7 @@ class InstagramIntegrationTest {
       assertEquals("The DW Magic Stage", page.name)
 
       val req = server.takeRequest()
-      assertEquals("/v26.0/99887766", req.requestUrl!!.encodedPath)
+      assertEquals("/v27.0/99887766", req.requestUrl!!.encodedPath)
       assertEquals("id,name", req.requestUrl!!.queryParameter("fields"))
       assertEquals("fb_secret_page_tok", req.requestUrl!!.queryParameter("access_token"))
 
@@ -608,13 +635,13 @@ class InstagramIntegrationTest {
                 path == "/v1_1/demo_cloud/image/upload" ->
                   MockResponse().setResponseCode(200)
                     .setBody("""{"secure_url":"https://res.cloudinary.com/demo/image/upload/v1/once.jpg"}""")
-                path == "/v26.0/me" ->
+                path == "/v27.0/me" ->
                   MockResponse().setResponseCode(200)
                     .setBody("""{"user_id":"178499999","username":"resolved_ig_user"}""")
-                path == "/v26.0/178499999/media" ->
+                path == "/v27.0/178499999/media" ->
                   MockResponse().setResponseCode(500)
                     .setBody("""{"error":{"message":"IG temporary failure","code":1}}""")
-                path == "/v26.0/55443322/photos" ->
+                path == "/v27.0/55443322/photos" ->
                   MockResponse().setResponseCode(200)
                     .setBody("""{"id":"987","post_id":"55443322_987"}""")
                 else -> MockResponse().setResponseCode(404)
@@ -736,5 +763,104 @@ class InstagramIntegrationTest {
         igServer.shutdown()
         fbServer.shutdown()
       }
+    }
+
+  @Test
+  fun `facebook EAA token verifies permissions, rejects missing pages_manage_posts, and exchanges User token for Page Access Token in v27`(): Unit =
+    runBlocking {
+      assertEquals("v27.0", InstagramSettings.DEFAULT_GRAPH_API_VERSION)
+      assertTrue(InstagramSettings.SUPPORTED_GRAPH_API_VERSIONS.contains("v27.0"))
+      assertEquals("v27.0", InstagramSettings.SUPPORTED_GRAPH_API_VERSIONS.first())
+
+      val client = newClient()
+      // 1. User token missing pages_manage_posts -> MISSING_PERMISSIONS naming pages_manage_posts
+      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"99887766","name":"DW Page"}"""))
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """{"data":[{"permission":"pages_show_list","status":"granted"},{"permission":"pages_read_engagement","status":"granted"}]}""",
+          ),
+      )
+      val missingRes =
+        client.testFacebookPageConnection(
+          pageId = "99887766",
+          pageAccessToken = "EAA_user_token_missing_perm_1234567890",
+        )
+      assertTrue(missingRes is InstagramApiResult.Failure)
+      val missingFail = missingRes as InstagramApiResult.Failure
+      assertEquals(InstagramErrorCode.MISSING_PERMISSIONS, missingFail.code)
+      assertTrue(missingFail.message.contains("pages_manage_posts"))
+      assertEquals("/v27.0/99887766", server.takeRequest().requestUrl!!.encodedPath)
+      assertEquals("/v27.0/me/permissions", server.takeRequest().requestUrl!!.encodedPath)
+
+      // 2. User token with all 3 permissions -> exchanges via /me/accounts for true Page Access Token
+      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"99887766","name":"DW Page"}"""))
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """{"data":[{"permission":"pages_show_list","status":"granted"},{"permission":"pages_read_engagement","status":"granted"},{"permission":"pages_manage_posts","status":"granted"}]}""",
+          ),
+      )
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """{"data":[{"id":"99887766","name":"DW Page Official","access_token":"EAA_EXCHANGED_PAGE_TOKEN_XYZ","tasks":["MANAGE","CREATE_CONTENT"]}]}""",
+          ),
+      )
+      val exchangedRes =
+        client.testFacebookPageConnection(
+          pageId = "99887766",
+          pageAccessToken = "EAA_user_token_all_perms_1234567890",
+          graphApiVersion = "v27.0",
+        )
+      assertTrue(exchangedRes is InstagramApiResult.Success)
+      val pageInfo = (exchangedRes as InstagramApiResult.Success).data
+      assertEquals("DW Page Official", pageInfo.name)
+      assertEquals("EAA_EXCHANGED_PAGE_TOKEN_XYZ", pageInfo.resolvedPageAccessToken)
+      server.takeRequest()
+      server.takeRequest()
+      assertEquals("/v27.0/me/accounts", server.takeRequest().requestUrl!!.encodedPath)
+
+      // 3. Publish with User token hitting #200 auto-resolves Page Access Token and retries once on v27.0
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(403)
+          .setBody("""{"error":{"message":"(#200) Requires pages_manage_posts permission","code":200}}"""),
+      )
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """{"data":[{"id":"99887766","name":"DW Page Official","access_token":"EAA_TRUE_PAGE_TOKEN_999"}]}""",
+          ),
+      )
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody("""{"id":"777","post_id":"99887766_777"}"""),
+      )
+      var callbackToken = ""
+      val pubRes =
+        client.publishPhotoToFacebookPageWithUrl(
+          pageId = "99887766",
+          pageAccessToken = "EAA_user_token_direct_publish",
+          imageUrl = "https://res.cloudinary.com/demo/image/upload/v1/card.jpg",
+          caption = "Reveal",
+          graphApiVersion = "v27.0",
+          onResolvedPageToken = { _, tok -> callbackToken = tok },
+        )
+      assertTrue(pubRes is InstagramApiResult.Success)
+      assertEquals("EAA_TRUE_PAGE_TOKEN_999", callbackToken)
+      assertEquals("99887766_777", (pubRes as InstagramApiResult.Success).data.postId)
+      val firstPost = server.takeRequest()
+      assertEquals("/v27.0/99887766/photos", firstPost.requestUrl!!.encodedPath)
+      val acctReq = server.takeRequest()
+      assertEquals("/v27.0/me/accounts", acctReq.requestUrl!!.encodedPath)
+      val retryPost = server.takeRequest()
+      assertEquals("/v27.0/99887766/photos", retryPost.requestUrl!!.encodedPath)
+      assertTrue(retryPost.body.readUtf8().contains("EAA_TRUE_PAGE_TOKEN_999"))
     }
 }

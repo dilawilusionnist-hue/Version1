@@ -1182,7 +1182,7 @@ fun OptionsScreen(
 
               Spacer(modifier = Modifier.height(10.dp))
 
-              // Graph API Version selector (defaults to v26.0, supports v21.0–v26.0)
+              // Graph API Version selector (defaults to v27.0, supports v21.0–v27.0)
               Text(
                 text = "Graph API Version",
                 style = MaterialTheme.typography.labelMedium,
@@ -1612,10 +1612,12 @@ fun OptionsScreen(
           ) {
             Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
               val isFbConfigured = instagramSettings.isFacebookConfigured
+              val isFbError = facebookTestResult is InstagramConnectionTestResult.Failure
               val isFbVerified =
-                instagramSettings.verifiedFacebookPageName.isNotBlank() && isFbConfigured
+                instagramSettings.verifiedFacebookPageName.isNotBlank() && isFbConfigured && !isFbError
               val green = Color(0xFF22C55E)
               val fbBlue = Color(0xFF3B82F6)
+              val amber = ChampagneGold
 
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1631,12 +1633,21 @@ fun OptionsScreen(
                 Surface(
                   shape = RoundedCornerShape(50),
                   color =
-                    if (isFbVerified || isFbConfigured) green.copy(alpha = 0.16f)
-                    else ObsidianCardElevated,
+                    when {
+                      isFbError -> CrimsonSuit.copy(alpha = 0.16f)
+                      isFbVerified -> green.copy(alpha = 0.16f)
+                      isFbConfigured -> amber.copy(alpha = 0.14f)
+                      else -> ObsidianCardElevated
+                    },
                   border =
                     BorderStroke(
                       1.dp,
-                      if (isFbVerified || isFbConfigured) green.copy(alpha = 0.7f) else ObsidianBorder,
+                      when {
+                        isFbError -> CrimsonSuit.copy(alpha = 0.7f)
+                        isFbVerified -> green.copy(alpha = 0.7f)
+                        isFbConfigured -> amber.copy(alpha = 0.6f)
+                        else -> ObsidianBorder
+                      },
                     ),
                   modifier = Modifier.testTag("options_facebook_status_chip"),
                 ) {
@@ -1646,30 +1657,43 @@ fun OptionsScreen(
                   ) {
                     Icon(
                       imageVector =
-                        if (isFbVerified || isFbConfigured) Icons.Rounded.CheckCircle else Icons.Rounded.Public,
+                        when {
+                          isFbError -> Icons.Rounded.WarningAmber
+                          isFbVerified -> Icons.Rounded.CheckCircle
+                          else -> Icons.Rounded.Public
+                        },
                       contentDescription = "Facebook Page configuration status",
-                      tint = if (isFbVerified || isFbConfigured) green else MutedText,
+                      tint =
+                        when {
+                          isFbError -> CrimsonSuit
+                          isFbVerified -> green
+                          isFbConfigured -> amber
+                          else -> MutedText
+                        },
                       modifier = Modifier.size(14.dp),
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
                       text =
                         when {
+                          isFbError -> "Permission / Token Error"
                           isFbVerified ->
                             stringResource(
                               R.string.facebook_chip_connected,
                               instagramSettings.verifiedFacebookPageName,
                             )
-                          isFbConfigured ->
-                            stringResource(
-                              R.string.facebook_chip_connected,
-                              instagramSettings.facebookPageId,
-                            )
+                          isFbConfigured -> "Saved · Tap Test"
                           else -> stringResource(R.string.facebook_chip_not_configured)
                         },
                       fontSize = 11.sp,
                       fontWeight = FontWeight.SemiBold,
-                      color = if (isFbVerified || isFbConfigured) green else MutedText,
+                      color =
+                        when {
+                          isFbError -> CrimsonSuit
+                          isFbVerified -> green
+                          isFbConfigured -> amber
+                          else -> MutedText
+                        },
                     )
                   }
                 }

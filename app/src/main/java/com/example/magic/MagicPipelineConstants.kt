@@ -91,7 +91,24 @@ object MagicPipelineConstants {
   const val GRAIN_INK_SCALE = 0.40f
   const val GRAIN_MAX_SIGMA = 4.2
   const val UNSHARP_AMOUNT = 0.0
-  const val INK_EDGE_SOFTNESS_SIGMA = 0.0
+  const val INK_EDGE_SOFTNESS_SIGMA = 0.65
+  const val PAPER_GRAIN_SHOWTHROUGH_FRAC = 0.45f
+
+  // Feature flags (No-Regression guard: toggleable for A/B verification)
+  const val ENABLE_BURST_SHARPNESS_SELECT = true
+  const val ENABLE_AE_AF_LOCK = true
+  const val ENABLE_GLARE_NONFLAT_HINTS = true
+  const val ENABLE_SPECK_INPAINTING = true
+  const val ENABLE_PAPER_TEXTURE_REMOVAL = true
+  const val ENABLE_REALISTIC_PRINT_FINISH = true
+
+  // Camera burst & blank-card defect thresholds
+  const val BURST_CAPTURE_COUNT = 3
+  const val BURST_CAPTURE_BUDGET_MS = 320L
+  const val GLARE_SATURATED_MAX_FRAC = 0.045
+  const val CREASE_SPECK_MAX_WIDTH_FRAC = 0.015
+  const val LARGE_STAIN_MAX_FRAC = 0.025
+  const val MAX_BORDER_CURVE_DEV_FRAC = 0.042f
 
   // Verification & hard performance targets
   const val SSIM_EVAL_W = 250

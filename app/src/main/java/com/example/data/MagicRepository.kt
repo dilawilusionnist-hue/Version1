@@ -22,6 +22,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.BlankCardProcessor
 import com.example.magic.MagicPipelineConstants
@@ -138,6 +139,9 @@ class MagicRepository(private val context: Context) {
   val guideLanguageCode: Flow<String?> =
     context.dataStore.data.map { prefs -> prefs[KEY_GUIDE_LANGUAGE] }
 
+  val guideCompletedChecklistIds: Flow<Set<String>> =
+    context.dataStore.data.map { prefs -> prefs[KEY_GUIDE_CHECKLIST_IDS] ?: emptySet() }
+
   init {
     refreshGallerySync()
   }
@@ -192,6 +196,16 @@ class MagicRepository(private val context: Context) {
   suspend fun setGuideLanguageCode(code: String) {
     val normalized = if (code.equals("ar", ignoreCase = true)) "ar" else "en"
     context.dataStore.edit { prefs -> prefs[KEY_GUIDE_LANGUAGE] = normalized }
+  }
+
+  suspend fun setGuideChecklistItemCompleted(itemId: String, completed: Boolean) {
+    val cleanId = itemId.trim()
+    if (cleanId.isEmpty()) return
+    context.dataStore.edit { prefs ->
+      val next = (prefs[KEY_GUIDE_CHECKLIST_IDS] ?: emptySet()).toMutableSet()
+      if (completed) next.add(cleanId) else next.remove(cleanId)
+      prefs[KEY_GUIDE_CHECKLIST_IDS] = next
+    }
   }
 
   suspend fun refreshGallery() = withContext(Dispatchers.IO) { refreshGallerySync() }
@@ -910,6 +924,7 @@ class MagicRepository(private val context: Context) {
     private val KEY_PROTECT_GUIDE_PASSCODE = booleanPreferencesKey("protect_guide_passcode")
     private val KEY_GUIDE_DONT_SHOW_AGAIN = booleanPreferencesKey("guide_dont_show_again")
     private val KEY_GUIDE_LANGUAGE = stringPreferencesKey("guide_language_code")
+    private val KEY_GUIDE_CHECKLIST_IDS = stringSetPreferencesKey("guide_completed_checklist_ids")
 
     internal fun buildExifOrientationMatrix(orientation: Int): Matrix? =
       when (orientation) {

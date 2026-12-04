@@ -226,6 +226,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = GuideLanguage.defaultForDevice(),
       )
 
+  val guideCompletedChecklistIds: StateFlow<Set<String>> =
+    repository.guideCompletedChecklistIds.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = emptySet(),
+    )
+
   val instagramSettings: StateFlow<InstagramSettings> = instagramTokenStore.settingsFlow
 
   private val _instagramTestResult =
@@ -362,6 +369,11 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setGuideLanguage(lang: GuideLanguage) {
     viewModelScope.launch { repository.setGuideLanguageCode(lang.code) }
+  }
+
+  fun toggleGuideChecklistItem(itemId: String) {
+    val nextCompleted = itemId !in guideCompletedChecklistIds.value
+    viewModelScope.launch { repository.setGuideChecklistItemCompleted(itemId, nextCompleted) }
   }
 
   fun openGuide(fromOptions: Boolean = false) {
@@ -562,18 +574,32 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     }
     _facebookTestResult.value = InstagramConnectionTestResult.Testing
     viewModelScope.launch {
-      when (val res = instagramApi.testFacebookPageConnection(pageId, token)) {
+      when (
+        val res =
+          instagramApi.testFacebookPageConnection(
+            pageId = pageId,
+            pageAccessToken = token,
+            graphApiVersion = saved.graphApiVersion,
+          )
+      ) {
         is InstagramApiResult.Success -> {
           val info = res.data
           instagramTokenStore.updateVerifiedFacebookPage(
             pageId = info.pageId,
             pageName = info.name,
+            resolvedPageAccessToken = info.resolvedPageAccessToken,
           )
           _facebookTestResult.value =
-            InstagramConnectionTestResult.Success("Connected (${info.name})")
+            InstagramConnectionTestResult.Success("Connected (${info.name} · ${saved.graphApiVersion})")
           _statusBanner.value = "Facebook Page connected: ${info.name}"
         }
         is InstagramApiResult.Failure -> {
+          if (res.code == com.example.instagram.InstagramErrorCode.INVALID_TOKEN ||
+            res.code == com.example.instagram.InstagramErrorCode.TOKEN_EXPIRED ||
+            res.code == com.example.instagram.InstagramErrorCode.MISSING_PERMISSIONS
+          ) {
+            instagramTokenStore.clearVerifiedFacebookPage()
+          }
           _facebookTestResult.value =
             InstagramConnectionTestResult.Failure(
               message = res.message,
@@ -727,10 +753,16 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       val verified = outcome.target
       if (verified == null) {
         payload.workingBitmap.recycle()
-        val resId =
-          if (outcome.lowEdgeConfidence) R.string.detection_failed_low_edge_confidence
-          else R.string.detection_failed_body
-        val msg = getApplication<Application>().getString(resId)
+        val msg =
+          if (!outcome.failureReason.isNullOrBlank()) {
+            val tip = outcome.failureTip?.takeIf { it.isNotBlank() }
+            if (tip != null) "${outcome.failureReason}\n$tip" else outcome.failureReason
+          } else {
+            val resId =
+              if (outcome.lowEdgeConfidence) R.string.detection_failed_low_edge_confidence
+              else R.string.detection_failed_body
+            getApplication<Application>().getString(resId)
+          }
         _destination.value = AppDestination.Performance(PerformanceStage.DetectionFailed(msg))
       } else {
         repository.savePendingCapture(payload.workingBitmap)

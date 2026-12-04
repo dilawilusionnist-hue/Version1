@@ -36,6 +36,9 @@ object LiveCardAnalyzer {
     NOT_ENOUGH_LIGHT("Not enough light", false),
     CARD_NOT_DETECTED("Card not detected", false),
     USE_DARKER_BACKGROUND("Use a darker background", false),
+    GLARE_DETECTED("Reduce glare / reflection", false),
+    CARD_NOT_FLAT("Keep card flat", false),
+    CARD_STAINED("Large mark or stain on card", false),
     TOO_BLURRY("Too blurry", false),
     MOVE_CLOSER("Move closer", false),
     MOVE_BACK("Move back", false),
@@ -285,6 +288,13 @@ object LiveCardAnalyzer {
       return LiveAnalysisResult(LiveHint.USE_DARKER_BACKGROUND)
     }
 
+    if (
+      MagicPipelineConstants.ENABLE_GLARE_NONFLAT_HINTS &&
+        edgeFit.maxEdgeCurvatureFrac > MagicPipelineConstants.MAX_BORDER_CURVE_DEV_FRAC
+    ) {
+      return LiveAnalysisResult(LiveHint.CARD_NOT_FLAT)
+    }
+
     val quad =
       DetectedCardQuad(
         topLeft = PointF2D(refinedLocal.topLeft.x + rx, refinedLocal.topLeft.y + ry),
@@ -381,8 +391,21 @@ object LiveCardAnalyzer {
       if (uniformity.meanWhiteLuma < MagicPipelineConstants.MIN_SCENE_LUMA) {
         return LiveAnalysisResult(LiveHint.NOT_ENOUGH_LIGHT)
       }
+      if (
+        MagicPipelineConstants.ENABLE_GLARE_NONFLAT_HINTS &&
+          uniformity.glareRatio >= MagicPipelineConstants.GLARE_SATURATED_MAX_FRAC
+      ) {
+        return LiveAnalysisResult(LiveHint.GLARE_DETECTED)
+      }
       if (!uniformity.isBlankWhiteCard) {
-        return LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
+        val hint =
+          when (uniformity.failingStage) {
+            "glare_hotspot" -> LiveHint.GLARE_DETECTED
+            "large_stain" -> LiveHint.CARD_STAINED
+            "low_light" -> LiveHint.NOT_ENOUGH_LIGHT
+            else -> LiveHint.CARD_NOT_DETECTED
+          }
+        return LiveAnalysisResult(hint)
       }
 
       val invW = 1f / imgW.toFloat()
@@ -406,12 +429,19 @@ object LiveCardAnalyzer {
     val lumaStd: Double,
     val inkRatio: Double,
     val medianChromaSpread: Double,
+    val glareRatio: Double = 0.0,
+    val smallSpeckCount: Int = 0,
+    val largeDefectRatio: Double = 0.0,
+    val failureReason: String? = null,
+    val failureTip: String? = null,
+    val failingStage: String? = null,
   )
 
   /**
    * Pure-Kotlin evaluator verifying a warped flat card image is a BLANK WHITE-FACE card
    * (neutral cardstock color, sufficient white luminance, and uniform low interior texture with
-   * no printed indices/pips/artwork). Allows small edge finger occlusion along bottom/side borders.
+   * no printed indices/pips/artwork). Distinguishes recoverable small specks/creases (<1.5% width)
+   * from uncorrectable printed faces, large stains, or strong specular glare.
    */
   internal fun evaluateBlankWhiteFaceBgr(
     flatBgr: ByteArray,
@@ -425,15 +455,25 @@ object LiveCardAnalyzer {
     val y0 = (fh * 0.08f).roundToInt().coerceIn(2, fh - 4)
     val y1 = (fh * 0.82f).roundToInt().coerceIn(y0 + 2, fh - 2)
 
-    val count = (x1 - x0) * (y1 - y0)
+    val boxW = x1 - x0
+    val boxH = y1 - y0
+    val count = boxW * boxH
     if (count < 24) {
-      return BlankCardUniformityResult(false, 0.0, 99.0, 1.0, 99.0)
+      return BlankCardUniformityResult(
+        isBlankWhiteCard = false,
+        meanWhiteLuma = 0.0,
+        lumaStd = 99.0,
+        inkRatio = 1.0,
+        medianChromaSpread = 99.0,
+        failureReason = "Blank white card not detected",
+        failureTip = "Center the blank card inside the frame and retake",
+        failingStage = "card_roi_too_small",
+      )
     }
 
     val lumas = DoubleArray(count)
     val spreads = DoubleArray(count)
     var idx = 0
-    var lumaSum = 0.0
     for (y in y0 until y1) {
       val row = y * fw
       for (x in x0 until x1) {
@@ -445,7 +485,6 @@ object LiveCardAnalyzer {
         val spread = (max(r, max(g, b)) - min(r, min(g, b))).toDouble()
         lumas[idx] = luma
         spreads[idx] = spread
-        lumaSum += luma
         idx++
       }
     }
@@ -457,6 +496,8 @@ object LiveCardAnalyzer {
 
     var varSum = 0.0
     var nonBlankInkCount = 0
+    var glareCount = 0
+    val isDefect = BooleanArray(count)
     for (i in 0 until count) {
       val d = lumas[i] - medianLuma
       varSum += d * d
@@ -464,17 +505,92 @@ object LiveCardAnalyzer {
       val isColoredInk = spreads[i] > medianSpread + 28.0 && spreads[i] > 38.0
       if (isDarkInk || isColoredInk) {
         nonBlankInkCount++
+        isDefect[i] = true
+      }
+      // Localized specular glare hotspot: blown-out near-255 peak distinctly hotter than surrounding paper
+      if (lumas[i] >= 250.0 && medianLuma <= 240.0 && (lumas[i] - medianLuma) >= 12.0 && spreads[i] <= 8.0) {
+        glareCount++
       }
     }
     val lumaStd = sqrt(varSum / count)
     val inkRatio = nonBlankInkCount.toDouble() / count.toDouble()
+    val glareRatio = glareCount.toDouble() / count.toDouble()
 
-    // Also inspect outer corners (top-left & center band) specifically so corner indices fail immediately
-    val isBlank =
-      medianLuma >= minWhiteLuma &&
-        medianSpread <= MagicPipelineConstants.BLANK_CARD_MAX_CHROMA_SPREAD &&
-        lumaStd <= MagicPipelineConstants.BLANK_CARD_MAX_LUMA_STD &&
-        inkRatio <= MagicPipelineConstants.BLANK_CARD_MAX_INK_RATIO
+    // Measure connected-component size of dark/stained pixels to tell small specks apart from large stains
+    var smallSpeckCount = 0
+    var maxClusterPx = 0
+    var largeClusterPx = 0
+    val maxSpeckDim = (fw * MagicPipelineConstants.CREASE_SPECK_MAX_WIDTH_FRAC).roundToInt().coerceAtLeast(3)
+    val visited = BooleanArray(count)
+    val q = IntArray(count)
+    for (i in 0 until count) {
+      if (!isDefect[i] || visited[i]) continue
+      var qh = 0
+      var qt = 0
+      q[qt++] = i
+      visited[i] = true
+      var cMinX = i % boxW
+      var cMaxX = cMinX
+      var cMinY = i / boxW
+      var cMaxY = cMinY
+      while (qh < qt) {
+        val cur = q[qh++]
+        val cx = cur % boxW
+        val cy = cur / boxW
+        if (cx < cMinX) cMinX = cx
+        if (cx > cMaxX) cMaxX = cx
+        if (cy < cMinY) cMinY = cy
+        if (cy > cMaxY) cMaxY = cy
+        if (cx > 0 && isDefect[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; q[qt++] = cur - 1 }
+        if (cx + 1 < boxW && isDefect[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; q[qt++] = cur + 1 }
+        if (cy > 0 && isDefect[cur - boxW] && !visited[cur - boxW]) { visited[cur - boxW] = true; q[qt++] = cur - boxW }
+        if (cy + 1 < boxH && isDefect[cur + boxW] && !visited[cur + boxW]) { visited[cur + boxW] = true; q[qt++] = cur + boxW }
+      }
+      val cw = cMaxX - cMinX + 1
+      val ch = cMaxY - cMinY + 1
+      if (qt > maxClusterPx) maxClusterPx = qt
+      if (cw <= maxSpeckDim && ch <= maxSpeckDim) {
+        smallSpeckCount++
+      } else if (qt.toDouble() / count.toDouble() >= 0.018 && cw > maxSpeckDim * 2 && ch > maxSpeckDim * 2) {
+        largeClusterPx += qt
+      }
+    }
+    val largeDefectRatio = max(largeClusterPx, maxClusterPx).toDouble() / count.toDouble()
+
+    var failingStage: String? = null
+    var failureReason: String? = null
+    var failureTip: String? = null
+    when {
+      medianLuma < MagicPipelineConstants.MIN_SCENE_LUMA -> {
+        failingStage = "low_light"
+        failureReason = "Photo too dark"
+        failureTip = "Move to brighter lighting and retake"
+      }
+      medianLuma < minWhiteLuma || medianSpread > MagicPipelineConstants.BLANK_CARD_MAX_CHROMA_SPREAD -> {
+        failingStage = "non_white_card"
+        failureReason = "Blank white card not detected"
+        failureTip = "Hold a clean blank white card centered in the guide and retake"
+      }
+      glareRatio >= MagicPipelineConstants.GLARE_SATURATED_MAX_FRAC -> {
+        failingStage = "glare_hotspot"
+        failureReason = "Strong glare or reflection on card"
+        failureTip = "Tilt the card slightly away from overhead lights and retake"
+      }
+      largeDefectRatio >= MagicPipelineConstants.LARGE_STAIN_MAX_FRAC && inkRatio > MagicPipelineConstants.BLANK_CARD_MAX_INK_RATIO -> {
+        failingStage = "large_stain"
+        failureReason = if (inkRatio > 0.07) "Card face is printed (not blank)" else "Large stain or mark on blank card"
+        failureTip =
+          if (inkRatio > 0.07) "Use a blank white-face card instead of a printed card"
+          else "Wipe the card clean or use an unmarked blank card and retake"
+      }
+      inkRatio > MagicPipelineConstants.BLANK_CARD_MAX_INK_RATIO || lumaStd > MagicPipelineConstants.BLANK_CARD_MAX_LUMA_STD -> {
+        failingStage = "printed_or_textured_face"
+        failureReason = "Printed or marked card detected"
+        failureTip = "Use a clean blank white-face card with no markings and retake"
+      }
+    }
+
+    val isBlank = failingStage == null
 
     return BlankCardUniformityResult(
       isBlankWhiteCard = isBlank,
@@ -482,12 +598,19 @@ object LiveCardAnalyzer {
       lumaStd = lumaStd,
       inkRatio = inkRatio,
       medianChromaSpread = medianSpread,
+      glareRatio = glareRatio,
+      smallSpeckCount = smallSpeckCount,
+      largeDefectRatio = largeDefectRatio,
+      failureReason = failureReason,
+      failureTip = failureTip,
+      failingStage = failingStage,
     )
   }
 
   private data class PreviewEdgeFitResult(
     val quad: DetectedCardQuad?,
     val edgeSupport: Float,
+    val maxEdgeCurvatureFrac: Float = 0f,
   )
 
   private fun fitFourEdgesLineIntersectionPreview(
@@ -537,6 +660,8 @@ object LiveCardAnalyzer {
     val qCy = corners.map { it.y }.average().toFloat()
     val lines = arrayOfNulls<BlankCardProcessor.FittedLine2D>(4)
     val confs = FloatArray(4)
+    val allEdgeSamples = Array<List<BlankCardProcessor.EdgeSamplePoint>>(4) { emptyList() }
+    var cardShortSide = 120f
 
     for (edgeIdx in 0 until 4) {
       val a = corners[edgeIdx]
@@ -545,6 +670,7 @@ object LiveCardAnalyzer {
       val edy = b.y - a.y
       val len = hypot(edx, edy)
       if (len < 20f) return PreviewEdgeFitResult(null, 0f)
+      if (edgeIdx == 0) cardShortSide = len else cardShortSide = min(cardShortSide, len)
       var nx = edy / len
       var ny = -edx / len
       val midX = (a.x + b.x) * 0.5f
@@ -582,22 +708,35 @@ object LiveCardAnalyzer {
           samples.add(BlankCardProcessor.EdgeSamplePoint(bx + nx * bestS, by + ny * bestS, (bestScore / 18f).coerceIn(0.5f, 3f)))
         }
       }
+      allEdgeSamples[edgeIdx] = samples
       val fitted = BlankCardProcessor.fitLineRansac2D(samples, seed = 0x51L + edgeIdx, inlierThresholdPx = 1.8f, iterations = 28, totalStations = 18)
       lines[edgeIdx] = fitted
       confs[edgeIdx] = fitted?.confidence ?: (samples.size / 18f * 0.4f)
     }
 
     val avgSupport = (confs[0] + confs[1] + confs[2] + confs[3]) * 0.25f
+    var maxCurvatureFrac = 0f
+    for (edgeIdx in 0 until 4) {
+      val line = lines[edgeIdx] ?: continue
+      val pts = allEdgeSamples[edgeIdx]
+      if (pts.size >= 10 && cardShortSide > 20f) {
+        val devs = pts.map { abs(line.nx * it.x + line.ny * it.y + line.d) }.sorted()
+        val p90Dev = devs[(devs.size * 0.90f).toInt().coerceIn(0, devs.lastIndex)]
+        val devFrac = p90Dev / cardShortSide
+        if (devFrac > maxCurvatureFrac) maxCurvatureFrac = devFrac
+      }
+    }
+
     val l0 = lines[0]; val l1 = lines[1]; val l2 = lines[2]; val l3 = lines[3]
     if (l0 == null || l1 == null || l2 == null || l3 == null) {
-      return PreviewEdgeFitResult(null, avgSupport)
+      return PreviewEdgeFitResult(null, avgSupport, maxCurvatureFrac)
     }
-    val tl = BlankCardProcessor.intersectLines2D(l3, l0) ?: return PreviewEdgeFitResult(null, avgSupport)
-    val tr = BlankCardProcessor.intersectLines2D(l0, l1) ?: return PreviewEdgeFitResult(null, avgSupport)
-    val br = BlankCardProcessor.intersectLines2D(l1, l2) ?: return PreviewEdgeFitResult(null, avgSupport)
-    val bl = BlankCardProcessor.intersectLines2D(l2, l3) ?: return PreviewEdgeFitResult(null, avgSupport)
+    val tl = BlankCardProcessor.intersectLines2D(l3, l0) ?: return PreviewEdgeFitResult(null, avgSupport, maxCurvatureFrac)
+    val tr = BlankCardProcessor.intersectLines2D(l0, l1) ?: return PreviewEdgeFitResult(null, avgSupport, maxCurvatureFrac)
+    val br = BlankCardProcessor.intersectLines2D(l1, l2) ?: return PreviewEdgeFitResult(null, avgSupport, maxCurvatureFrac)
+    val bl = BlankCardProcessor.intersectLines2D(l2, l3) ?: return PreviewEdgeFitResult(null, avgSupport, maxCurvatureFrac)
     val ordered = DetectedCardQuad.orderPortraitQuad(listOf(tl, tr, br, bl))
-    return PreviewEdgeFitResult(ordered, avgSupport)
+    return PreviewEdgeFitResult(ordered, avgSupport, maxCurvatureFrac)
   }
 
   private fun measurePreviewEdgeSharpness(
