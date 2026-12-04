@@ -155,6 +155,7 @@ private fun ArcanaAppRoot(
   val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
   val assetValidationSummary by viewModel.assetValidationSummary.collectAsStateWithLifecycle()
   val all52State by viewModel.all52TestState.collectAsStateWithLifecycle()
+  val detectionMode by viewModel.detectionMode.collectAsStateWithLifecycle()
 
   val cameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -345,6 +346,8 @@ private fun ArcanaAppRoot(
           facebookPublishState = facebookPublishState,
           galleryPhotos = galleryPhotos,
           autoCaptureEnabled = autoCaptureEnabled,
+          detectionMode = detectionMode,
+          onDetectionModeChanged = { mode -> viewModel.setDetectionMode(mode) },
           pinDigits = pinDigits,
           wrongPinShakeTrigger = wrongPinShakeTrigger,
           showWrongPinText = showWrongPinText,
@@ -425,6 +428,8 @@ private fun PerformanceFlowHost(
   facebookPublishState: FacebookPublishState,
   galleryPhotos: List<GalleryPhoto>,
   autoCaptureEnabled: Boolean,
+  detectionMode: com.example.magic.DetectionMode,
+  onDetectionModeChanged: (com.example.magic.DetectionMode) -> Unit,
   pinDigits: String,
   wrongPinShakeTrigger: Int,
   showWrongPinText: Boolean,
@@ -451,6 +456,8 @@ private fun PerformanceFlowHost(
       is PerformanceStage.Camera -> {
         CameraScreen(
           autoCaptureEnabled = autoCaptureEnabled,
+          detectionMode = detectionMode,
+          onDetectionModeChanged = onDetectionModeChanged,
           onPhotoCaptured = onPhotoCaptured,
           onBack = onBackToHome,
         )

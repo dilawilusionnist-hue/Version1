@@ -110,6 +110,7 @@ object BlankCardProcessor {
     val failureReason: String? = null,
     val failureTip: String? = null,
     val failingStage: String? = null,
+    val softAdvisory: String? = null,
   )
 
   data class PrintedCardOutput(
@@ -138,13 +139,15 @@ object BlankCardProcessor {
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad? = null,
+    mode: DetectionMode = DetectionMode.CLASSIC,
   ): VerifiedBlankCardTarget? =
-    locateAndVerifyDetailed(source, guideQuad, previewQuad).target
+    locateAndVerifyDetailed(source, guideQuad, previewQuad, mode).target
 
   fun locateAndVerifyDetailed(
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad? = null,
+    mode: DetectionMode = DetectionMode.CLASSIC,
   ): LocateOutcome {
     val t0Ns = System.nanoTime()
     if (source.width < 64 || source.height < 64) return LocateOutcome()
@@ -154,6 +157,7 @@ object BlankCardProcessor {
       source = source,
       guideQuad = guideQuad,
       previewQuad = previewQuad,
+      mode = mode,
       t0Ns = t0Ns,
     )
   }
@@ -162,6 +166,7 @@ object BlankCardProcessor {
     source: Bitmap,
     guideQuad: DetectedCardQuad,
     previewQuad: DetectedCardQuad?,
+    mode: DetectionMode,
     t0Ns: Long,
   ): LocateOutcome {
     val roiBounds = computeRoiBounds(source.width, source.height, guideQuad)
@@ -190,30 +195,35 @@ object BlankCardProcessor {
 
       var lastUniformity: LiveCardAnalyzer.BlankCardUniformityResult? = null
       for ((candLocal, isRefined) in candidates) {
-        if (!validateQuadGeometryAgainstGuide(candLocal, localGuide)) continue
-        if (!isRefined && localPreview == null && detection.edgeConfidence < MagicPipelineConstants.LOW_CONFIDENCE_EDGE_THRESHOLD) {
+        if (!validateQuadGeometryAgainstGuide(candLocal, localGuide, mode)) continue
+        if (!isRefined && localPreview == null && detection.edgeConfidence < MagicPipelineConstants.CLASSIC_LOW_CONFIDENCE_EDGE_THRESHOLD) {
           continue
         }
         val warped = warpRoiToFlat(roiBgr, candLocal, vw, vh)
         try {
           val flatBytes = ByteArray(vw * vh * 3)
           warped.get(0, 0, flatBytes)
-          val blankCheck = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(flatBytes, vw, vh)
+          val blankCheck =
+            LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(
+              flatBgr = flatBytes,
+              fw = vw,
+              fh = vh,
+              minWhiteLuma = MagicPipelineConstants.CLASSIC_MIN_CARD_WHITE_LUMA,
+              mode = mode,
+            )
           lastUniformity = blankCheck
           if (blankCheck.isBlankWhiteCard) {
-            if (
-              MagicPipelineConstants.ENABLE_GLARE_NONFLAT_HINTS &&
-                detection.maxEdgeCurvatureFrac > MagicPipelineConstants.MAX_BORDER_CURVE_DEV_FRAC
-            ) {
-              Log.w(TAG, "Blank card rejected stage=non_flat_card curveFrac=${detection.maxEdgeCurvatureFrac}")
-              return LocateOutcome(
-                target = null,
-                lowEdgeConfidence = false,
-                failureReason = "Card appears bent or curved",
-                failureTip = "Hold the blank card flat inside the frame and retake",
-                failingStage = "non_flat_card",
-              )
-            }
+            val softAdvisory =
+              if (mode == DetectionMode.ENHANCED) {
+                when {
+                  detection.maxEdgeCurvatureFrac > MagicPipelineConstants.MAX_BORDER_CURVE_DEV_FRAC -> "Card slightly curved"
+                  blankCheck.softWarningStage == "glare_hotspot" -> "Glare noticed"
+                  blankCheck.softWarningStage == "large_stain" -> "Minor mark noticed"
+                  else -> null
+                }
+              } else {
+                null
+              }
             val globalQuad = toGlobalNormalizedQuad(candLocal, roiBounds, source.width, source.height)
             val detectMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(1L)
             return LocateOutcome(
@@ -224,6 +234,7 @@ object BlankCardProcessor {
                 edgeConfidence = detection.edgeConfidence,
               ),
               lowEdgeConfidence = false,
+              softAdvisory = softAdvisory,
             )
           }
         } finally {
@@ -231,13 +242,19 @@ object BlankCardProcessor {
         }
       }
 
-      if (detection.edgeConfidence < MagicPipelineConstants.LOW_CONFIDENCE_EDGE_THRESHOLD) {
+      if (detection.edgeConfidence < MagicPipelineConstants.CLASSIC_LOW_CONFIDENCE_EDGE_THRESHOLD) {
         val guideWarp = warpRoiToFlat(roiBgr, localPreview ?: localGuide, vw, vh)
         val guideUniformity =
           try {
             val bytes = ByteArray(vw * vh * 3)
             guideWarp.get(0, 0, bytes)
-            LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(bytes, vw, vh)
+            LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(
+              flatBgr = bytes,
+              fw = vw,
+              fh = vh,
+              minWhiteLuma = MagicPipelineConstants.CLASSIC_MIN_CARD_WHITE_LUMA,
+              mode = mode,
+            )
           } finally {
             guideWarp.release()
           }
@@ -1713,6 +1730,29 @@ object BlankCardProcessor {
     var coarseBest: DetectedCardQuad? = null
     var bestScore = -1e9
 
+    fun considerCaptureCandidatePts(pts: Array<Point>, area: Double) {
+      val intMat = MatOfPoint(*pts)
+      val convex = Imgproc.isContourConvex(intMat)
+      intMat.release()
+      if (!convex) return
+      val ordered = DetectedCardQuad.orderPortraitQuad(pts.map { PointF2D(it.x.toFloat(), it.y.toFloat()) })
+      if (!validateQuadGeometryAgainstGuide(ordered, localGuide)) return
+      val avgW = (hypot(ordered.topRight.x - ordered.topLeft.x, ordered.topRight.y - ordered.topLeft.y) +
+        hypot(ordered.bottomRight.x - ordered.bottomLeft.x, ordered.bottomRight.y - ordered.bottomLeft.y)) * 0.5f
+      val avgH = (hypot(ordered.bottomLeft.x - ordered.topLeft.x, ordered.bottomLeft.y - ordered.topLeft.y) +
+        hypot(ordered.bottomRight.x - ordered.topRight.x, ordered.bottomRight.y - ordered.topRight.y)) * 0.5f
+      val ratio = avgW / avgH.coerceAtLeast(1f)
+      val qCx = (ordered.topLeft.x + ordered.topRight.x + ordered.bottomRight.x + ordered.bottomLeft.x) * 0.25f
+      val qCy = (ordered.topLeft.y + ordered.topRight.y + ordered.bottomRight.y + ordered.bottomLeft.y) * 0.25f
+      val dist = hypot(qCx - gCx, qCy - gCy)
+      val score = 10.0 - abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO) * 4.0 -
+        abs(area - gArea) / gArea - (dist / max(gW, gH)) * 3.0
+      if (score > bestScore) {
+        bestScore = score
+        coarseBest = ordered
+      }
+    }
+
     for (binMat in listOf(edgeClosed, otsu)) {
       val contours = ArrayList<MatOfPoint>()
       val hierarchy = Mat()
@@ -1721,44 +1761,49 @@ object BlankCardProcessor {
 
       for (cnt in contours) {
         val area = Imgproc.contourArea(cnt)
-        if (area < gArea * 0.70 || area > gArea * 1.45) {
+        if (area < gArea * 0.50 || area > gArea * 1.65) {
           cnt.release()
           continue
         }
-        val cnt2f = MatOfPoint2f(*cnt.toArray())
-        cnt.release()
+        val rawArr = cnt.toArray()
+        val cnt2f = MatOfPoint2f(*rawArr)
         val peri = Imgproc.arcLength(cnt2f, true)
-        for (eps in doubleArrayOf(0.018, 0.030)) {
+        var foundDirect = false
+        for (eps in doubleArrayOf(0.018, 0.030, 0.045)) {
           val approx = MatOfPoint2f()
           Imgproc.approxPolyDP(cnt2f, approx, eps * peri, true)
           if (approx.total() == 4L) {
-            val pts = approx.toArray()
-            val intMat = MatOfPoint(*pts)
-            val convex = Imgproc.isContourConvex(intMat)
-            intMat.release()
-            if (convex) {
-              val ordered = DetectedCardQuad.orderPortraitQuad(pts.map { PointF2D(it.x.toFloat(), it.y.toFloat()) })
-              if (validateQuadGeometryAgainstGuide(ordered, localGuide)) {
-                val avgW = (hypot(ordered.topRight.x - ordered.topLeft.x, ordered.topRight.y - ordered.topLeft.y) +
-                  hypot(ordered.bottomRight.x - ordered.bottomLeft.x, ordered.bottomRight.y - ordered.bottomLeft.y)) * 0.5f
-                val avgH = (hypot(ordered.bottomLeft.x - ordered.topLeft.x, ordered.bottomLeft.y - ordered.topLeft.y) +
-                  hypot(ordered.bottomRight.x - ordered.topRight.x, ordered.bottomRight.y - ordered.topRight.y)) * 0.5f
-                val ratio = avgW / avgH.coerceAtLeast(1f)
-                val qCx = (ordered.topLeft.x + ordered.topRight.x + ordered.bottomRight.x + ordered.bottomLeft.x) * 0.25f
-                val qCy = (ordered.topLeft.y + ordered.topRight.y + ordered.bottomRight.y + ordered.bottomLeft.y) * 0.25f
-                val dist = hypot(qCx - gCx, qCy - gCy)
-                val score = 10.0 - abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO) * 4.0 -
-                  abs(area - gArea) / gArea - (dist / max(gW, gH)) * 3.0
-                if (score > bestScore) {
-                  bestScore = score
-                  coarseBest = ordered
-                }
-              }
-            }
+            considerCaptureCandidatePts(approx.toArray(), area)
+            foundDirect = true
           }
           approx.release()
         }
         cnt2f.release()
+
+        if (!foundDirect && rawArr.size >= 4) {
+          val hullIndices = org.opencv.core.MatOfInt()
+          Imgproc.convexHull(cnt, hullIndices)
+          val idxArr = hullIndices.toArray()
+          hullIndices.release()
+          if (idxArr.size >= 4) {
+            val hullPts = Array(idxArr.size) { i -> rawArr[idxArr[i]] }
+            val hull2f = MatOfPoint2f(*hullPts)
+            val hullPeri = Imgproc.arcLength(hull2f, true)
+            val hullArea = Imgproc.contourArea(hull2f)
+            if (hullArea in (gArea * 0.50)..(gArea * 1.65)) {
+              for (eps in doubleArrayOf(0.020, 0.035)) {
+                val approx = MatOfPoint2f()
+                Imgproc.approxPolyDP(hull2f, approx, eps * hullPeri, true)
+                if (approx.total() == 4L) {
+                  considerCaptureCandidatePts(approx.toArray(), hullArea)
+                }
+                approx.release()
+              }
+            }
+            hull2f.release()
+          }
+        }
+        cnt.release()
       }
     }
 
@@ -1925,7 +1970,7 @@ object BlankCardProcessor {
           val lumaStep = abs(gIn - gOut).toFloat()
           val bevelValley = max(0, min(gIn, gFarOut) - gCenter).toFloat()
           val cannyBonus = if (hasCannyAt(gx, gy)) 8f else 0f
-          val interiorBias = if (gIn >= 95) 1.0f else 0.45f
+          val interiorBias = if (gIn >= 72) 1.0f else 0.55f
           val score = (max(lumaStep, colorStep * 1.35f) + bevelValley * 1.15f + cannyBonus) * interiorBias
           scanScores[idx] = score
           if (score > bestScore) {
@@ -1933,7 +1978,7 @@ object BlankCardProcessor {
             bestIdx = idx
           }
         }
-        if (bestScore >= 11f) {
+        if (bestScore >= 9.5f) {
           var subS = (bestIdx - 22).toFloat()
           if (bestIdx in 1..43) {
             val sPrev = scanScores[bestIdx - 1]
@@ -1949,7 +1994,7 @@ object BlankCardProcessor {
       }
 
       allSamples[edgeIdx] = samples
-      val fitted = fitLineRansac2D(samples, seed = 0x1234L + edgeIdx, inlierThresholdPx = 1.9f, totalStations = stations)
+      val fitted = fitLineRansac2D(samples, seed = 0x1234L + edgeIdx, inlierThresholdPx = 2.0f, totalStations = stations)
       lines[edgeIdx] = fitted
       confs[edgeIdx] = fitted?.confidence ?: (samples.size.toFloat() / stations * 0.4f)
     }
@@ -1976,6 +2021,7 @@ object BlankCardProcessor {
           val sign = if ((seedEdgeMidX - oppMidX) * opp.nx + (seedEdgeMidY - oppMidY) * opp.ny >= 0f) 1f else -1f
           val dNew = -(opp.nx * (oppMidX + sign * opp.nx * targetSpan) + opp.ny * (oppMidY + sign * opp.ny * targetSpan))
           lines[weakIdx] = FittedLine2D(opp.nx, opp.ny, dNew, inlierCount = 8, totalSamples = stations)
+          confs[weakIdx] = ((confs[oppIdx] + confs[(weakIdx + 1) % 4] + confs[(weakIdx + 3) % 4]) / 3f) * 0.85f
         }
       }
     }
@@ -2104,7 +2150,10 @@ object BlankCardProcessor {
   internal fun validateQuadGeometryAgainstGuide(
     quad: DetectedCardQuad,
     guide: DetectedCardQuad,
+    mode: DetectionMode = DetectionMode.CLASSIC,
   ): Boolean {
+    @Suppress("UNUSED_VARIABLE")
+    val unusedMode = mode
     val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
     var sign = 0
     for (i in 0 until 4) {
@@ -2127,17 +2176,23 @@ object BlankCardProcessor {
       if (l1 < 20f || l2 < 20f) return false
       val cosA = ((v1x * v2x + v1y * v2y) / (l1 * l2)).coerceIn(-1f, 1f)
       val deg = Math.toDegrees(acos(cosA.toDouble())).toFloat()
-      if (deg < MagicPipelineConstants.MIN_CORNER_ANGLE_DEG || deg > MagicPipelineConstants.MAX_CORNER_ANGLE_DEG) {
+      if (deg < MagicPipelineConstants.CLASSIC_MIN_CORNER_ANGLE_DEG || deg > MagicPipelineConstants.CLASSIC_MAX_CORNER_ANGLE_DEG) {
         return false
       }
     }
 
-    val avgW = (hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y) +
-      hypot(quad.bottomRight.x - quad.bottomLeft.x, quad.bottomRight.y - quad.bottomLeft.y)) * 0.5f
-    val avgH = (hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y) +
-      hypot(quad.bottomRight.x - quad.topRight.x, quad.bottomRight.y - quad.topRight.y)) * 0.5f
+    val topW = hypot(quad.topRight.x - quad.topLeft.x, quad.topRight.y - quad.topLeft.y)
+    val botW = hypot(quad.bottomRight.x - quad.bottomLeft.x, quad.bottomRight.y - quad.bottomLeft.y)
+    val leftH = hypot(quad.bottomLeft.x - quad.topLeft.x, quad.bottomLeft.y - quad.topLeft.y)
+    val rightH = hypot(quad.bottomRight.x - quad.topRight.x, quad.bottomRight.y - quad.topRight.y)
+    val wTaper = abs(topW - botW) / max(topW, botW).coerceAtLeast(1f)
+    val hTaper = abs(leftH - rightH) / max(leftH, rightH).coerceAtLeast(1f)
+    if (wTaper > 0.22f || hTaper > 0.22f) return false
+
+    val avgW = (topW + botW) * 0.5f
+    val avgH = (leftH + rightH) * 0.5f
     val ratio = avgW / avgH.coerceAtLeast(1f)
-    if (ratio !in MagicPipelineConstants.MIN_ASPECT_RATIO..MagicPipelineConstants.MAX_ASPECT_RATIO) {
+    if (ratio !in MagicPipelineConstants.CLASSIC_MIN_ASPECT_RATIO..MagicPipelineConstants.CLASSIC_MAX_ASPECT_RATIO) {
       return false
     }
 
@@ -2147,13 +2202,13 @@ object BlankCardProcessor {
     val gH = (hypot(guide.bottomLeft.x - guide.topLeft.x, guide.bottomLeft.y - guide.topLeft.y) +
       hypot(guide.bottomRight.x - guide.topRight.x, guide.bottomRight.y - guide.topRight.y)) * 0.5f
     val gArea = (gW * gH).coerceAtLeast(1f)
-    if (qArea < gArea * 0.72f || qArea > gArea * 1.38f) return false
+    if (qArea < gArea * 0.52f || qArea > gArea * 1.55f) return false
 
     val qCx = pts.map { it.x }.average().toFloat()
     val qCy = pts.map { it.y }.average().toFloat()
     val gCx = (guide.topLeft.x + guide.topRight.x + guide.bottomRight.x + guide.bottomLeft.x) * 0.25f
     val gCy = (guide.topLeft.y + guide.topRight.y + guide.bottomRight.y + guide.bottomLeft.y) * 0.25f
-    if (hypot(qCx - gCx, qCy - gCy) > max(gW, gH) * 0.22f) return false
+    if (hypot(qCx - gCx, qCy - gCy) > max(gW, gH) * 0.28f) return false
 
     return true
   }

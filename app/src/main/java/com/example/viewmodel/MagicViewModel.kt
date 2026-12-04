@@ -26,6 +26,7 @@ import com.example.instagram.sanitizeInstagramToken
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
+import com.example.magic.DetectionMode
 import com.example.magic.MediaPipeHandSegmenter
 import com.example.magic.OpenCvInitializer
 import com.example.magic.PipelineVerifier
@@ -233,6 +234,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       initialValue = emptySet(),
     )
 
+  val detectionMode: StateFlow<DetectionMode> =
+    repository.detectionMode.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = DetectionMode.CLASSIC,
+    )
+
   val instagramSettings: StateFlow<InstagramSettings> = instagramTokenStore.settingsFlow
 
   private val _instagramTestResult =
@@ -374,6 +382,10 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
   fun toggleGuideChecklistItem(itemId: String) {
     val nextCompleted = itemId !in guideCompletedChecklistIds.value
     viewModelScope.launch { repository.setGuideChecklistItemCompleted(itemId, nextCompleted) }
+  }
+
+  fun setDetectionMode(mode: DetectionMode) {
+    viewModelScope.launch { repository.setDetectionMode(mode) }
   }
 
   fun openGuide(fromOptions: Boolean = false) {
@@ -748,6 +760,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             source = payload.workingBitmap,
             guideQuad = payload.guideQuad,
             previewQuad = payload.previewQuad,
+            mode = detectionMode.value,
           )
         }
       val verified = outcome.target

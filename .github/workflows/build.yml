@@ -51,6 +51,9 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Run Unit & Classic Detection Regression Tests
+        run: ./gradlew testDebugUnitTest -PappVersionCode=${{ github.run_number }} --stacktrace
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug -PappVersionCode=${{ github.run_number }} -PappBuildTime="$(date -u +'%Y-%m-%d %H:%M UTC')" --stacktrace
 

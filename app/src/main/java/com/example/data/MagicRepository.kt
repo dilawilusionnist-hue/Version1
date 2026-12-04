@@ -25,6 +25,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.BlankCardProcessor
+import com.example.magic.DetectionMode
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.PipelineVerifier
 import com.example.model.GalleryPhoto
@@ -142,6 +143,9 @@ class MagicRepository(private val context: Context) {
   val guideCompletedChecklistIds: Flow<Set<String>> =
     context.dataStore.data.map { prefs -> prefs[KEY_GUIDE_CHECKLIST_IDS] ?: emptySet() }
 
+  val detectionMode: Flow<DetectionMode> =
+    context.dataStore.data.map { prefs -> DetectionMode.fromStorage(prefs[KEY_DETECTION_MODE]) }
+
   init {
     refreshGallerySync()
   }
@@ -206,6 +210,10 @@ class MagicRepository(private val context: Context) {
       if (completed) next.add(cleanId) else next.remove(cleanId)
       prefs[KEY_GUIDE_CHECKLIST_IDS] = next
     }
+  }
+
+  suspend fun setDetectionMode(mode: DetectionMode) {
+    context.dataStore.edit { prefs -> prefs[KEY_DETECTION_MODE] = mode.name }
   }
 
   suspend fun refreshGallery() = withContext(Dispatchers.IO) { refreshGallerySync() }
@@ -925,6 +933,7 @@ class MagicRepository(private val context: Context) {
     private val KEY_GUIDE_DONT_SHOW_AGAIN = booleanPreferencesKey("guide_dont_show_again")
     private val KEY_GUIDE_LANGUAGE = stringPreferencesKey("guide_language_code")
     private val KEY_GUIDE_CHECKLIST_IDS = stringSetPreferencesKey("guide_completed_checklist_ids")
+    private val KEY_DETECTION_MODE = stringPreferencesKey("detection_mode")
 
     internal fun buildExifOrientationMatrix(orientation: Int): Matrix? =
       when (orientation) {

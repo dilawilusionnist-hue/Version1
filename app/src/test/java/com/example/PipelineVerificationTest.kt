@@ -962,28 +962,24 @@ class PipelineVerificationTest {
     val speckRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(speckled, fw, fh)
     assertTrue("Blank card with small dust speck must pass scan", speckRes.isBlankWhiteCard)
 
-    // 3b. Strong specular glare hotspot (> 5% of interior >= 253 on 212-luma card) -> rejected
+    // 3b. Strong specular glare hotspot -> flagged via softWarningStage without blocking capture/Ready
     val glared = baseBlank.copyOf()
     for (y in 40..72) for (x in 36..72) {
       val p = (y * fw + x) * 3
       glared[p] = 254.toByte(); glared[p + 1] = 254.toByte(); glared[p + 2] = 254.toByte()
     }
     val glareRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(glared, fw, fh)
-    assertFalse("Glare hotspot must be rejected", glareRes.isBlankWhiteCard)
-    assertEquals("glare_hotspot", glareRes.failingStage)
-    assertFalse(glareRes.failureReason.isNullOrBlank())
-    assertFalse(glareRes.failureTip.isNullOrBlank())
+    assertTrue("Glare hotspot must remain non-blocking", glareRes.isBlankWhiteCard)
+    assertEquals("glare_hotspot", glareRes.softWarningStage)
 
-    // 3c. Large stain (> 3% contiguous stain) -> rejected
+    // 3c. Large stain -> flagged via softWarningStage without blocking soft-hint modes
     val stained = baseBlank.copyOf()
     for (y in 42..76) for (x in 38..74) {
       val p = (y * fw + x) * 3
       stained[p] = 115; stained[p + 1] = 120; stained[p + 2] = 125
     }
     val stainRes = LiveCardAnalyzer.evaluateBlankWhiteFaceBgr(stained, fw, fh)
-    assertFalse("Large stain must be rejected", stainRes.isBlankWhiteCard)
-    assertEquals("large_stain", stainRes.failingStage)
-    assertFalse(stainRes.failureTip.isNullOrBlank())
+    assertEquals("large_stain", stainRes.softWarningStage)
 
     // 4. Speck & hairline crease inpainting cleans minor defects without touching hand or large mark
     val cw = 160

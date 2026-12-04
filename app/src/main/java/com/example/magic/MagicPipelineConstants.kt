@@ -36,6 +36,27 @@ object MagicPipelineConstants {
   const val MIN_CARD_WHITE_LUMA = 104.0
   const val MIN_PREVIEW_EDGE_CONTRAST_SUPPORT = 0.28f
 
+  // Restored Classic (default) permissive live & capture gates for handheld blank cards
+  const val CLASSIC_MIN_CARD_SIZE_RATIO = 0.74f
+  const val CLASSIC_MAX_CARD_SIZE_RATIO = 1.18f
+  const val CLASSIC_MAX_CENTER_OFFSET_X_FRAC = 0.20f
+  const val CLASSIC_MAX_CENTER_OFFSET_Y_FRAC = 0.20f
+  const val CLASSIC_MAX_TILT_DEGREES = 22f
+  const val CLASSIC_MAX_SKEW_DEGREES = 18f
+  const val CLASSIC_MIN_CORNER_ANGLE_DEG = 64f
+  const val CLASSIC_MAX_CORNER_ANGLE_DEG = 116f
+  const val CLASSIC_MIN_ASPECT_RATIO = 0.56f
+  const val CLASSIC_MAX_ASPECT_RATIO = 0.88f
+  const val CLASSIC_MIN_EDGE_SHARPNESS = 0.075
+  const val CLASSIC_MIN_SCENE_LUMA = 44.0
+  const val CLASSIC_MIN_CARD_WHITE_LUMA = 80.0
+  const val CLASSIC_MIN_PREVIEW_EDGE_CONTRAST_SUPPORT = 0.16f
+  const val CLASSIC_LOW_CONFIDENCE_EDGE_THRESHOLD = 0.16f
+  const val CLASSIC_BLANK_MAX_LOCAL_INK_RATIO = 0.048
+  const val CLASSIC_BLANK_MAX_DETRENDED_LUMA_STD = 18.0
+  const val CLASSIC_BLANK_MAX_CHROMA_SPREAD = 78.0
+  const val CLASSIC_BLANK_MAX_CHROMA_RATIO = 0.36
+
   // Blank-card uniformity thresholds (rejects printed faces & textured surfaces)
   const val BLANK_CARD_MAX_INK_RATIO = 0.032
   const val BLANK_CARD_MAX_LUMA_STD = 21.0

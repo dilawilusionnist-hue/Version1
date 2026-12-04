@@ -85,6 +85,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,6 +107,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -117,6 +119,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.BuildConfig
 import com.example.R
 import com.example.magic.CardAssetLoader
+import com.example.magic.CardDetectionDebugInfo
+import com.example.magic.DetectionMode
 import com.example.magic.LiveCardAnalyzer
 import com.example.magic.LiveCardAnalyzer.LiveHint
 import com.example.magic.MagicPipelineConstants
@@ -166,6 +170,8 @@ data class CapturedCameraPayload(
 @Composable
 fun CameraScreen(
   autoCaptureEnabled: Boolean = false,
+  detectionMode: DetectionMode = DetectionMode.CLASSIC,
+  onDetectionModeChanged: (DetectionMode) -> Unit = {},
   onPhotoCaptured: (CapturedCameraPayload) -> Unit,
   onBack: () -> Unit,
 ) {
@@ -236,8 +242,12 @@ fun CameraScreen(
   var tapFocusPoint by remember { mutableStateOf<Offset?>(null) }
 
   var liveHint by remember { mutableStateOf(LiveHint.CARD_NOT_DETECTED) }
+  var softHint by remember { mutableStateOf<LiveHint?>(null) }
+  var debugInfo by remember { mutableStateOf(CardDetectionDebugInfo(mode = detectionMode)) }
+  var showDebugHud by remember { mutableStateOf(false) }
   var isZoneGreen by remember { mutableStateOf(false) }
   var readySinceMs by remember { mutableLongStateOf(0L) }
+  val latestDetectionMode by rememberUpdatedState(detectionMode)
 
   var viewWidthPxState by remember { mutableFloatStateOf(1f) }
   var viewHeightPxState by remember { mutableFloatStateOf(1f) }
@@ -473,9 +483,13 @@ fun CameraScreen(
                 viewHeight = viewHeightPxState,
                 frameWidth = frameWidthPxState,
                 frameHeight = frameHeightPxState,
+                mode = latestDetectionMode,
               )
             } catch (_: Exception) {
-              LiveCardAnalyzer.LiveAnalysisResult(LiveHint.CARD_NOT_DETECTED)
+              LiveCardAnalyzer.LiveAnalysisResult(
+                hint = LiveHint.CARD_NOT_DETECTED,
+                debugInfo = CardDetectionDebugInfo(mode = latestDetectionMode, failingGate = "ANALYZER_EXCEPTION"),
+              )
             } finally {
               image.close()
             }
@@ -484,8 +498,10 @@ fun CameraScreen(
             if (isDisposed.get()) return@execute
             val hint = result.hint
             liveHint = hint
+            softHint = if (hint.isReady && latestDetectionMode == DetectionMode.ENHANCED) result.softHint else null
+            debugInfo = result.debugInfo
             val ts = SystemClock.elapsedRealtime()
-            if (hint == LiveHint.READY) {
+            if (hint.isReady) {
               if (readySinceMs == 0L) {
                 readySinceMs = ts
               }
@@ -666,6 +682,7 @@ fun CameraScreen(
     // Live hint pill above the centered 5:7 zone
     val hintText =
       when {
+        isZoneGreen && softHint != null -> "Ready • ${softHint!!.text}"
         isZoneGreen -> "Ready"
         liveHint == LiveHint.READY -> "Hold steady..."
         else -> liveHint.text
@@ -819,15 +836,182 @@ fun CameraScreen(
 
       Spacer(modifier = Modifier.height(10.dp))
 
-      // Subtle version stamp at the bottom of the camera screen
+      // Subtle version stamp at the bottom of the camera screen (long-press opens hidden Debug HUD)
       Text(
         text = "v${BuildConfig.VERSION_NAME} build ${BuildConfig.VERSION_CODE} ${BuildConfig.BUILD_TIME}",
         color = Color.White.copy(alpha = 0.58f),
         fontSize = 10.sp,
         fontWeight = FontWeight.Normal,
-        modifier = Modifier.testTag("camera_version_stamp"),
+        modifier =
+          Modifier
+            .pointerInput(Unit) {
+              detectTapGestures(
+                onLongPress = {
+                  haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                  showDebugHud = true
+                },
+              )
+            }
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .testTag("camera_version_stamp"),
       )
     }
+
+    if (showDebugHud) {
+      CameraDebugHudOverlay(
+        debugInfo = debugInfo,
+        selectedMode = detectionMode,
+        onSelectMode = { mode ->
+          debugInfo = debugInfo.copy(mode = mode)
+          onDetectionModeChanged(mode)
+        },
+        onDismiss = { showDebugHud = false },
+        modifier =
+          Modifier
+            .align(Alignment.Center)
+            .padding(horizontal = 20.dp)
+            .testTag("camera_debug_hud"),
+      )
+    }
+  }
+}
+
+@Composable
+private fun CameraDebugHudOverlay(
+  debugInfo: CardDetectionDebugInfo,
+  selectedMode: DetectionMode,
+  onSelectMode: (DetectionMode) -> Unit,
+  onDismiss: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = RoundedCornerShape(20.dp),
+    color = ObsidianCard.copy(alpha = 0.95f),
+    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
+    modifier = modifier.widthIn(max = 380.dp).fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(18.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "Detection Debug HUD",
+          style = MaterialTheme.typography.titleMedium,
+          color = ChampagneGold,
+          fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+          text = "v${BuildConfig.VERSION_NAME}",
+          style = MaterialTheme.typography.labelMedium,
+          color = MutedText,
+          fontFamily = FontFamily.Monospace,
+        )
+      }
+
+      Column(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .background(ObsidianBg.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        DebugMetricLine("Threshold", debugInfo.thresholdSummary)
+        DebugMetricLine("Corners found", "${debugInfo.cornersFound}")
+        DebugMetricLine(
+          "Aspect ratio",
+          if (debugInfo.aspectRatio > 0f) "%.3f (target 0.714)".format(debugInfo.aspectRatio) else "-",
+        )
+        DebugMetricLine(
+          "Tilt / Skew",
+          "%.1f° / %.1f°".format(debugInfo.tiltDeg, debugInfo.skewDeg),
+        )
+        DebugMetricLine(
+          "Area %",
+          "%.1f%% guide | %.1f%% frame".format(debugInfo.areaPercentOfGuide, debugInfo.areaPercentOfFrame),
+        )
+        DebugMetricLine("Blank score", debugInfo.blankScore)
+        DebugMetricLine("Failing gate", debugInfo.failingGate)
+        if (selectedMode == DetectionMode.ENHANCED) {
+          DebugMetricLine("Soft hint", debugInfo.softAdvisory ?: "none (non-blocking)")
+        }
+      }
+
+      Spacer(modifier = Modifier.height(4.dp))
+      Text(
+        text = "Detection mode (Classic = restored baseline)",
+        style = MaterialTheme.typography.labelMedium,
+        color = SilverText,
+      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        DetectionMode.entries.forEach { mode ->
+          val isSelected = selectedMode == mode
+          OutlinedButton(
+            onClick = { onSelectMode(mode) },
+            border = BorderStroke(1.dp, if (isSelected) ChampagneGold else ObsidianBorder),
+            colors =
+              ButtonDefaults.outlinedButtonColors(
+                containerColor = if (isSelected) ChampagneGold.copy(alpha = 0.18f) else ObsidianBg,
+                contentColor = if (isSelected) ChampagneGold else SilverText,
+              ),
+            modifier =
+              Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("detection_mode_${mode.name.lowercase()}"),
+          ) {
+            Text(
+              text = if (mode == DetectionMode.CLASSIC) "Classic" else "Enhanced",
+              fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+            )
+          }
+        }
+      }
+      Text(
+        text = "In Enhanced mode, extra checks show soft hints only and never block Green or capture.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MutedText,
+      )
+      Button(
+        onClick = onDismiss,
+        colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBg),
+        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("debug_hud_close"),
+      ) {
+        Text("Close", fontWeight = FontWeight.SemiBold)
+      }
+    }
+  }
+}
+
+@Composable
+private fun DebugMetricLine(label: String, value: String) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    Text(
+      text = label,
+      color = MutedText,
+      fontSize = 11.sp,
+      fontFamily = FontFamily.Monospace,
+    )
+    Text(
+      text = value,
+      color = SilverText,
+      fontSize = 11.sp,
+      fontWeight = FontWeight.Medium,
+      fontFamily = FontFamily.Monospace,
+      textAlign = TextAlign.End,
+      modifier = Modifier.padding(start = 8.dp),
+    )
   }
 }
 
