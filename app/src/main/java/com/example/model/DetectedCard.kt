@@ -35,6 +35,20 @@ data class DetectedCardQuad(
     )
   }
 
+  fun isValidConvexQuad(): Boolean {
+    val pts = listOf(topLeft, topRight, bottomRight, bottomLeft)
+    var pos = 0
+    var neg = 0
+    for (i in 0 until 4) {
+      val a = pts[i]
+      val b = pts[(i + 1) % 4]
+      val c = pts[(i + 2) % 4]
+      val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - a.x)
+      if (cross > 1e-5f) pos++ else if (cross < -1e-5f) neg++
+    }
+    return (pos == 4 || neg == 4)
+  }
+
   companion object {
     const val CARD_ASPECT_RATIO = MagicPipelineConstants.CARD_ASPECT_RATIO
 
@@ -92,3 +106,32 @@ data class PipelineTimings(
   fun formatCompact(): String =
     "decode ${decodeMs}ms · detect ${detectMs}ms · warp ${warpMs}ms · comp ${compositeMs}ms · total ${totalMs}ms"
 }
+
+
+val DetectedCardQuad.center: PointF2D
+  get() = PointF2D(
+    (topLeft.x + topRight.x + bottomRight.x + bottomLeft.x) * 0.25f,
+    (topLeft.y + topRight.y + bottomRight.y + bottomLeft.y) * 0.25f
+  )
+
+data class GuideBoxNormalized(
+  val centerX: Float = 0.5f,
+  val centerY: Float = 0.5f,
+  val width: Float = 0.7f,
+  val height: Float = 0.98f,
+)
+
+enum class CardReadinessState {
+  LOOKING,
+  HOLD_STEADY,
+  READY,
+}
+
+data class LiveAnalysisState(
+  val cardDetected: Boolean,
+  val smoothedQuad: DetectedCardQuad?,
+  val readiness: CardReadinessState,
+  val tipText: String,
+  val isStableForAutoCapture: Boolean = false,
+  val diagnostics: com.example.magic.CardDetectionDebugInfo? = null,
+)

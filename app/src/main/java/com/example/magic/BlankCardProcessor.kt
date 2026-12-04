@@ -64,7 +64,7 @@ object BlankCardProcessor {
 
   private val cardStockCache = ConcurrentHashMap<String, FloatArray>(52)
 
-  private class RoiWorkBuffers {
+  internal class RoiWorkBuffers {
     val roiRgba = Mat()
     val roiBgr = Mat()
     val flatBlankBgr = Mat()
@@ -611,7 +611,7 @@ object BlankCardProcessor {
     PrintedCardOutput(outBitmap, timings, coverageOk = true)
   }
 
-  private fun matBgrToBitmap(bgr: Mat): Bitmap {
+  internal fun matBgrToBitmap(bgr: Mat): Bitmap {
     val rgba = Mat()
     Imgproc.cvtColor(bgr, rgba, Imgproc.COLOR_BGR2RGBA)
     val bmp = Bitmap.createBitmap(bgr.cols(), bgr.rows(), Bitmap.Config.ARGB_8888)
@@ -625,7 +625,7 @@ object BlankCardProcessor {
    * detected_quad.png, flat_card.png, illumination_map.png, occluder_mask.png, card_mask.png,
    * hand_mask_overlay.png, and final_result.png.
    */
-  private fun saveDebugArtifactImages(
+  internal fun saveDebugArtifactImages(
     dir: File,
     sourceSnap: Bitmap,
     flatCardBmp: Bitmap,
@@ -723,7 +723,7 @@ object BlankCardProcessor {
    * card margins, normalizes paper white cleanly without per-channel fringe jumps, downscales via
    * INTER_AREA, and applies NO unsharp mask or ink-spread Gaussian blur so pips remain crisp.
    */
-  private fun prepareCroppedInkLayerOnWhite(
+  internal fun prepareCroppedInkLayerOnWhite(
     rawCard: Bitmap,
     assetKey: String,
     sceneStats: RoiSceneStats,
@@ -758,11 +758,7 @@ object BlankCardProcessor {
     val stockScaleR = 255f / stock[2].coerceIn(170f, 255f)
 
     val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).toFloat().coerceAtLeast(90f)
-    val blackLift = ((sceneStats.shadowFloor.toFloat() / paperAvg) * 0.32f * 255f).coerceIn(6f, 34f)
-
-    val warmR = (sceneStats.paperR / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
-    val warmG = (sceneStats.paperG / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
-    val warmB = (sceneStats.paperB / paperAvg).toFloat().coerceIn(0.92f, 1.10f)
+    val blackLift = ((sceneStats.shadowFloor.toFloat() / paperAvg) * 0.30f * 255f).coerceIn(6f, 30f)
 
     val cropX = (targetW * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(3, targetW / 8)
     val cropY = (targetH * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(3, targetH / 8)
@@ -823,13 +819,10 @@ object BlankCardProcessor {
           val cb = nb + (255f - nb) * weaveFade
           val cg = ng + (255f - ng) * weaveFade
           val cr = nr + (255f - nr) * weaveFade
-          // Smooth shadow black-lift & subtle scene warmth attenuation toward 255 white
-          val liftWeightB = 1f - cb / 255f
-          val liftWeightG = 1f - cg / 255f
-          val liftWeightR = 1f - cr / 255f
-          val ob = ((blackLift + (cb / 255f) * (255f - blackLift)) * (1f + (warmB - 1f) * liftWeightB)).roundToInt().coerceIn(0, 255)
-          val og = ((blackLift + (cg / 255f) * (255f - blackLift)) * (1f + (warmG - 1f) * liftWeightG)).roundToInt().coerceIn(0, 255)
-          val or_ = ((blackLift + (cr / 255f) * (255f - blackLift)) * (1f + (warmR - 1f) * liftWeightR)).roundToInt().coerceIn(0, 255)
+          // Neutral black-lift only; scene illumination map supplies the exact paper color/tint cleanly once
+          val ob = (blackLift + (cb / 255f) * (255f - blackLift)).roundToInt().coerceIn(0, 255)
+          val og = (blackLift + (cg / 255f) * (255f - blackLift)).roundToInt().coerceIn(0, 255)
+          val or_ = (blackLift + (cr / 255f) * (255f - blackLift)).roundToInt().coerceIn(0, 255)
           scaledBytes[p] = ob.toByte()
           scaledBytes[p + 1] = og.toByte()
           scaledBytes[p + 2] = or_.toByte()
@@ -1092,7 +1085,7 @@ object BlankCardProcessor {
    * - Soft blurred finger shadow (6-10 px blur, ~25% opacity) onto card face beneath occluder
    * - Pixel-exact original photo fingers/thumb strictly in front via combined occluderMask.
    */
-  private fun compositeRoiWithShadowsAndOccluders(
+  internal fun compositeRoiWithShadowsAndOccluders(
     pool: RoiWorkBuffers,
     basePts: List<PointF2D>,
     occluderMask: ByteArray?,
@@ -1346,7 +1339,7 @@ object BlankCardProcessor {
    * flat card space, warps it with the exact same homography [hCardToRoi] into the 4x ROI bbox,
    * downsamples via INTER_AREA for clean anti-aliased edges, and applies a 1 px feather.
    */
-  private fun buildSupersampledGeometricMaskIntoRoi(
+  internal fun buildSupersampledGeometricMaskIntoRoi(
     outRoiMask: Mat,
     roiW: Int,
     roiH: Int,
@@ -2244,7 +2237,7 @@ object BlankCardProcessor {
 
   internal data class LowResIllumResult(val illumMap: Mat, val paperBgr: DoubleArray)
 
-  private fun buildDilatedHandExclusionForIllum(
+  internal fun buildDilatedHandExclusionForIllum(
     unifiedHandMaskRoi: ByteArray?,
     roiW: Int,
     roiH: Int,
@@ -2279,7 +2272,7 @@ object BlankCardProcessor {
     return BooleanArray(illumW * illumH) { i -> (bytes[i].toInt() and 0xFF) >= 32 }
   }
 
-  private fun buildFlatHandExclusionMask(
+  internal fun buildFlatHandExclusionMask(
     unifiedHandMaskRoi: ByteArray?,
     roiW: Int,
     roiH: Int,
@@ -2337,6 +2330,10 @@ object BlankCardProcessor {
     smallRealBgr.get(0, 0, realBytes)
 
     val lumas = ArrayList<Double>(w * h)
+    val warmLumas = ArrayList<Double>(w * h)
+    val warmBs = ArrayList<Int>(w * h)
+    val warmGs = ArrayList<Int>(w * h)
+    val warmRs = ArrayList<Int>(w * h)
     for (i in 0 until w * h) {
       if (handExcludedMask != null && handExcludedMask[i]) continue
       val p = i * 3
@@ -2346,8 +2343,18 @@ object BlankCardProcessor {
       val spread = max(r, max(g, b)) - min(r, min(g, b))
       val luma = 0.299 * r + 0.587 * g + 0.114 * b
       if (luma >= 75.0 && spread <= 36) lumas.add(luma)
+      if (luma >= 75.0 && spread <= 74) {
+        warmLumas.add(luma); warmBs.add(b); warmGs.add(g); warmRs.add(r)
+      }
     }
-    val medPaperLuma = if (lumas.isNotEmpty()) lumas.sorted()[lumas.size / 2] else 195.0
+    val useWarmTolerance = lumas.size < max(24, (w * h) / 14) && warmLumas.isNotEmpty()
+    val medPaperLuma =
+      if (!useWarmTolerance && lumas.isNotEmpty()) lumas.sorted()[lumas.size / 2]
+      else if (warmLumas.isNotEmpty()) warmLumas.sorted()[warmLumas.size / 2]
+      else 195.0
+    val refB = if (warmBs.isNotEmpty()) warmBs.sorted()[warmBs.size / 2] else 195
+    val refG = if (warmGs.isNotEmpty()) warmGs.sorted()[warmGs.size / 2] else 195
+    val refR = if (warmRs.isNotEmpty()) warmRs.sorted()[warmRs.size / 2] else 195
 
     val cleanPaper = BooleanArray(w * h)
     var sumB = 0.0; var sumG = 0.0; var sumR = 0.0; var cnt = 0
@@ -2361,7 +2368,11 @@ object BlankCardProcessor {
         val r = realBytes[p + 2].toInt() and 0xFF
         val spread = max(r, max(g, b)) - min(r, min(g, b))
         val luma = 0.299 * r + 0.587 * g + 0.114 * b
-        if (luma >= max(75.0, medPaperLuma - 45.0) && spread <= 36) {
+        val colorDist = sqrt(((b - refB) * (b - refB) + (g - refG) * (g - refG) + (r - refR) * (r - refR)).toDouble())
+        val isPaper =
+          luma >= max(75.0, medPaperLuma - 45.0) &&
+            (spread <= 36 || (useWarmTolerance && spread <= 74 && colorDist <= 34.0))
+        if (isPaper) {
           cleanPaper[idx] = true
           sumB += b; sumG += g; sumR += r; cnt++
         }
@@ -2369,7 +2380,7 @@ object BlankCardProcessor {
     }
     val paperMean =
       if (cnt > 0) doubleArrayOf(sumB / cnt, sumG / cnt, sumR / cnt)
-      else doubleArrayOf(195.0, 195.0, 195.0)
+      else doubleArrayOf(refB.toDouble(), refG.toDouble(), refR.toDouble())
 
     val polyBytes = fitRobustQuadraticIllum2D(realBytes, cleanPaper, w, h, paperMean)
 
@@ -2519,7 +2530,7 @@ object BlankCardProcessor {
     return DoubleArray(n) { r -> m[r][n] }
   }
 
-  private data class RoiSceneStats(
+  internal data class RoiSceneStats(
     val paperB: Double,
     val paperG: Double,
     val paperR: Double,
@@ -2528,7 +2539,7 @@ object BlankCardProcessor {
     val noiseSigma: Double,
   )
 
-  private fun measureBlankCardSceneStats(
+  internal fun measureBlankCardSceneStats(
     roiBgr: Mat,
     flatBlankBgr: Mat,
     basePts: List<PointF2D>,
@@ -2581,10 +2592,19 @@ object BlankCardProcessor {
     Core.meanStdDev(lap16, lMean, lStd)
     val paperAvg = ((paperMean[0] + paperMean[1] + paperMean[2]) / 3.0).coerceAtLeast(80.0)
     val lapNorm = (lStd.get(0, 0)[0] / paperAvg).coerceIn(0.02, 0.40)
-    val minMax =
-      if (paperPxCount >= 200) Core.minMaxLoc(interiorGray, paperOnlySub)
-      else Core.minMaxLoc(interiorGray)
-    val shadowFloor = minMax.minVal.coerceIn(14.0, 62.0)
+    val shadowFloor =
+      if (paperPxCount >= 200) {
+        val subW = interiorGray.cols(); val subH = interiorGray.rows()
+        val gArr = ByteArray(subW * subH); val mArr = ByteArray(subW * subH)
+        interiorGray.get(0, 0, gArr); paperOnlySub.get(0, 0, mArr)
+        val vals = ArrayList<Int>(paperPxCount)
+        for (i in gArr.indices) if (mArr[i] != 0.toByte()) vals.add(gArr[i].toInt() and 0xFF)
+        vals.sort()
+        val p5 = vals[(vals.size * 0.05).toInt().coerceIn(0, vals.lastIndex)].toDouble()
+        p5.coerceIn(14.0, 58.0)
+      } else {
+        Core.minMaxLoc(interiorGray).minVal.coerceIn(14.0, 58.0)
+      }
 
     val blurSigma = computeAdaptiveBlurSigma(edgeSharpness, lapNorm)
 
@@ -2610,7 +2630,7 @@ object BlankCardProcessor {
     return ((0.27 - combined) * 3.0).coerceIn(0.0, 0.95)
   }
 
-  private fun measureCardEdgeSharpness(roiBgr: Mat, pts: List<PointF2D>): Double? {
+  internal fun measureCardEdgeSharpness(roiBgr: Mat, pts: List<PointF2D>): Double? {
     val w = roiBgr.cols()
     val h = roiBgr.rows()
     val gray = Mat()
@@ -2663,7 +2683,7 @@ object BlankCardProcessor {
     return slopes[slopes.size / 2]
   }
 
-  private fun insetQuadFraction(q: DetectedCardQuad, frac: Float): DetectedCardQuad {
+  internal fun insetQuadFraction(q: DetectedCardQuad, frac: Float): DetectedCardQuad {
     val cx = (q.topLeft.x + q.topRight.x + q.bottomRight.x + q.bottomLeft.x) * 0.25f
     val cy = (q.topLeft.y + q.topRight.y + q.bottomRight.y + q.bottomLeft.y) * 0.25f
     val keep = 1f - frac

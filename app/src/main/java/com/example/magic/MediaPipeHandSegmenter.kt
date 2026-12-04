@@ -493,6 +493,69 @@ object MediaPipeHandSegmenter {
   }
 
   /**
+   * Filters components in [binaryMask] to keep ONLY connected regions that touch the outside of
+   * [insideQuad] (e.g. a real finger/thumb crossing across the card edge from the hand outside),
+   * rejecting purely interior printed card artwork blobs when no hand landmarks were detected.
+   */
+  internal fun filterComponentsCrossingExterior(
+    binaryMask: ByteArray,
+    insideQuad: BooleanArray,
+    w: Int,
+    h: Int,
+  ): ByteArray? {
+    val n = w * h
+    if (n == 0 || binaryMask.size != n || insideQuad.size != n) return null
+    val visited = BooleanArray(n)
+    val out = ByteArray(n)
+    val queue = IntArray(n)
+    val comp = IntArray(n)
+    var keptTotal = 0
+
+    for (start in 0 until n) {
+      if (visited[start] || (binaryMask[start].toInt() and 0xFF) < 128) continue
+      var head = 0
+      var tail = 0
+      var compSize = 0
+      var exteriorCount = 0
+      var interiorCount = 0
+      visited[start] = true
+      queue[tail++] = start
+
+      while (head < tail) {
+        val idx = queue[head++]
+        comp[compSize++] = idx
+        if (insideQuad[idx]) interiorCount++ else exteriorCount++
+        val cx = idx % w
+        val cy = idx / w
+        for (dy in -1..1) {
+          val ny = cy + dy
+          if (ny !in 0 until h) continue
+          val nRow = ny * w
+          for (dx in -1..1) {
+            if (dx == 0 && dy == 0) continue
+            val nx = cx + dx
+            if (nx in 0 until w) {
+              val nIdx = nRow + nx
+              if (!visited[nIdx] && (binaryMask[nIdx].toInt() and 0xFF) >= 128) {
+                visited[nIdx] = true
+                queue[tail++] = nIdx
+              }
+            }
+          }
+        }
+      }
+
+      if (exteriorCount >= 3 && interiorCount >= 3) {
+        for (k in 0 until compSize) {
+          out[comp[k]] = 255.toByte()
+        }
+        keptTotal += compSize
+      }
+    }
+    return if (keptTotal >= 8) out else null
+  }
+
+  /**
    * Feathers ONLY the outer contour (~1.5 px) of a binary mask [binaryMask].
    * Every pixel inside the eroded core mask stays strictly 255 (1.0) so no pale border or
    * semi-transparent nail notch can ever appear.
@@ -570,6 +633,7 @@ object MediaPipeHandSegmenter {
     landmarkProximityZone: BooleanArray?,
     cardWidthPx: Float,
     growPx: Int = MagicPipelineConstants.OCCLUDER_GROW_PX,
+    suppressInteriorMask: BooleanArray? = null,
   ): ByteArray? {
     val n = w * h
     if (n == 0 || argbPixels.size != n) return null
@@ -588,6 +652,7 @@ object MediaPipeHandSegmenter {
           (landmarkProximityZone?.get(i) == true) ||
           ((segSkinMap?.get(i) ?: 0f) >= 0.42f && (landmarkHull?.get(i) == true || quadProximityZone[i]))
       if (!nearHandOrCard) continue
+      if (suppressInteriorMask != null && suppressInteriorMask[i] && landmarkHull?.get(i) != true) continue
 
       val c = argbPixels[i]
       val r = (c ushr 16) and 0xFF
@@ -601,9 +666,9 @@ object MediaPipeHandSegmenter {
 
       val paperChromaDist = hypot(labA - paperA, labB - paperB)
       val skinChromaMatch =
-        yVal >= 18f &&
-          ((cb in 74f..131f && cr in 131f..182f && r >= b) ||
-            (labA in 133f..180f && labB in 126f..178f && r >= b))
+        yVal >= 16f &&
+          ((cb in 72f..133f && cr in 129f..185f && r >= b - 2) ||
+            (labA in 131f..182f && labB in 122f..178f && r >= b - 2))
 
       val mpProb = segSkinMap?.get(i) ?: 0f
       val inHull = landmarkHull?.get(i) == true
@@ -1026,6 +1091,8 @@ object MediaPipeHandSegmenter {
     photo: Bitmap,
     quad: DetectedCardQuad,
     targetCropRect: Rect? = null,
+    roiSuppressMask: ByteArray? = null,
+    requireExteriorConnection: Boolean = false,
   ): HandMaskResult? {
     if (!OpenCvInitializer.ensureLoaded()) return null
 
@@ -1097,7 +1164,20 @@ object MediaPipeHandSegmenter {
       val pixels = IntArray(mw * mh)
       workBitmap.getPixels(pixels, 0, mw, 0, 0, mw, mh)
 
-      val unifiedWorkMask =
+      val workSuppress =
+        if (roiSuppressMask != null && roiSuppressMask.size == roiW * roiH) {
+          val supMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, roiSuppressMask) }
+          val smallSup = Mat()
+          Imgproc.resize(supMat, smallSup, Size(mw.toDouble(), mh.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
+          val bytes = ByteArray(mw * mh)
+          smallSup.get(0, 0, bytes)
+          supMat.release(); smallSup.release()
+          BooleanArray(mw * mh) { idx -> (bytes[idx].toInt() and 0xFF) >= 128 }
+        } else {
+          null
+        }
+
+      var unifiedWorkMask =
         buildUnifiedChromaHandMaskPure(
           argbPixels = pixels,
           w = mw,
@@ -1108,8 +1188,14 @@ object MediaPipeHandSegmenter {
           landmarkHull = landmarkData?.skeletonCore,
           landmarkProximityZone = landmarkData?.proximityZone,
           cardWidthPx = cardWidthWork,
-          growPx = 0, // grow at full ROI resolution for exact 1-2 px dilation
+          growPx = 0, // keep crisp contour without pushing white paper halo onto card
+          suppressInteriorMask = workSuppress,
         ) ?: return null
+
+      // When requested (e.g. Joker Mode), keep only components connected across/outside card border or matching landmarks
+      if (requireExteriorConnection && landmarkData?.skeletonCore == null) {
+        unifiedWorkMask = filterComponentsCrossingExterior(unifiedWorkMask, insideQuad, mw, mh) ?: return null
+      }
 
       // Upsample ONE unified mask cleanly to full ROI resolution (no card-border stitching)
       val workMat = Mat(mh, mw, CvType.CV_8UC1)
@@ -1130,28 +1216,17 @@ object MediaPipeHandSegmenter {
       val fullFilled = floodFillHolesPure(refinedCollar, roiW, roiH)
       fullMat.put(0, 0, fullFilled)
 
-      // Dilate 1-2 px toward the card side
-      val growPx = MagicPipelineConstants.OCCLUDER_GROW_PX.coerceIn(1, 3)
-      val kSize = (growPx * 2 + 1).toDouble()
-      val growK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kSize, kSize))
-      val grownMat = Mat()
-      Imgproc.dilate(fullMat, grownMat, growK)
-      growK.release()
-      fullMat.release()
-
-      // Compute eroded interior core so alpha inside eroded mask is GUARANTEED strictly 255 (1.0)
-      val featherPx = MagicPipelineConstants.HAND_MASK_CONTOUR_FEATHER_PX.toDouble()
-      val erodeRad = ceil(featherPx).toInt().coerceIn(1, 3)
-      val eSize = (erodeRad * 2 + 1).toDouble()
-      val erodeK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(eSize, eSize))
+      // Erode 1 px for guaranteed solid opaque finger/nail core without dilating onto white card halo
+      val featherPx = min(1.15, MagicPipelineConstants.HAND_MASK_CONTOUR_FEATHER_PX.toDouble())
+      val erodeK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
       val coreMat = Mat()
-      Imgproc.erode(grownMat, coreMat, erodeK)
+      Imgproc.erode(fullMat, coreMat, erodeK)
       erodeK.release()
 
-      // Feather ONLY the outer contour by ~1.5 px, then force eroded core strictly to 255
+      // Gentle ~1.1 px contour AA centered on true snapped skin boundary (eliminates pale card halo)
       val blurredMat = Mat()
-      Imgproc.GaussianBlur(grownMat, blurredMat, Size(0.0, 0.0), featherPx, featherPx, Core.BORDER_CONSTANT)
-      grownMat.release()
+      Imgproc.GaussianBlur(fullMat, blurredMat, Size(0.0, 0.0), featherPx, featherPx, Core.BORDER_CONSTANT)
+      fullMat.release()
 
       val alphaMask = ByteArray(roiW * roiH)
       val coreBytes = ByteArray(roiW * roiH)
@@ -1165,8 +1240,23 @@ object MediaPipeHandSegmenter {
         if ((coreBytes[i].toInt() and 0xFF) >= 128) {
           alphaMask[i] = 255.toByte()
           hasForeground = true
-        } else if ((alphaMask[i].toInt() and 0xFF) > 0) {
-          hasForeground = true
+        } else {
+          val a = alphaMask[i].toInt() and 0xFF
+          if (a > 0) {
+            if ((fullFilled[i].toInt() and 0xFF) == 0) {
+              // Outside skin contour: suppress pale neutral card-paper bleed so zero white/Joker halo wraps thumb
+              val px = fullRoiPixels[i]
+              val pr = (px ushr 16) and 0xFF
+              val pg = (px ushr 8) and 0xFF
+              val pb = px and 0xFF
+              val spread = max(pr, max(pg, pb)) - min(pr, min(pg, pb))
+              val luma = 0.299f * pr + 0.587f * pg + 0.114f * pb
+              if (luma >= 140f && spread <= 22) {
+                alphaMask[i] = (a / 3).toByte()
+              }
+            }
+            if ((alphaMask[i].toInt() and 0xFF) > 0) hasForeground = true
+          }
         }
       }
       if (!hasForeground) return null

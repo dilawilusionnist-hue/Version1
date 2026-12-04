@@ -91,10 +91,10 @@ object MagicPipelineConstants {
   const val PERIMETER_LEFTOVER_RING_PX = 6
 
   // Finger shadow & card depth realism
-  const val FINGER_SHADOW_BLUR_SIGMA = 8.5
-  const val FINGER_SHADOW_OPACITY = 0.18f
-  const val FINGER_SHADOW_OFFSET_X = 4
-  const val FINGER_SHADOW_OFFSET_Y = 5
+  const val FINGER_SHADOW_BLUR_SIGMA = 8.0
+  const val FINGER_SHADOW_OPACITY = 0.15f
+  const val FINGER_SHADOW_OFFSET_X = 1
+  const val FINGER_SHADOW_OFFSET_Y = 2
   const val CONTACT_SHADOW_OPACITY = 0.14f
   const val CONTACT_SHADOW_BLUR_SIGMA = 5.0
   const val CARD_THICKNESS_EDGE_ALPHA = 0.15f
@@ -145,4 +145,19 @@ object MagicPipelineConstants {
     "occluder_mask.png",
     "final_result.png",
   )
+
+  // Joker Mode (reference-card feature detection & Cover-Not-Multiply replacement)
+  const val JOKER_MIN_INLIERS = 25
+  const val JOKER_MAX_TILT_DEGREES = 35f
+  const val JOKER_MAX_SKEW_DEGREES = 28f
+  const val JOKER_MIN_ASPECT_RATIO = 0.48f
+  const val JOKER_MAX_ASPECT_RATIO = 0.96f
+  const val JOKER_MIN_CORNER_ANGLE_DEG = 50f
+  const val JOKER_MAX_CORNER_ANGLE_DEG = 130f
+  const val JOKER_MIN_AREA_FRAC = 0.06f
+  const val JOKER_MAX_AREA_FRAC = 0.94f
+  const val JOKER_READY_HOLD_MS = 300L
+  const val JOKER_PREVIEW_MAX_DIM = 640
+  const val JOKER_CAPTURE_MAX_DIM = 1280
+  const val JOKER_LEAK_DILATE_PX = 4
 }

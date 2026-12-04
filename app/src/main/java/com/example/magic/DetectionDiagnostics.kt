@@ -9,8 +9,9 @@ package com.example.magic
  *   non-blocking soft advisories that never block the green Ready state or camera shutter.
  */
 enum class DetectionMode(val label: String) {
-  CLASSIC("Classic"),
+  CLASSIC("Blank white card"),
   ENHANCED("Enhanced"),
+  JOKER("Joker"),
   ;
 
   companion object {
