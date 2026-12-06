@@ -113,9 +113,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.guide.GuideActionLink
+import com.example.guide.GuideChecklistItem
 import com.example.guide.GuideContentRepository
+import com.example.guide.GuideCopySnippet
 import com.example.guide.GuideLanguage
 import com.example.guide.GuideStepSpec
+import com.example.guide.LocalizedText
 import com.example.guide.TutorialCallout
 import com.example.model.PasscodeParser
 import com.example.ui.theme.ChampagneGold
@@ -412,7 +416,7 @@ fun GuideScreen(
               ) {
                 var expandedMore by rememberSaveable(step.number) { mutableStateOf(false) }
 
-                val detailsObj = step.moreDetails
+                val detailsObj: LocalizedText? = step.moreDetails
                 if (detailsObj != null) {
                   Spacer(modifier = Modifier.height(10.dp))
                   Surface(
@@ -464,7 +468,7 @@ fun GuideScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                   ) {
-                    step.actionLinks.forEachIndexed { idx, link ->
+                    step.actionLinks.forEachIndexed { idx: Int, link: GuideActionLink ->
                       OutlinedButton(
                         onClick = { runCatching { uriHandler.openUri(link.url) } },
                         border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
@@ -493,7 +497,7 @@ fun GuideScreen(
                 if (step.copySnippets.isNotEmpty()) {
                   Spacer(modifier = Modifier.height(10.dp))
                   Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    step.copySnippets.forEachIndexed { idx, snippet ->
+                    step.copySnippets.forEachIndexed { idx: Int, snippet: GuideCopySnippet ->
                       val snipKey = "${step.number}_$idx"
                       val isCopied = copiedSnippetKey == snipKey
                       Surface(
@@ -575,7 +579,7 @@ fun GuideScreen(
                         fontWeight = FontWeight.Bold,
                       )
                       Spacer(modifier = Modifier.height(4.dp))
-                      step.checklistItems.forEach { item ->
+                      step.checklistItems.forEach { item: GuideChecklistItem ->
                         val checked = item.id in completedChecklistIds
                         Row(
                           verticalAlignment = Alignment.CenterVertically,
@@ -597,8 +601,9 @@ fun GuideScreen(
                                 checkmarkColor = ObsidianBg,
                               ),
                           )
+                          val itemLabelText: String = item.label.get(language)
                           Text(
-                            text = item.label.get(language),
+                            text = itemLabelText,
                             style = MaterialTheme.typography.bodySmall,
                             color = if (checked) ChampagneGold else SilverText,
                             maxLines = 2,

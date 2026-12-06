@@ -36,6 +36,21 @@ data class LocalizedText(
   fun get(lang: GuideLanguage): String = if (lang == GuideLanguage.AR) ar else en
 }
 
+data class GuideActionLink(
+  val label: LocalizedText,
+  val url: String,
+)
+
+data class GuideCopySnippet(
+  val label: LocalizedText,
+  val value: String,
+)
+
+data class GuideChecklistItem(
+  val id: String,
+  val label: LocalizedText,
+)
+
 data class GuideStepSpec(
   val number: Int,
   val imageAssetName: String,
@@ -44,6 +59,10 @@ data class GuideStepSpec(
   val tip: LocalizedText?,
   val defaultCalloutsEn: List<TutorialCallout>,
   val defaultCalloutsAr: List<TutorialCallout>,
+  val moreDetails: LocalizedText? = null,
+  val actionLinks: List<GuideActionLink> = emptyList(),
+  val copySnippets: List<GuideCopySnippet> = emptyList(),
+  val checklistItems: List<GuideChecklistItem> = emptyList(),
 ) {
   fun calloutsFor(
     lang: GuideLanguage,

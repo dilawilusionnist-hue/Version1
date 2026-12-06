@@ -28,6 +28,7 @@ import com.example.instagram.sanitizeInstagramToken
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
+import com.example.magic.DetectionMode
 import com.example.magic.MediaPipeHandSegmenter
 import com.example.magic.OpenCvInitializer
 import com.example.magic.PipelineVerifier
@@ -228,6 +229,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = GuideLanguage.defaultForDevice(),
       )
 
+  val detectionMode: StateFlow<DetectionMode> =
+    repository.detectionMode.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = DetectionMode.CLASSIC,
+    )
+
   val instagramSettings: StateFlow<InstagramSettings> = instagramTokenStore.settingsFlow
 
   private val _instagramTestResult =
@@ -364,6 +372,10 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setGuideLanguage(lang: GuideLanguage) {
     viewModelScope.launch { repository.setGuideLanguageCode(lang.code) }
+  }
+
+  fun setDetectionMode(mode: DetectionMode) {
+    viewModelScope.launch { repository.setDetectionMode(mode) }
   }
 
   fun openGuide(fromOptions: Boolean = false) {
