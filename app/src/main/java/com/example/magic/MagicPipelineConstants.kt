@@ -103,7 +103,7 @@ object MagicPipelineConstants {
   const val CARD_CORNER_RADIUS_FRACTION = 0.035f
   const val MASK_SUPERSAMPLE = 4
   const val FINAL_MASK_INSET_PX = 1.0f
-  const val MASK_FEATHER_SIGMA = 0.65
+  const val MASK_FEATHER_SIGMA = 0.50
   const val WHITE_EDGE_EXTEND_PX = 1.0f
   const val PREVIEW_QUAD_SMOOTH_FRAMES = 5
   const val MIN_CORNER_ANGLE_DEG = 78f
@@ -147,7 +147,7 @@ object MagicPipelineConstants {
   )
 
   // Joker Mode (reference-card feature detection & Cover-Not-Multiply replacement)
-  const val JOKER_MIN_INLIERS = 25
+  const val JOKER_MIN_INLIERS = 20
   const val JOKER_MAX_TILT_DEGREES = 35f
   const val JOKER_MAX_SKEW_DEGREES = 28f
   const val JOKER_MIN_ASPECT_RATIO = 0.48f
@@ -156,7 +156,7 @@ object MagicPipelineConstants {
   const val JOKER_MAX_CORNER_ANGLE_DEG = 130f
   const val JOKER_MIN_AREA_FRAC = 0.06f
   const val JOKER_MAX_AREA_FRAC = 0.94f
-  const val JOKER_READY_HOLD_MS = 300L
+  const val JOKER_READY_HOLD_MS = 200L
   const val JOKER_PREVIEW_MAX_DIM = 640
   const val JOKER_CAPTURE_MAX_DIM = 1280
   const val JOKER_LEAK_DILATE_PX = 4
