@@ -117,6 +117,7 @@ object BlankCardProcessor {
     val resultBitmap: Bitmap,
     val timings: PipelineTimings,
     val coverageOk: Boolean = true,
+    val handPreserved: Boolean = true,
   )
 
   data class FittedLine2D(
@@ -532,13 +533,62 @@ object BlankCardProcessor {
     onStageChanged?.invoke(ProcessingProgressStage.FINISHING)
 
     val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).roundToInt()
+    var activeHandMask = unifiedHandMask
     compositeRoiWithShadowsAndOccluders(
       pool = pool,
       basePts = basePts,
-      occluderMask = unifiedHandMask,
+      occluderMask = activeHandMask,
       paperAvgLuma = paperAvg,
       paperBgr = doubleArrayOf(sceneStats.paperB, sceneStats.paperG, sceneStats.paperR),
     )
+
+    var handValidation =
+      HandPreservationValidator.validateHandPreservationPure(
+        origRoiBgr = pool.roiOrigBytes,
+        outRoiBgr = pool.outBgrBytes,
+        handMask = activeHandMask,
+        cardMask = pool.cardMaskBytes,
+        outerMask = pool.outerMaskBytes,
+        roiW = roiW,
+        roiH = roiH,
+      )
+    if (!handValidation.passed) {
+      Log.w(TAG, "BlankCard hand check failed (${handValidation.failureReason}); rejecting & retrying with reinforced hand separation")
+      val reinforced =
+        HandPreservationValidator.reinforceHandMaskWithExteriorSkinPure(
+          origRoiBgr = pool.roiOrigBytes,
+          existingHandMask = activeHandMask,
+          cardMask = pool.cardMaskBytes,
+          outerMask = pool.outerMaskBytes,
+          roiW = roiW,
+          roiH = roiH,
+        )
+      if (reinforced != null) {
+        activeHandMask = reinforced
+        compositeRoiWithShadowsAndOccluders(
+          pool = pool,
+          basePts = basePts,
+          occluderMask = activeHandMask,
+          paperAvgLuma = paperAvg,
+          paperBgr = doubleArrayOf(sceneStats.paperB, sceneStats.paperG, sceneStats.paperR),
+        )
+      }
+      HandPreservationValidator.enforceExactHandCoreLockPure(
+        origRoiBgr = pool.roiOrigBytes,
+        outRoiBgr = pool.outBgrBytes,
+        handMask = activeHandMask,
+      )
+      handValidation =
+        HandPreservationValidator.validateHandPreservationPure(
+          origRoiBgr = pool.roiOrigBytes,
+          outRoiBgr = pool.outBgrBytes,
+          handMask = activeHandMask,
+          cardMask = pool.cardMaskBytes,
+          outerMask = pool.outerMaskBytes,
+          roiW = roiW,
+          roiH = roiH,
+        )
+    }
 
     val composedMat = Mat(roiH, roiW, CvType.CV_8UC3)
     composedMat.put(0, 0, pool.outBgrBytes)
@@ -576,7 +626,7 @@ object BlankCardProcessor {
       val outSnap = outBitmap.copy(Bitmap.Config.ARGB_8888, false)
       val flatCardBmp = matBgrToBitmap(pool.flatBlankBgr)
       val illumMapBmp = matBgrToBitmap(pool.flatIllumBgr)
-      val occCopy = unifiedHandMask?.copyOf() ?: ByteArray(roiW * roiH)
+      val occCopy = activeHandMask?.copyOf() ?: ByteArray(roiW * roiH)
       val cardMaskCopy = pool.cardMaskBytes.copyOf()
       val quadCopy = target.quad
       val roiCopy = AndroidRect(roiRect)
@@ -608,7 +658,7 @@ object BlankCardProcessor {
     hCardToRoi.release()
     illumResult.illumMap.release()
 
-    PrintedCardOutput(outBitmap, timings, coverageOk = true)
+    PrintedCardOutput(outBitmap, timings, coverageOk = true, handPreserved = handValidation.passed)
   }
 
   internal fun matBgrToBitmap(bgr: Mat): Bitmap {
@@ -1276,7 +1326,7 @@ object BlankCardProcessor {
         val or_ = origBgr[p + 2].toInt() and 0xFF
 
         val oAlpha = if (occluderMask != null) (occluderMask[idx].toInt() and 0xFF) else 0
-        if (oAlpha >= 64) {
+        if (oAlpha >= 250) {
           outBgr[p] = ob.toByte()
           outBgr[p + 1] = og.toByte()
           outBgr[p + 2] = or_.toByte()
@@ -1285,14 +1335,18 @@ object BlankCardProcessor {
 
         val cAlpha = cardMask[idx].toInt() and 0xFF
         val outAlpha = outerMask[idx].toInt() and 0xFF
+        // Explicit editable card mask excludes foreground hand pixels
+        val editableCardAlpha =
+          if (occluderMask != null && oAlpha > 0) ((cAlpha * (255 - oAlpha) + 127) / 255) else cAlpha
 
         var cb: Int
         var cg: Int
         var cr: Int
 
-        if (cAlpha == 0) {
+        if (editableCardAlpha == 0) {
           cb = ob; cg = og; cr = or_
-          if (contactShadow != null) {
+          // Never cast card-edge contact shadow onto foreground finger pixels
+          if (contactShadow != null && oAlpha < 192) {
             val cs = (contactShadow[idx].toInt() and 0xFF) / 255f
             if (cs > 0.02f) {
               val shade = (1f - cs * contactOpacity).coerceIn(0.75f, 1f)
@@ -1306,13 +1360,13 @@ object BlankCardProcessor {
           val wg = warpedPrintedBgr[p + 1].toInt() and 0xFF
           val wr = warpedPrintedBgr[p + 2].toInt() and 0xFF
 
-          if (cAlpha >= 255) {
+          if (editableCardAlpha >= 255) {
             cb = wb; cg = wg; cr = wr
           } else {
-            val invC = 255 - cAlpha
-            cb = (wb * cAlpha + ob * invC + 127) / 255
-            cg = (wg * cAlpha + og * invC + 127) / 255
-            cr = (wr * cAlpha + or_ * invC + 127) / 255
+            val invC = 255 - editableCardAlpha
+            cb = (wb * editableCardAlpha + ob * invC + 127) / 255
+            cg = (wg * editableCardAlpha + og * invC + 127) / 255
+            cr = (wr * editableCardAlpha + or_ * invC + 127) / 255
           }
 
           // Subtle thin 1 px edge line for card thickness along outer boundary bevel
@@ -1336,6 +1390,14 @@ object BlankCardProcessor {
               cr = (cr * shadowScale).roundToInt()
             }
           }
+        }
+
+        // Pixel-exact finger overlay strictly in front
+        if (oAlpha > 0) {
+          val invO = 255 - oAlpha
+          cb = (ob * oAlpha + cb * invO + 127) / 255
+          cg = (og * oAlpha + cg * invO + 127) / 255
+          cr = (or_ * oAlpha + cr * invO + 127) / 255
         }
 
         outBgr[p] = cb.toByte()

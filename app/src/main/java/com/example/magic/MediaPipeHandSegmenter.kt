@@ -451,6 +451,7 @@ object MediaPipeHandSegmenter {
       var tail = 0
       var compSize = 0
       var quadOverlap = 0
+      var exteriorCount = 0
       var hitsLandmark = false
 
       visited[start] = true
@@ -459,7 +460,7 @@ object MediaPipeHandSegmenter {
       while (head < tail) {
         val idx = queue[head++]
         compPixels[compSize++] = idx
-        if (insideQuad[idx]) quadOverlap++
+        if (insideQuad[idx]) quadOverlap++ else exteriorCount++
         if (landmarkMask != null && landmarkMask[idx]) hitsLandmark = true
 
         val cx = idx % w
@@ -482,7 +483,10 @@ object MediaPipeHandSegmenter {
         }
       }
 
-      val landmarkOk = landmarkMask == null || hitsLandmark
+      val landmarkOk =
+        landmarkMask == null ||
+          hitsLandmark ||
+          (exteriorCount >= 8 && quadOverlap >= minQuadOverlapPx)
       if (compSize >= minComponentArea && quadOverlap >= minQuadOverlapPx && landmarkOk) {
         for (k in 0 until compSize) {
           out[compPixels[k]] = 255.toByte()
@@ -545,14 +549,14 @@ object MediaPipeHandSegmenter {
         }
       }
 
-      if (exteriorCount >= 3 && interiorCount >= 3) {
+      if (exteriorCount >= 2 && interiorCount >= 2) {
         for (k in 0 until compSize) {
           out[comp[k]] = 255.toByte()
         }
         keptTotal += compSize
       }
     }
-    return if (keptTotal >= 8) out else null
+    return if (keptTotal >= 6) out else null
   }
 
   /**
@@ -932,7 +936,11 @@ object MediaPipeHandSegmenter {
 
         val bgSpread = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
         val clearlyNeutralWhiteCard =
-          bgSpread <= 32f && pxSpread <= 12 && yVal >= max(165f, bgLuma - 14f) && chromaDiff < 6.5f
+          bgSpread <= 32f &&
+            pxSpread <= 10 &&
+            yVal >= max(168f, bgLuma - 12f) &&
+            chromaDiff < 5.0f &&
+            dBg <= dSkin * 0.90f
         val isFg =
           !clearlyNeutralWhiteCard &&
             if (bgSpread <= 32f) {

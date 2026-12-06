@@ -71,6 +71,7 @@ object JokerCardProcessor {
     val timings: PipelineTimings,
     val leakRatioAfterCover: Double = 0.0,
     val retriedForLeak: Boolean = false,
+    val handPreserved: Boolean = true,
   )
 
   fun locateAndVerify(
@@ -365,6 +366,7 @@ object JokerCardProcessor {
     val bboxW = bx1 - bx0
     val bboxH = by1 - by0
 
+    var activeHandMask = unifiedHandMask
     var maskInsetPx = MagicPipelineConstants.FINAL_MASK_INSET_PX
     buildMasksAndComposite(
       pool = pool,
@@ -378,7 +380,7 @@ object JokerCardProcessor {
       workH = workH,
       hCardToRoi = hCardToRoi,
       basePts = basePts,
-      unifiedHandMask = unifiedHandMask,
+      unifiedHandMask = activeHandMask,
       sceneStats = sceneStats,
       insetPx = maskInsetPx,
     )
@@ -396,7 +398,7 @@ object JokerCardProcessor {
       workW = workW,
       workH = workH,
       printedFlatBytes = pool.printedFlatBytes,
-      unifiedHandMask = unifiedHandMask,
+      unifiedHandMask = activeHandMask,
       model = model,
     )
 
@@ -417,7 +419,7 @@ object JokerCardProcessor {
         workH = workH,
         hCardToRoi = hCardToRoi,
         basePts = basePts,
-        unifiedHandMask = unifiedHandMask,
+        unifiedHandMask = activeHandMask,
         sceneStats = sceneStats,
         insetPx = maskInsetPx,
       )
@@ -429,9 +431,67 @@ object JokerCardProcessor {
         workW = workW,
         workH = workH,
         printedFlatBytes = pool.printedFlatBytes,
-        unifiedHandMask = unifiedHandMask,
+        unifiedHandMask = activeHandMask,
         model = model,
       )
+    }
+
+    // Validate exact hand & finger preservation against original ROI; reject & retry if changed
+    var handValidation =
+      HandPreservationValidator.validateHandPreservationPure(
+        origRoiBgr = pool.roiOrigBytes,
+        outRoiBgr = pool.outBgrBytes,
+        handMask = activeHandMask,
+        cardMask = pool.cardMaskBytes,
+        outerMask = pool.outerMaskBytes,
+        roiW = roiW,
+        roiH = roiH,
+      )
+    if (!handValidation.passed) {
+      Log.w(TAG, "Joker hand check failed (${handValidation.failureReason}); rejecting & retrying with reinforced hand separation")
+      val reinforced =
+        HandPreservationValidator.reinforceHandMaskWithExteriorSkinPure(
+          origRoiBgr = pool.roiOrigBytes,
+          existingHandMask = activeHandMask,
+          cardMask = pool.cardMaskBytes,
+          outerMask = pool.outerMaskBytes,
+          roiW = roiW,
+          roiH = roiH,
+        )
+      if (reinforced != null) {
+        activeHandMask = reinforced
+        buildMasksAndComposite(
+          pool = pool,
+          roiW = roiW,
+          roiH = roiH,
+          bx0 = bx0,
+          by0 = by0,
+          bboxW = bboxW,
+          bboxH = bboxH,
+          workW = workW,
+          workH = workH,
+          hCardToRoi = hCardToRoi,
+          basePts = basePts,
+          unifiedHandMask = activeHandMask,
+          sceneStats = sceneStats,
+          insetPx = maskInsetPx,
+        )
+      }
+      HandPreservationValidator.enforceExactHandCoreLockPure(
+        origRoiBgr = pool.roiOrigBytes,
+        outRoiBgr = pool.outBgrBytes,
+        handMask = activeHandMask,
+      )
+      handValidation =
+        HandPreservationValidator.validateHandPreservationPure(
+          origRoiBgr = pool.roiOrigBytes,
+          outRoiBgr = pool.outBgrBytes,
+          handMask = activeHandMask,
+          cardMask = pool.cardMaskBytes,
+          outerMask = pool.outerMaskBytes,
+          roiW = roiW,
+          roiH = roiH,
+        )
     }
 
     val composedMat = Mat(roiH, roiW, CvType.CV_8UC3)
@@ -470,7 +530,7 @@ object JokerCardProcessor {
       val outSnap = outBitmap.copy(Bitmap.Config.ARGB_8888, false)
       val flatCardBmp = BlankCardProcessor.matBgrToBitmap(pool.flatBlankBgr)
       val illumMapBmp = BlankCardProcessor.matBgrToBitmap(pool.flatIllumBgr)
-      val occCopy = unifiedHandMask?.copyOf() ?: ByteArray(roiW * roiH)
+      val occCopy = activeHandMask?.copyOf() ?: ByteArray(roiW * roiH)
       val cardMaskCopy = pool.cardMaskBytes.copyOf()
       val quadCopy = target.quad
       val roiCopy = AndroidRect(roiRect)
@@ -502,7 +562,13 @@ object JokerCardProcessor {
     hCardToRoi.release()
     illumResult.illumMap.release()
 
-    return JokerPrintedOutput(outBitmap, timings, leakRatioAfterCover = leakRatio, retriedForLeak = retried)
+    return JokerPrintedOutput(
+      resultBitmap = outBitmap,
+      timings = timings,
+      leakRatioAfterCover = leakRatio,
+      retriedForLeak = retried,
+      handPreserved = handValidation.passed,
+    )
   }
 
   private fun buildMasksAndComposite(
