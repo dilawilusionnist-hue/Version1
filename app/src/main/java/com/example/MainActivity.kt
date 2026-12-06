@@ -37,13 +37,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.MagicRepository
 import com.example.instagram.FacebookPublishState
 import com.example.instagram.InstagramPublishState
+import com.example.magic.DetectionMode
 import com.example.model.GalleryPhoto
+import com.example.model.PerformanceCardType
 import com.example.ui.screens.AfterUnlockBackgroundScreen
 import com.example.ui.screens.ArmedPhotoScreen
 import com.example.ui.screens.BlackoutScreen
 import com.example.ui.screens.CameraScreen
 import com.example.ui.screens.CapturedCameraPayload
 import com.example.ui.screens.CardAssetGalleryScreen
+import com.example.ui.screens.CardSelectionScreen
 import com.example.ui.screens.DetectingCardScreen
 import com.example.ui.screens.DetectionFailedScreen
 import com.example.ui.screens.FakeLockScreen
@@ -154,6 +157,7 @@ private fun ArcanaAppRoot(
   val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
   val assetValidationSummary by viewModel.assetValidationSummary.collectAsStateWithLifecycle()
   val all52State by viewModel.all52TestState.collectAsStateWithLifecycle()
+  val detectionMode by viewModel.detectionMode.collectAsStateWithLifecycle()
 
   val cameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -343,11 +347,16 @@ private fun ArcanaAppRoot(
           facebookPublishState = facebookPublishState,
           galleryPhotos = galleryPhotos,
           autoCaptureEnabled = autoCaptureEnabled,
+          detectionMode = detectionMode,
           pinDigits = pinDigits,
           wrongPinShakeTrigger = wrongPinShakeTrigger,
           showWrongPinText = showWrongPinText,
           statusBanner = statusBanner,
           onClearStatusBanner = { viewModel.clearStatusBanner() },
+          onSelectCardType = { type -> viewModel.selectPerformanceCardType(type) },
+          onStartCameraWithCardType = { type -> viewModel.startCameraWithCardType(type) },
+          onReturnToCardSelection = { viewModel.returnToCardSelection() },
+          onDetectionModeChanged = { mode -> viewModel.setDetectionMode(mode) },
           onPhotoCaptured = { payload -> viewModel.onPhotoCaptured(payload) },
           onRetake = { viewModel.retakePhoto() },
           onBlackScreenTap = { viewModel.onBlackScreenTapped() },
@@ -426,11 +435,16 @@ private fun PerformanceFlowHost(
   facebookPublishState: FacebookPublishState,
   galleryPhotos: List<GalleryPhoto>,
   autoCaptureEnabled: Boolean,
+  detectionMode: DetectionMode,
   pinDigits: String,
   wrongPinShakeTrigger: Int,
   showWrongPinText: Boolean,
   statusBanner: String?,
   onClearStatusBanner: () -> Unit,
+  onSelectCardType: (PerformanceCardType) -> Unit,
+  onStartCameraWithCardType: (PerformanceCardType) -> Unit,
+  onReturnToCardSelection: () -> Unit,
+  onDetectionModeChanged: (DetectionMode) -> Unit,
   onPhotoCaptured: (CapturedCameraPayload) -> Unit,
   onRetake: () -> Unit,
   onBlackScreenTap: () -> Unit,
@@ -450,11 +464,23 @@ private fun PerformanceFlowHost(
 ) {
   Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
     when (stage) {
+      is PerformanceStage.SelectCardType -> {
+        CardSelectionScreen(
+          selectedType = stage.selectedType,
+          onSelectType = onSelectCardType,
+          onContinueToCamera = onStartCameraWithCardType,
+          onBack = onBackToHome,
+        )
+      }
+
       is PerformanceStage.Camera -> {
         CameraScreen(
+          cardType = stage.cardType,
           autoCaptureEnabled = autoCaptureEnabled,
+          detectionMode = detectionMode,
+          onDetectionModeChanged = onDetectionModeChanged,
           onPhotoCaptured = onPhotoCaptured,
-          onBack = onBackToHome,
+          onBack = onReturnToCardSelection,
         )
       }
 

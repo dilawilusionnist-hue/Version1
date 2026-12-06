@@ -69,6 +69,9 @@ import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.model.ProcessingProgressStage
 import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.MindPrintPurple
+import com.example.ui.theme.MindPrintPurpleBorder
+import com.example.ui.theme.MindPrintPurpleBright
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianBorder
@@ -394,6 +397,14 @@ fun ResultScreen(
   var scale by remember(photo.id) { mutableFloatStateOf(1f) }
   var offset by remember(photo.id) { mutableStateOf(Offset.Zero) }
   var showControls by remember(photo.id) { mutableStateOf(true) }
+  val hasOriginal =
+    remember(photo.id, photo.originalFilePath) {
+      val path = photo.originalFilePath
+      path != null && File(path).let { it.exists() && it.length() > 0L }
+    }
+  var showOriginal by remember(photo.id) { mutableStateOf(false) }
+  val displayedFile =
+    if (showOriginal && hasOriginal) File(photo.originalFilePath!!) else File(photo.filePath)
 
   Box(
     modifier =
@@ -402,7 +413,7 @@ fun ResultScreen(
         .background(Color.Black)
         .testTag("result_screen"),
   ) {
-    // Full-screen zoomable generated photo (single-tap toggles controls for pure full-screen reveal)
+    // Full-screen zoomable generated/original photo (single-tap toggles controls)
     Box(
       modifier =
         Modifier
@@ -431,8 +442,10 @@ fun ResultScreen(
       contentAlignment = Alignment.Center,
     ) {
       AsyncImage(
-        model = File(photo.filePath),
-        contentDescription = "Generated trick photo",
+        model = displayedFile,
+        contentDescription =
+          if (showOriginal && hasOriginal) "Original captured photo"
+          else "Generated trick photo",
         contentScale = ContentScale.Fit,
         modifier =
           Modifier
@@ -692,6 +705,71 @@ fun ResultScreen(
               textAlign = TextAlign.Center,
               modifier = Modifier.padding(bottom = 6.dp).testTag("result_timings_text"),
             )
+          }
+
+          if (hasOriginal) {
+            Row(
+              modifier =
+                Modifier
+                  .fillMaxWidth()
+                  .padding(bottom = 8.dp)
+                  .testTag("result_compare_toggle"),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              OutlinedButton(
+                onClick = { showOriginal = false },
+                border =
+                  BorderStroke(
+                    1.dp,
+                    if (!showOriginal) MindPrintPurpleBright else ObsidianBorder,
+                  ),
+                colors =
+                  ButtonDefaults.outlinedButtonColors(
+                    containerColor =
+                      if (!showOriginal) MindPrintPurple.copy(alpha = 0.24f) else ObsidianCard,
+                  ),
+                shape = RoundedCornerShape(12.dp),
+                modifier =
+                  Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("result_compare_generated_button"),
+              ) {
+                Text(
+                  text = stringResource(R.string.action_view_generated),
+                  color = if (!showOriginal) MindPrintPurpleBright else MutedText,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                )
+              }
+
+              OutlinedButton(
+                onClick = { showOriginal = true },
+                border =
+                  BorderStroke(
+                    1.dp,
+                    if (showOriginal) ChampagneGold else ObsidianBorder,
+                  ),
+                colors =
+                  ButtonDefaults.outlinedButtonColors(
+                    containerColor =
+                      if (showOriginal) ChampagneGold.copy(alpha = 0.20f) else ObsidianCard,
+                  ),
+                shape = RoundedCornerShape(12.dp),
+                modifier =
+                  Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("result_compare_original_button"),
+              ) {
+                Text(
+                  text = stringResource(R.string.action_view_original),
+                  color = if (showOriginal) ChampagneGold else MutedText,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                )
+              }
+            }
           }
 
           // Fallback manual intent share buttons (Feed, Story, Facebook) always available

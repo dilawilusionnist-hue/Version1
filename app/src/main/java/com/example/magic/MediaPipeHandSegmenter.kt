@@ -904,24 +904,44 @@ object MediaPipeHandSegmenter {
         )
 
         val yVal = 0.299f * cr + 0.587f * cg + 0.114f * cb
+        val skinLuma = 0.299f * skinR + 0.587f * skinG + 0.114f * skinB
+        val bgLuma = 0.299f * bgR + 0.587f * bgG + 0.114f * bgB
+        val scR = skinR - skinLuma; val scB = skinB - skinLuma
+        val bcR = bgR - bgLuma; val bcB = bgB - bgLuma
+        val ccR = cr - yVal; val ccB = cb - yVal
+        val dSkinChroma = sqrt(
+          0.32f * (yVal - skinLuma) * (yVal - skinLuma) +
+            1.85f * ((ccR - scR) * (ccR - scR) + (ccB - scB) * (ccB - scB)),
+        )
+        val dBgChroma = sqrt(
+          0.32f * (yVal - bgLuma) * (yVal - bgLuma) +
+            1.85f * ((ccR - bcR) * (ccR - bcR) + (ccB - bcB) * (ccB - bcB)),
+        )
+
         val ycbcrCb = 128f - 0.168736f * cr - 0.331264f * cg + 0.5f * cb
         val ycbcrCr = 128f + 0.5f * cr - 0.418688f * cg - 0.081312f * cb
         val (_, labA, labB) = rgbToLab8(cr, cg, cb)
         val chromaDiff = hypot(labA - paperA, labB - paperB)
+        val pxSpread = max(cr, max(cg, cb)) - min(cr, min(cg, cb))
 
         val hasSkinChroma =
           yVal >= 18f &&
             ((ycbcrCb in 74f..131f && ycbcrCr in 131f..182f && cr >= cb) ||
               (labA in 133f..180f && labB in 126f..178f && cr >= cb) ||
-              (chromaDiff >= 10.5f && cr >= cb - 2))
+              (chromaDiff >= 10.0f && cr >= cb - 2))
 
         val bgSpread = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
+        val clearlyNeutralWhiteCard =
+          bgSpread <= 32f && pxSpread <= 12 && yVal >= max(165f, bgLuma - 14f) && chromaDiff < 6.5f
         val isFg =
-          if (bgSpread <= 32f) {
-            dSkin + 6f < dBg || (hasSkinChroma && dSkin <= dBg * 1.10f)
-          } else {
-            hasSkinChroma || (dSkin + 10f < dBg)
-          }
+          !clearlyNeutralWhiteCard &&
+            if (bgSpread <= 32f) {
+              dSkin + 6f < dBg ||
+                dSkinChroma + 4.5f < dBgChroma ||
+                (hasSkinChroma && dSkin <= dBg * 1.12f)
+            } else {
+              hasSkinChroma || (dSkin + 10f < dBg) || (dSkinChroma + 6f < dBgChroma)
+            }
         if (isFg) {
           out[idx] = 255.toByte()
         }
@@ -1217,13 +1237,13 @@ object MediaPipeHandSegmenter {
       fullMat.put(0, 0, fullFilled)
 
       // Erode 1 px for guaranteed solid opaque finger/nail core without dilating onto white card halo
-      val featherPx = min(1.15, MagicPipelineConstants.HAND_MASK_CONTOUR_FEATHER_PX.toDouble())
+      val featherPx = min(1.05, MagicPipelineConstants.HAND_MASK_CONTOUR_FEATHER_PX.toDouble())
       val erodeK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
       val coreMat = Mat()
       Imgproc.erode(fullMat, coreMat, erodeK)
       erodeK.release()
 
-      // Gentle ~1.1 px contour AA centered on true snapped skin boundary (eliminates pale card halo)
+      // Gentle ~1.0 px contour AA centered on true snapped skin boundary (eliminates pale card halo)
       val blurredMat = Mat()
       Imgproc.GaussianBlur(fullMat, blurredMat, Size(0.0, 0.0), featherPx, featherPx, Core.BORDER_CONSTANT)
       fullMat.release()
@@ -1251,8 +1271,8 @@ object MediaPipeHandSegmenter {
               val pb = px and 0xFF
               val spread = max(pr, max(pg, pb)) - min(pr, min(pg, pb))
               val luma = 0.299f * pr + 0.587f * pg + 0.114f * pb
-              if (luma >= 140f && spread <= 22) {
-                alphaMask[i] = (a / 3).toByte()
+              if (luma >= 138f && spread <= 22) {
+                alphaMask[i] = (a / 4).toByte()
               }
             }
             if ((alphaMask[i].toInt() and 0xFF) > 0) hasForeground = true

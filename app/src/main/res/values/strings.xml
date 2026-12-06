@@ -89,4 +89,14 @@
     <string name="instagram_not_installed">Instagram app not found — opened share sheet</string>
     <string name="facebook_not_installed">Facebook app not found — opened share sheet</string>
     <string name="home_guide_icon_desc">Introduction and how to use guide</string>
+    <string name="select_card_type_title">Select Card Type</string>
+    <string name="select_card_type_subtitle">Choose the card in your spectator\'s hand before opening the camera</string>
+    <string name="card_type_white_title">White Card</string>
+    <string name="card_type_white_desc">Blank white face-up playing card</string>
+    <string name="card_type_joker_title">Joker Card</string>
+    <string name="card_type_joker_desc">Printed Bicycle Joker reference card</string>
+    <string name="card_type_selected_badge">Selected</string>
+    <string name="action_open_camera">Open Camera</string>
+    <string name="action_view_original">Original</string>
+    <string name="action_view_generated">Generated</string>
 </resources>

@@ -121,14 +121,22 @@ import com.example.R
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardDetectionDebugInfo
 import com.example.magic.DetectionMode
+import com.example.magic.JokerReferenceDetector
+import com.example.magic.JokerReferenceManager
 import com.example.magic.LiveCardAnalyzer
 import com.example.magic.LiveCardAnalyzer.LiveHint
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.MediaPipeHandSegmenter
 import com.example.magic.OpenCvInitializer
+import com.example.model.CardReadinessState
 import com.example.model.DetectedCardQuad
+import com.example.model.GuideBoxNormalized
+import com.example.model.PerformanceCardType
 import com.example.model.PointF2D
 import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.MindPrintPurple
+import com.example.ui.theme.MindPrintPurpleBorder
+import com.example.ui.theme.MindPrintPurpleBright
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianBorder
@@ -159,16 +167,19 @@ data class CapturedCameraPayload(
   val decodeMs: Long,
   val guideQuad: DetectedCardQuad,
   val previewQuad: DetectedCardQuad? = null,
+  val cardType: PerformanceCardType = PerformanceCardType.WHITE_CARD,
 )
 
 /**
  * Camera screen with a centered 5:7 RED -> GREEN live feedback zone (70% of screen width),
- * corner brackets, and small center target circle for aligning the blank white card.
+ * corner brackets, and small center target circle for aligning the spectator card.
+ * Supports locked [PerformanceCardType.WHITE_CARD] or [PerformanceCardType.JOKER_CARD] detection.
  * Manual shutter is always usable; when [autoCaptureEnabled] is ON, staying GREEN for 0.5 s
  * automatically triggers the exact same full-resolution capture path.
  */
 @Composable
 fun CameraScreen(
+  cardType: PerformanceCardType = PerformanceCardType.WHITE_CARD,
   autoCaptureEnabled: Boolean = false,
   detectionMode: DetectionMode = DetectionMode.CLASSIC,
   onDetectionModeChanged: (DetectionMode) -> Unit = {},
@@ -192,15 +203,18 @@ fun CameraScreen(
       hasCameraPermission = granted
     }
 
-  LaunchedEffect(Unit) {
+  LaunchedEffect(cardType) {
     if (!hasCameraPermission) {
       permissionLauncher.launch(Manifest.permission.CAMERA)
     }
-    // Pre-warm OpenCV, MediaPipe models, and 52 Bicycle assets in background when camera opens
+    // Pre-warm OpenCV, MediaPipe models, 52 Bicycle assets, and Joker features when needed
     withContext(Dispatchers.Default) {
       OpenCvInitializer.ensureLoaded()
       CardAssetLoader.preloadAllInBackground(context)
       MediaPipeHandSegmenter.warmUp(context)
+      if (cardType == PerformanceCardType.JOKER_CARD) {
+        JokerReferenceManager.ensureReady(context)
+      }
     }
   }
 
@@ -242,12 +256,21 @@ fun CameraScreen(
   var tapFocusPoint by remember { mutableStateOf<Offset?>(null) }
 
   var liveHint by remember { mutableStateOf(LiveHint.CARD_NOT_DETECTED) }
+  var customHintText by remember { mutableStateOf<String?>(null) }
   var softHint by remember { mutableStateOf<LiveHint?>(null) }
-  var debugInfo by remember { mutableStateOf(CardDetectionDebugInfo(mode = detectionMode)) }
+  var debugInfo by remember(cardType) {
+    mutableStateOf(
+      CardDetectionDebugInfo(
+        mode = if (cardType == PerformanceCardType.JOKER_CARD) DetectionMode.JOKER else detectionMode,
+      ),
+    )
+  }
   var showDebugHud by remember { mutableStateOf(false) }
   var isZoneGreen by remember { mutableStateOf(false) }
   var readySinceMs by remember { mutableLongStateOf(0L) }
   val latestDetectionMode by rememberUpdatedState(detectionMode)
+  val latestCardType by rememberUpdatedState(cardType)
+  val jokerDetector = remember { JokerReferenceDetector() }
 
   var viewWidthPxState by remember { mutableFloatStateOf(1f) }
   var viewHeightPxState by remember { mutableFloatStateOf(1f) }
@@ -415,6 +438,7 @@ fun CameraScreen(
               decodeMs = decoded.decodeMs,
               guideQuad = guideQuad,
               previewQuad = averagedPreviewSnapshot,
+              cardType = latestCardType,
             ),
           )
         } else {
@@ -434,11 +458,13 @@ fun CameraScreen(
     }
   }
 
-  LaunchedEffect(lensFacing) {
+  LaunchedEffect(lensFacing, cardType) {
     liveHint = LiveHint.CARD_NOT_DETECTED
+    customHintText = null
     isZoneGreen = false
     readySinceMs = 0L
     readyQuadHistory.clear()
+    jokerDetector.resetPreviewSmoothing()
 
     val providerFuture = ProcessCameraProvider.getInstance(context)
     providerFuture.addListener(
@@ -474,21 +500,80 @@ fun CameraScreen(
           }
           lastAnalyzedMs.set(now)
 
+          val activeCardType = latestCardType
+          val mirror = lensFacing == CameraSelector.LENS_FACING_FRONT
+
+          var jokerCustomTip: String? = null
           val result =
             try {
-              LiveCardAnalyzer.analyzePreviewFrameWithQuad(
-                image = image,
-                mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
-                viewWidth = viewWidthPxState,
-                viewHeight = viewHeightPxState,
-                frameWidth = frameWidthPxState,
-                frameHeight = frameHeightPxState,
-                mode = latestDetectionMode,
-              )
+              when (activeCardType) {
+                PerformanceCardType.WHITE_CARD -> {
+                  LiveCardAnalyzer.analyzePreviewFrameWithQuad(
+                    image = image,
+                    mirror = mirror,
+                    viewWidth = viewWidthPxState,
+                    viewHeight = viewHeightPxState,
+                    frameWidth = frameWidthPxState,
+                    frameHeight = frameHeightPxState,
+                    mode = latestDetectionMode,
+                  )
+                }
+
+                PerformanceCardType.JOKER_CARD -> {
+                  if (!OpenCvInitializer.ensureLoaded()) {
+                    LiveCardAnalyzer.LiveAnalysisResult(
+                      hint = LiveHint.CARD_NOT_DETECTED,
+                      debugInfo = CardDetectionDebugInfo(mode = DetectionMode.JOKER, failingGate = "OPENCV_LOADING"),
+                    )
+                  } else {
+                    val bgr = LiveCardAnalyzer.yuvImageProxyToUprightBgr(image, mirror)
+                    if (bgr == null) {
+                      jokerCustomTip = "Point camera at the Joker card"
+                      LiveCardAnalyzer.LiveAnalysisResult(
+                        hint = LiveHint.CARD_NOT_DETECTED,
+                        debugInfo = CardDetectionDebugInfo(mode = DetectionMode.JOKER, failingGate = "FRAME_EMPTY"),
+                      )
+                    } else {
+                      try {
+                        val imgW = bgr.cols().toFloat().coerceAtLeast(1f)
+                        val imgH = bgr.rows().toFloat().coerceAtLeast(1f)
+                        val fillScale = max(viewWidthPxState / imgW, viewHeightPxState / imgH).coerceAtLeast(1e-3f)
+                        val guideW = ((frameWidthPxState / fillScale) / imgW).coerceIn(0.25f, 0.94f)
+                        val guideH = ((frameHeightPxState / fillScale) / imgH).coerceIn(0.25f, 0.94f)
+                        val jokerState =
+                          jokerDetector.analyzeUprightMat(
+                            context = context,
+                            bgr = bgr,
+                            guideBox = GuideBoxNormalized(0.5f, 0.5f, guideW, guideH),
+                            nowMs = now,
+                          )
+                        jokerCustomTip = jokerState.tipText
+                        val mappedHint =
+                          when (jokerState.readiness) {
+                            CardReadinessState.READY -> LiveHint.READY
+                            CardReadinessState.HOLD_STEADY -> LiveHint.HOLD_STRAIGHT
+                            CardReadinessState.LOOKING -> LiveHint.CARD_NOT_DETECTED
+                          }
+                        LiveCardAnalyzer.LiveAnalysisResult(
+                          hint = mappedHint,
+                          normalizedQuad = jokerState.smoothedQuad,
+                          debugInfo = jokerState.diagnostics ?: CardDetectionDebugInfo(mode = DetectionMode.JOKER),
+                        )
+                      } finally {
+                        bgr.release()
+                      }
+                    }
+                  }
+                }
+              }
             } catch (_: Exception) {
               LiveCardAnalyzer.LiveAnalysisResult(
                 hint = LiveHint.CARD_NOT_DETECTED,
-                debugInfo = CardDetectionDebugInfo(mode = latestDetectionMode, failingGate = "ANALYZER_EXCEPTION"),
+                debugInfo =
+                  CardDetectionDebugInfo(
+                    mode = if (activeCardType == PerformanceCardType.JOKER_CARD) DetectionMode.JOKER else latestDetectionMode,
+                    failingGate = "ANALYZER_EXCEPTION",
+                  ),
               )
             } finally {
               image.close()
@@ -498,7 +583,16 @@ fun CameraScreen(
             if (isDisposed.get()) return@execute
             val hint = result.hint
             liveHint = hint
-            softHint = if (hint.isReady && latestDetectionMode == DetectionMode.ENHANCED) result.softHint else null
+            customHintText = if (activeCardType == PerformanceCardType.JOKER_CARD) jokerCustomTip else null
+            softHint =
+              if (activeCardType == PerformanceCardType.WHITE_CARD &&
+                hint.isReady &&
+                latestDetectionMode == DetectionMode.ENHANCED
+              ) {
+                result.softHint
+              } else {
+                null
+              }
             debugInfo = result.debugInfo
             val ts = SystemClock.elapsedRealtime()
             if (hint.isReady) {
@@ -511,7 +605,13 @@ fun CameraScreen(
                   readyQuadHistory.removeFirst()
                 }
               }
-              isZoneGreen = (ts - readySinceMs) >= MagicPipelineConstants.READY_HOLD_MS
+              val requiredHold =
+                if (activeCardType == PerformanceCardType.JOKER_CARD) {
+                  MagicPipelineConstants.JOKER_READY_HOLD_MS
+                } else {
+                  MagicPipelineConstants.READY_HOLD_MS
+                }
+              isZoneGreen = (ts - readySinceMs) >= requiredHold
             } else {
               readySinceMs = 0L
               isZoneGreen = false
@@ -684,6 +784,7 @@ fun CameraScreen(
       when {
         isZoneGreen && softHint != null -> "Ready • ${softHint!!.text}"
         isZoneGreen -> "Ready"
+        cardType == PerformanceCardType.JOKER_CARD && customHintText != null -> customHintText!!
         liveHint == LiveHint.READY -> "Hold steady..."
         else -> liveHint.text
       }
@@ -731,10 +832,43 @@ fun CameraScreen(
         ) {
           Icon(
             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-            contentDescription = "Back to home",
+            contentDescription = "Back to card selection",
             tint = Color.White,
           )
         }
+      }
+
+      Surface(
+        shape = RoundedCornerShape(50),
+        color =
+          if (cardType == PerformanceCardType.JOKER_CARD) {
+            MindPrintPurple.copy(alpha = 0.34f)
+          } else {
+            Color.Black.copy(alpha = 0.58f)
+          },
+        border =
+          BorderStroke(
+            1.dp,
+            if (cardType == PerformanceCardType.JOKER_CARD) {
+              MindPrintPurpleBright.copy(alpha = 0.75f)
+            } else {
+              Color.White.copy(alpha = 0.32f)
+            },
+          ),
+        modifier = Modifier.testTag("camera_card_type_pill"),
+      ) {
+        Text(
+          text =
+            if (cardType == PerformanceCardType.JOKER_CARD) {
+              stringResource(R.string.card_type_joker_title)
+            } else {
+              stringResource(R.string.card_type_white_title)
+            },
+          color = if (cardType == PerformanceCardType.JOKER_CARD) MindPrintPurpleBright else Color.White,
+          fontSize = 12.sp,
+          fontWeight = FontWeight.SemiBold,
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+        )
       }
 
       Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -859,6 +993,7 @@ fun CameraScreen(
 
     if (showDebugHud) {
       CameraDebugHudOverlay(
+        cardType = cardType,
         debugInfo = debugInfo,
         selectedMode = detectionMode,
         onSelectMode = { mode ->
@@ -878,6 +1013,7 @@ fun CameraScreen(
 
 @Composable
 private fun CameraDebugHudOverlay(
+  cardType: PerformanceCardType,
   debugInfo: CardDetectionDebugInfo,
   selectedMode: DetectionMode,
   onSelectMode: (DetectionMode) -> Unit,
@@ -887,7 +1023,15 @@ private fun CameraDebugHudOverlay(
   Surface(
     shape = RoundedCornerShape(20.dp),
     color = ObsidianCard.copy(alpha = 0.95f),
-    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
+    border =
+      BorderStroke(
+        1.dp,
+        if (cardType == PerformanceCardType.JOKER_CARD) {
+          MindPrintPurpleBorder
+        } else {
+          ChampagneGold.copy(alpha = 0.65f)
+        },
+      ),
     modifier = modifier.widthIn(max = 380.dp).fillMaxWidth(),
   ) {
     Column(
@@ -902,7 +1046,7 @@ private fun CameraDebugHudOverlay(
         Text(
           text = "Detection Debug HUD",
           style = MaterialTheme.typography.titleMedium,
-          color = ChampagneGold,
+          color = if (cardType == PerformanceCardType.JOKER_CARD) MindPrintPurpleBright else ChampagneGold,
           fontWeight = FontWeight.SemiBold,
         )
         Text(
@@ -921,8 +1065,15 @@ private fun CameraDebugHudOverlay(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
       ) {
+        DebugMetricLine(
+          "Card mode",
+          if (cardType == PerformanceCardType.JOKER_CARD) "Joker Card (Locked)" else "White Card (Locked)",
+        )
         DebugMetricLine("Threshold", debugInfo.thresholdSummary)
-        DebugMetricLine("Corners found", "${debugInfo.cornersFound}")
+        DebugMetricLine(
+          if (cardType == PerformanceCardType.JOKER_CARD) "Inliers" else "Corners found",
+          "${debugInfo.cornersFound}",
+        )
         DebugMetricLine(
           "Aspect ratio",
           if (debugInfo.aspectRatio > 0f) "%.3f (target 0.714)".format(debugInfo.aspectRatio) else "-",
@@ -935,54 +1086,63 @@ private fun CameraDebugHudOverlay(
           "Area %",
           "%.1f%% guide | %.1f%% frame".format(debugInfo.areaPercentOfGuide, debugInfo.areaPercentOfFrame),
         )
-        DebugMetricLine("Blank score", debugInfo.blankScore)
+        if (cardType == PerformanceCardType.WHITE_CARD) {
+          DebugMetricLine("Blank score", debugInfo.blankScore)
+        }
         DebugMetricLine("Failing gate", debugInfo.failingGate)
-        if (selectedMode == DetectionMode.ENHANCED) {
+        if (cardType == PerformanceCardType.WHITE_CARD && selectedMode == DetectionMode.ENHANCED) {
           DebugMetricLine("Soft hint", debugInfo.softAdvisory ?: "none (non-blocking)")
         }
       }
 
-      Spacer(modifier = Modifier.height(4.dp))
-      Text(
-        text = "Detection mode (Classic = restored baseline)",
-        style = MaterialTheme.typography.labelMedium,
-        color = SilverText,
-      )
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        DetectionMode.entries.forEach { mode ->
-          val isSelected = selectedMode == mode
-          OutlinedButton(
-            onClick = { onSelectMode(mode) },
-            border = BorderStroke(1.dp, if (isSelected) ChampagneGold else ObsidianBorder),
-            colors =
-              ButtonDefaults.outlinedButtonColors(
-                containerColor = if (isSelected) ChampagneGold.copy(alpha = 0.18f) else ObsidianBg,
-                contentColor = if (isSelected) ChampagneGold else SilverText,
-              ),
-            modifier =
-              Modifier
-                .weight(1f)
-                .height(48.dp)
-                .testTag("detection_mode_${mode.name.lowercase()}"),
-          ) {
-            Text(
-              text = if (mode == DetectionMode.CLASSIC) "Classic" else "Enhanced",
-              fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-            )
+      if (cardType == PerformanceCardType.WHITE_CARD) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+          text = "White card analyzer (Classic = restored baseline)",
+          style = MaterialTheme.typography.labelMedium,
+          color = SilverText,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          listOf(DetectionMode.CLASSIC, DetectionMode.ENHANCED).forEach { mode ->
+            val isSelected = selectedMode == mode
+            OutlinedButton(
+              onClick = { onSelectMode(mode) },
+              border = BorderStroke(1.dp, if (isSelected) ChampagneGold else ObsidianBorder),
+              colors =
+                ButtonDefaults.outlinedButtonColors(
+                  containerColor = if (isSelected) ChampagneGold.copy(alpha = 0.18f) else ObsidianBg,
+                  contentColor = if (isSelected) ChampagneGold else SilverText,
+                ),
+              modifier =
+                Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("detection_mode_${mode.name.lowercase()}"),
+            ) {
+              Text(
+                text = if (mode == DetectionMode.CLASSIC) "Classic" else "Enhanced",
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+              )
+            }
           }
         }
+        Text(
+          text = "In Enhanced mode, extra checks show soft hints only and never block Green or capture.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MutedText,
+        )
       }
-      Text(
-        text = "In Enhanced mode, extra checks show soft hints only and never block Green or capture.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MutedText,
-      )
+
       Button(
         onClick = onDismiss,
-        colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianBg),
+        colors =
+          ButtonDefaults.buttonColors(
+            containerColor = if (cardType == PerformanceCardType.JOKER_CARD) MindPrintPurple else ChampagneGold,
+            contentColor = if (cardType == PerformanceCardType.JOKER_CARD) Color.White else ObsidianBg,
+          ),
         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("debug_hud_close"),
       ) {
         Text("Close", fontWeight = FontWeight.SemiBold)

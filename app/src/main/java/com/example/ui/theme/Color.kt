@@ -17,3 +17,11 @@ val EmeraldSuccess = Color(0xFF3FB984)
 val SilverText = Color(0xFFF8F5EC)
 val MutedText = Color(0xFFA89F8D)
 val SubtleText = Color(0xFF706858)
+
+val MindPrintPurple = Color(0xFF9333EA)
+val MindPrintPurpleGlow = Color(0xFFA855F7)
+val MindPrintPurpleBright = Color(0xFFC084FC)
+val MindPrintPurpleSurface = Color(0xFF1A102B)
+val MindPrintPurpleCard = Color(0xFF140E21)
+val MindPrintPurpleBorder = Color(0xFF6B21A8)
+

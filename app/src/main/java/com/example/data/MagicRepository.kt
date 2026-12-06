@@ -26,12 +26,14 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.BlankCardProcessor
 import com.example.magic.DetectionMode
+import com.example.magic.JokerCardProcessor
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.PipelineVerifier
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
 import com.example.model.ProcessingProgressStage
+import com.example.model.VerifiedCardTarget
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -76,6 +78,7 @@ class MagicRepository(private val context: Context) {
   )
 
   private val galleryDir: File = File(context.filesDir, "gallery").apply { mkdirs() }
+  private val originalsDir: File = File(context.filesDir, "originals").apply { mkdirs() }
   private val lockBgFile: File = File(context.filesDir, "lock_background.jpg")
   private val afterUnlockBgFile: File = File(context.filesDir, "after_unlock_background.jpg")
   private val pendingCaptureFile: File = File(context.filesDir, "pending_capture.jpg")
@@ -227,11 +230,13 @@ class MagicRepository(private val context: Context) {
         val name = file.nameWithoutExtension
         val isPerf = name.startsWith("perf_")
         val ts = parseTimestampFromFileName(name) ?: file.lastModified()
+        val origFile = File(originalsDir, "orig_${file.name}")
         GalleryPhoto(
           id = file.name,
           filePath = file.absolutePath,
           timestampMillis = ts,
           isPerformancePhoto = isPerf,
+          originalFilePath = if (isPerf && origFile.exists() && origFile.length() > 0L) origFile.absolutePath else null,
         )
       }.sortedByDescending { it.timestampMillis }
 
@@ -334,6 +339,23 @@ class MagicRepository(private val context: Context) {
     decodeMs: Long,
     onStageChanged: (ProcessingProgressStage) -> Unit,
   ): PerformanceCommitResult =
+    commitPerformanceReveal(
+      target = VerifiedCardTarget.WhiteCard(target),
+      card = card,
+      origWidth = origWidth,
+      origHeight = origHeight,
+      decodeMs = decodeMs,
+      onStageChanged = onStageChanged,
+    )
+
+  suspend fun commitPerformanceReveal(
+    target: VerifiedCardTarget,
+    card: PlayingCard,
+    origWidth: Int,
+    origHeight: Int,
+    decodeMs: Long,
+    onStageChanged: (ProcessingProgressStage) -> Unit,
+  ): PerformanceCommitResult =
     withContext(Dispatchers.Default) {
       val (source, actualDecodeMs) =
         if (pendingCaptureFile.exists()) {
@@ -349,38 +371,58 @@ class MagicRepository(private val context: Context) {
         return@withContext PerformanceCommitResult(photo = null, timings = null)
       }
 
-      val output =
+      val (renderedBitmap, renderedTimings) =
         try {
-          BlankCardProcessor.renderPrintedCard(
-            context = context,
-            source = source,
-            target = target,
-            chosenCard = card,
-            decodeMs = actualDecodeMs,
-            detectMs = target.detectMs,
-            onStageChanged = onStageChanged,
-            debugOutputDir = debugPipelineDir,
-          )
+          when (target) {
+            is VerifiedCardTarget.WhiteCard -> {
+              val res =
+                BlankCardProcessor.renderPrintedCard(
+                  context = context,
+                  source = source,
+                  target = target.target,
+                  chosenCard = card,
+                  decodeMs = actualDecodeMs,
+                  detectMs = target.detectMs,
+                  onStageChanged = onStageChanged,
+                  debugOutputDir = debugPipelineDir,
+                )
+              res.resultBitmap to res.timings
+            }
+            is VerifiedCardTarget.JokerCard -> {
+              val res =
+                JokerCardProcessor.renderPrintedCard(
+                  context = context,
+                  source = source,
+                  target = target.target,
+                  chosenCard = card,
+                  decodeMs = actualDecodeMs,
+                  detectMs = target.detectMs,
+                  onStageChanged = onStageChanged,
+                  debugOutputDir = debugPipelineDir,
+                )
+              res.resultBitmap to res.timings
+            }
+          }
         } finally {
           source.recycle()
         }
 
       val saveTargetMax = min(max(origWidth, origHeight), MagicPipelineConstants.MAX_SAVE_PHOTO_DIM)
-      val workingMax = max(output.resultBitmap.width, output.resultBitmap.height)
+      val workingMax = max(renderedBitmap.width, renderedBitmap.height)
       val saveBitmap =
         if (saveTargetMax > workingMax + 120) {
           val scale = saveTargetMax.toFloat() / workingMax.toFloat()
-          val sw = (output.resultBitmap.width * scale).roundToInt().coerceAtLeast(1)
-          val sh = (output.resultBitmap.height * scale).roundToInt().coerceAtLeast(1)
+          val sw = (renderedBitmap.width * scale).roundToInt().coerceAtLeast(1)
+          val sh = (renderedBitmap.height * scale).roundToInt().coerceAtLeast(1)
           try {
-            output.resultBitmap.scale(sw, sh).also { scaled ->
-              if (scaled !== output.resultBitmap) output.resultBitmap.recycle()
+            renderedBitmap.scale(sw, sh).also { scaled ->
+              if (scaled !== renderedBitmap) renderedBitmap.recycle()
             }
           } catch (_: OutOfMemoryError) {
-            output.resultBitmap
+            renderedBitmap
           }
         } else {
-          output.resultBitmap
+          renderedBitmap
         }
 
       val savedPhoto =
@@ -388,6 +430,7 @@ class MagicRepository(private val context: Context) {
           val now = System.currentTimeMillis()
           val shortId = UUID.randomUUID().toString().take(6)
           val outFile = File(galleryDir, "perf_${now}_$shortId.jpg")
+          val originalArchiveFile = File(originalsDir, "orig_${outFile.name}")
           try {
             FileOutputStream(outFile).use { out ->
               saveBitmap.compress(Bitmap.CompressFormat.JPEG, GALLERY_JPEG_QUALITY, out)
@@ -396,6 +439,9 @@ class MagicRepository(private val context: Context) {
             saveBitmap.recycle()
           }
           if (pendingCaptureFile.exists()) {
+            runCatching {
+              pendingCaptureFile.copyTo(originalArchiveFile, overwrite = true)
+            }
             pendingCaptureFile.delete()
           }
           context.dataStore.edit { prefs -> prefs[KEY_LAST_PERF_ID] = outFile.name }
@@ -403,7 +449,7 @@ class MagicRepository(private val context: Context) {
           _galleryPhotos.value.firstOrNull { it.id == outFile.name }
         }
 
-      PerformanceCommitResult(photo = savedPhoto, timings = output.timings)
+      PerformanceCommitResult(photo = savedPhoto, timings = renderedTimings)
     }
 
   private fun decodeWorkingFileWithInSample(
@@ -611,6 +657,7 @@ class MagicRepository(private val context: Context) {
         if (target.exists() && target.delete()) {
           deleted = true
         }
+        File(originalsDir, "orig_$lastId").takeIf { it.exists() }?.delete()
       } else {
         val newestPerf = _galleryPhotos.value.firstOrNull { it.isPerformancePhoto }
         if (newestPerf != null) {
@@ -618,6 +665,7 @@ class MagicRepository(private val context: Context) {
           if (File(newestPerf.filePath).delete()) {
             deleted = true
           }
+          File(originalsDir, "orig_${newestPerf.id}").takeIf { it.exists() }?.delete()
         }
       }
 

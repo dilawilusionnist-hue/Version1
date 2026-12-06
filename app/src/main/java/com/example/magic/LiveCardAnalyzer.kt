@@ -1144,7 +1144,7 @@ object LiveCardAnalyzer {
     )
   }
 
-  private fun yuvImageProxyToUprightBgr(image: ImageProxy, mirror: Boolean): Mat? {
+  internal fun yuvImageProxyToUprightBgr(image: ImageProxy, mirror: Boolean): Mat? {
     val w = image.width
     val h = image.height
     if (w <= 0 || h <= 0 || image.planes.size < 3) return null

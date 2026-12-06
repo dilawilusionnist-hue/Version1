@@ -5,4 +5,5 @@ data class GalleryPhoto(
   val filePath: String,
   val timestampMillis: Long,
   val isPerformancePhoto: Boolean,
+  val originalFilePath: String? = null,
 )

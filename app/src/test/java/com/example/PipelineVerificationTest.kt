@@ -13,6 +13,7 @@ import com.example.magic.MediaPipeHandSegmenter
 import com.example.magic.OpenCvInitializer
 import com.example.magic.PipelineVerifier
 import com.example.model.DetectedCardQuad
+import com.example.model.PerformanceCardType
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
 import com.example.model.PointF2D
@@ -605,7 +606,15 @@ class PipelineVerificationTest {
       assertEquals(null, MagicRepository.normalizeInstagramUrl("   "))
 
       vm.openPerformance()
-      assertEquals(AppDestination.Performance(PerformanceStage.Camera), vm.destination.value)
+      assertEquals(
+        AppDestination.Performance(PerformanceStage.SelectCardType(PerformanceCardType.WHITE_CARD)),
+        vm.destination.value,
+      )
+      vm.startCameraWithCardType(PerformanceCardType.WHITE_CARD)
+      assertEquals(
+        AppDestination.Performance(PerformanceStage.Camera(PerformanceCardType.WHITE_CARD)),
+        vm.destination.value,
+      )
 
       repo.setOnlineModeEnabled(false)
       repo.setInstagramShareTarget(InstagramShareTarget.FEED)

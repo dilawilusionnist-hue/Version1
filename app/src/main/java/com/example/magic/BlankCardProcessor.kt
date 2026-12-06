@@ -759,6 +759,10 @@ object BlankCardProcessor {
 
     val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).toFloat().coerceAtLeast(90f)
     val blackLift = ((sceneStats.shadowFloor.toFloat() / paperAvg) * 0.30f * 255f).coerceIn(6f, 30f)
+    // Ambient-tinted black-lift so printed ink blacks pick up the exact scene lighting temperature
+    val blackLiftB = (blackLift * (sceneStats.paperB.toFloat() / paperAvg).coerceIn(0.90f, 1.10f)).coerceIn(5f, 34f)
+    val blackLiftG = (blackLift * (sceneStats.paperG.toFloat() / paperAvg).coerceIn(0.90f, 1.10f)).coerceIn(5f, 34f)
+    val blackLiftR = (blackLift * (sceneStats.paperR.toFloat() / paperAvg).coerceIn(0.90f, 1.10f)).coerceIn(5f, 34f)
 
     val cropX = (targetW * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(3, targetW / 8)
     val cropY = (targetH * MagicPipelineConstants.ASSET_BORDER_CROP_FRAC).roundToInt().coerceIn(3, targetH / 8)
@@ -819,10 +823,10 @@ object BlankCardProcessor {
           val cb = nb + (255f - nb) * weaveFade
           val cg = ng + (255f - ng) * weaveFade
           val cr = nr + (255f - nr) * weaveFade
-          // Neutral black-lift only; scene illumination map supplies the exact paper color/tint cleanly once
-          val ob = (blackLift + (cb / 255f) * (255f - blackLift)).roundToInt().coerceIn(0, 255)
-          val og = (blackLift + (cg / 255f) * (255f - blackLift)).roundToInt().coerceIn(0, 255)
-          val or_ = (blackLift + (cr / 255f) * (255f - blackLift)).roundToInt().coerceIn(0, 255)
+          // Ambient-tinted black-lift + scene illumination map supply matching ink temperature without harsh clipping
+          val ob = (blackLiftB + (cb / 255f) * (255f - blackLiftB)).roundToInt().coerceIn(0, 255)
+          val og = (blackLiftG + (cg / 255f) * (255f - blackLiftG)).roundToInt().coerceIn(0, 255)
+          val or_ = (blackLiftR + (cr / 255f) * (255f - blackLiftR)).roundToInt().coerceIn(0, 255)
           scaledBytes[p] = ob.toByte()
           scaledBytes[p + 1] = og.toByte()
           scaledBytes[p + 2] = or_.toByte()
@@ -1137,31 +1141,41 @@ object BlankCardProcessor {
       sigma = MagicPipelineConstants.CONTACT_SHADOW_BLUR_SIGMA,
     )
 
-    val fingerShadow =
-      if (occluderMask != null) {
-        val occCardOnly = ByteArray(byteCount1)
-        for (i in 0 until byteCount1) {
-          val cA = pool.cardMaskBytes[i].toInt() and 0xFF
-          val oA = occluderMask[i].toInt() and 0xFF
-          occCardOnly[i] = if (cA > 64 && oA > 64) 255.toByte() else 0
-        }
-        val occMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, occCardOnly) }
-        val res =
-          buildBlurredShiftMask(
-            srcMask = occMat,
-            roiW = roiW,
-            roiH = roiH,
-            dx = MagicPipelineConstants.FINGER_SHADOW_OFFSET_X,
-            dy = MagicPipelineConstants.FINGER_SHADOW_OFFSET_Y,
-            sigma = MagicPipelineConstants.FINGER_SHADOW_BLUR_SIGMA,
-          )
-        occMat.release()
-        res
-      } else {
-        null
+    val fingerShadow: ByteArray?
+    val fingerContactShadow: ByteArray?
+    if (occluderMask != null) {
+      val occCardOnly = ByteArray(byteCount1)
+      for (i in 0 until byteCount1) {
+        val cA = pool.cardMaskBytes[i].toInt() and 0xFF
+        val oA = occluderMask[i].toInt() and 0xFF
+        occCardOnly[i] = if (cA > 64 && oA > 64) 255.toByte() else 0
       }
+      val occMat = Mat(roiH, roiW, CvType.CV_8UC1).apply { put(0, 0, occCardOnly) }
+      fingerShadow =
+        buildBlurredShiftMask(
+          srcMask = occMat,
+          roiW = roiW,
+          roiH = roiH,
+          dx = MagicPipelineConstants.FINGER_SHADOW_OFFSET_X,
+          dy = MagicPipelineConstants.FINGER_SHADOW_OFFSET_Y,
+          sigma = MagicPipelineConstants.FINGER_SHADOW_BLUR_SIGMA,
+        )
+      fingerContactShadow =
+        buildBlurredShiftMask(
+          srcMask = occMat,
+          roiW = roiW,
+          roiH = roiH,
+          dx = 0,
+          dy = 1,
+          sigma = 2.6,
+        )
+      occMat.release()
+    } else {
+      fingerShadow = null
+      fingerContactShadow = null
+    }
 
-    // Layer order: contact shadow + card face + 1px bevel + finger shadow -> card_composite ONLY;
+    // Layer order: contact shadow + card face + 1px bevel + finger contact/cast shadow -> card_composite ONLY;
     // Final blend: out = M * orig + (1 - M) * card_composite (0 diff inside eroded M).
     compositeRoiWithMasksPure(
       origBgr = pool.roiOrigBytes,
@@ -1177,6 +1191,7 @@ object BlankCardProcessor {
       y0 = minY,
       x1 = maxX,
       y1 = maxY,
+      fingerContactShadow = fingerContactShadow,
     )
 
     // Scan 6px perimeter ring outside card & outside M for leftover old-card slivers and inpaint
@@ -1245,6 +1260,7 @@ object BlankCardProcessor {
     y0: Int,
     x1: Int,
     y1: Int,
+    fingerContactShadow: ByteArray? = null,
   ) {
     val contactOpacity = MagicPipelineConstants.CONTACT_SHADOW_OPACITY
     val fingerShadowOpacity = MagicPipelineConstants.FINGER_SHADOW_OPACITY
@@ -1307,11 +1323,14 @@ object BlankCardProcessor {
             cr = (cr * rimFactor).roundToInt()
           }
 
-          // Soft finger shadow on the card face beneath overlapping fingers
-          if (fingerShadow != null) {
-            val fs = (fingerShadow[idx].toInt() and 0xFF) / 255f
-            if (fs > 0.01f) {
-              val shadowScale = (1f - fs * fingerShadowOpacity * (cAlpha / 255f)).coerceIn(0.65f, 1f)
+          // Two-tier finger-to-card occlusion: soft cast shadow + tight contact crevice shadow
+          if (fingerShadow != null || fingerContactShadow != null) {
+            val fs = if (fingerShadow != null) (fingerShadow[idx].toInt() and 0xFF) / 255f else 0f
+            val fcs = if (fingerContactShadow != null) (fingerContactShadow[idx].toInt() and 0xFF) / 255f else 0f
+            val combinedAtten =
+              (fs * fingerShadowOpacity + fcs * 0.16f) * (cAlpha / 255f)
+            if (combinedAtten > 0.008f) {
+              val shadowScale = (1f - combinedAtten).coerceIn(0.62f, 1f)
               cb = (cb * shadowScale).roundToInt()
               cg = (cg * shadowScale).roundToInt()
               cr = (cr * shadowScale).roundToInt()
