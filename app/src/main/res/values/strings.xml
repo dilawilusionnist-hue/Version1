@@ -79,6 +79,10 @@
     <string name="instagram_target_story">Story</string>
     <string name="action_publish_now">Publish now</string>
     <string name="action_retry_instagram">Retry Publish</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="action_reconnect_instagram">Reconnect Instagram</string>
+    <string name="action_reconnect_facebook">Reconnect Facebook</string>
+    <string name="chip_session_expired">Session Expired</string>
     <string name="action_share_feed_short">Feed</string>
     <string name="action_share_story_short">Story</string>
     <string name="action_share_facebook_short">Facebook</string>

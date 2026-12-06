@@ -371,6 +371,7 @@ fun ResultScreen(
   facebookPublishState: FacebookPublishState = FacebookPublishState.Idle,
   onClearStatus: () -> Unit,
   onPublishToInstagram: (GalleryPhoto) -> Unit = {},
+  onReconnect: () -> Unit = {},
   onOpenFacebookPostUrl: (String) -> Unit = {},
   onShareToInstagramFeed: (GalleryPhoto) -> Unit = {},
   onShareToInstagramStory: (GalleryPhoto) -> Unit = {},
@@ -781,25 +782,45 @@ fun ResultScreen(
               val isBusy =
                 instagramPublishState is InstagramPublishState.Publishing ||
                   facebookPublishState is FacebookPublishState.Publishing
+              val hasAuthExpired =
+                (instagramPublishState as? InstagramPublishState.Failed)?.authExpired == true ||
+                  (facebookPublishState as? FacebookPublishState.Failed)?.authExpired == true
               val isRetry =
                 instagramPublishState is InstagramPublishState.Failed ||
                   facebookPublishState is FacebookPublishState.Failed
-              OutlinedButton(
-                onClick = { onPublishToInstagram(photo) },
-                enabled = !isBusy,
-                border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1.05f).height(52.dp).testTag("result_publish_instagram_button"),
-              ) {
-                Text(
-                  text =
-                    if (isRetry) stringResource(R.string.action_retry_instagram)
-                    else stringResource(R.string.action_publish_now),
-                  color = Color(0xFF22C55E),
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
-                )
+              if (hasAuthExpired && !isBusy) {
+                OutlinedButton(
+                  onClick = onReconnect,
+                  border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.85f)),
+                  shape = RoundedCornerShape(14.dp),
+                  modifier = Modifier.weight(1.05f).height(52.dp).testTag("result_reconnect_button"),
+                ) {
+                  Text(
+                    text = stringResource(R.string.action_reconnect),
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                  )
+                }
+              } else {
+                OutlinedButton(
+                  onClick = { onPublishToInstagram(photo) },
+                  enabled = !isBusy,
+                  border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.7f)),
+                  shape = RoundedCornerShape(14.dp),
+                  modifier = Modifier.weight(1.05f).height(52.dp).testTag("result_publish_instagram_button"),
+                ) {
+                  Text(
+                    text =
+                      if (isRetry) stringResource(R.string.action_retry_instagram)
+                      else stringResource(R.string.action_publish_now),
+                    color = Color(0xFF22C55E),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                  )
+                }
               }
             }
 

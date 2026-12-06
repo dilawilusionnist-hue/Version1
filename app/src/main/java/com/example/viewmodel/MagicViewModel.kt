@@ -16,17 +16,18 @@ import com.example.guide.GuideLanguage
 import com.example.instagram.FacebookPublishState
 import com.example.instagram.InstagramApiResult
 import com.example.instagram.InstagramConnectionTestResult
+import com.example.instagram.InstagramErrorCode
 import com.example.instagram.InstagramGraphApiClient
 import com.example.instagram.InstagramPublishState
 import com.example.instagram.InstagramPublishWorker
 import com.example.instagram.InstagramSettings
+import com.example.instagram.InstagramTokenType
 import com.example.instagram.SecureInstagramTokenStore
 import com.example.instagram.sanitizeCredentialField
 import com.example.instagram.sanitizeInstagramToken
 import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
-import com.example.magic.DetectionMode
 import com.example.magic.MediaPipeHandSegmenter
 import com.example.magic.OpenCvInitializer
 import com.example.magic.PipelineVerifier
@@ -227,20 +228,6 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = GuideLanguage.defaultForDevice(),
       )
 
-  val guideCompletedChecklistIds: StateFlow<Set<String>> =
-    repository.guideCompletedChecklistIds.stateIn(
-      scope = viewModelScope,
-      started = SharingStarted.Eagerly,
-      initialValue = emptySet(),
-    )
-
-  val detectionMode: StateFlow<DetectionMode> =
-    repository.detectionMode.stateIn(
-      scope = viewModelScope,
-      started = SharingStarted.Eagerly,
-      initialValue = DetectionMode.CLASSIC,
-    )
-
   val instagramSettings: StateFlow<InstagramSettings> = instagramTokenStore.settingsFlow
 
   private val _instagramTestResult =
@@ -379,15 +366,6 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch { repository.setGuideLanguageCode(lang.code) }
   }
 
-  fun toggleGuideChecklistItem(itemId: String) {
-    val nextCompleted = itemId !in guideCompletedChecklistIds.value
-    viewModelScope.launch { repository.setGuideChecklistItemCompleted(itemId, nextCompleted) }
-  }
-
-  fun setDetectionMode(mode: DetectionMode) {
-    viewModelScope.launch { repository.setDetectionMode(mode) }
-  }
-
   fun openGuide(fromOptions: Boolean = false) {
     guideReturnDestination = if (fromOptions) AppDestination.Options else AppDestination.Home
     if (protectGuideWithPasscode.value) {
@@ -491,10 +469,20 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           val info = res.data
           val acctType = info.accountType.ifBlank { "Instagram" }
           val displayUser = info.username.ifBlank { info.userId }
+          val validation = info.tokenValidation
           instagramTokenStore.updateVerifiedProfile(
             userId = info.userId,
             username = info.username,
             accountType = acctType,
+          )
+          instagramTokenStore.updateInstagramTokenValidation(
+            isValid = true,
+            expiresAtEpochMs = validation?.expiresAtEpochMs,
+            neverExpires = validation?.neverExpires == true,
+            expiryVerified = validation != null && !validation.debugUnavailableRequiresAppToken,
+            tokenKind =
+              validation?.tokenKind?.ifBlank { null }
+                ?: if (saved.tokenType == InstagramTokenType.FACEBOOK_LOGIN) "USER" else "INSTAGRAM_LOGIN",
           )
           if (instagramProfileLink.value.isBlank() && info.username.isNotBlank()) {
             repository.setInstagramProfileLink("@${info.username}")
@@ -504,10 +492,24 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           _statusBanner.value = "Instagram connected: @$displayUser"
         }
         is InstagramApiResult.Failure -> {
+          val authExpired =
+            res.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              res.code == InstagramErrorCode.INVALID_TOKEN
+          if (authExpired) {
+            instagramTokenStore.updateInstagramTokenValidation(
+              isValid = false,
+              expiresAtEpochMs = res.expiresAtEpochMs,
+              neverExpires = false,
+              expiryVerified = res.expiresAtEpochMs != null,
+              tokenKind = res.tokenKind.orEmpty(),
+              errorMessage = res.message,
+            )
+          }
           _instagramTestResult.value =
             InstagramConnectionTestResult.Failure(
               message = res.message,
               rawDetail = res.rawDetail,
+              authExpired = authExpired,
             )
           _statusBanner.value = res.message
         }
@@ -529,6 +531,73 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         graphApiVersion = version,
       )
     _statusBanner.value = "Graph API version set to ${saved.graphApiVersion}"
+  }
+
+  fun validateInstagramTokenNow() {
+    val saved = instagramTokenStore.getSettings()
+    if (sanitizeInstagramToken(saved.instagramAccessToken).isEmpty()) {
+      val msg = "Access token field is empty"
+      _instagramTestResult.value = InstagramConnectionTestResult.Failure(message = msg)
+      _statusBanner.value = msg
+      return
+    }
+    _instagramTestResult.value = InstagramConnectionTestResult.Testing
+    viewModelScope.launch {
+      when (val res = instagramApi.validateAndPrepareInstagramToken(saved)) {
+        is InstagramApiResult.Success -> {
+          val outcome = res.data
+          val updated =
+            if (outcome.refreshed) {
+              instagramTokenStore.updateRefreshedToken(
+                newToken = outcome.updatedSettings.instagramAccessToken,
+                addedAtEpochMs = outcome.updatedSettings.tokenAddedAtEpochMs,
+                expiresAtEpochMs = outcome.updatedSettings.tokenExpiresAtEpochMs,
+              )
+            } else {
+              val v = outcome.validation
+              instagramTokenStore.updateInstagramTokenValidation(
+                isValid = true,
+                expiresAtEpochMs = v?.expiresAtEpochMs,
+                neverExpires = v?.neverExpires == true,
+                expiryVerified = v != null && !v.debugUnavailableRequiresAppToken,
+                tokenKind = v?.tokenKind.orEmpty(),
+              )
+            }
+          val statusDesc =
+            when {
+              outcome.refreshed -> "Token refreshed (${updated.daysRemaining()} days remaining)"
+              updated.tokenNeverExpires -> "Valid via ${updated.graphApiVersion} · Never expires"
+              updated.tokenExpiryVerifiedByMeta && updated.effectiveExpiresAtEpochMs > 0L ->
+                "Valid via ${updated.graphApiVersion} · ${updated.daysRemaining()} days remaining"
+              else -> "Token valid (${updated.graphApiVersion})"
+            }
+          _instagramTestResult.value = InstagramConnectionTestResult.Success(statusDesc)
+          _statusBanner.value = statusDesc
+        }
+        is InstagramApiResult.Failure -> {
+          val authExpired =
+            res.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              res.code == InstagramErrorCode.INVALID_TOKEN
+          if (authExpired) {
+            instagramTokenStore.updateInstagramTokenValidation(
+              isValid = false,
+              expiresAtEpochMs = res.expiresAtEpochMs,
+              neverExpires = false,
+              expiryVerified = res.expiresAtEpochMs != null,
+              tokenKind = res.tokenKind.orEmpty(),
+              errorMessage = res.message,
+            )
+          }
+          _instagramTestResult.value =
+            InstagramConnectionTestResult.Failure(
+              message = res.message,
+              rawDetail = res.rawDetail,
+              authExpired = authExpired,
+            )
+          _statusBanner.value = res.message
+        }
+      }
+    }
   }
 
   fun refreshInstagramTokenNow() {
@@ -557,10 +626,24 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
           _statusBanner.value = msg
         }
         is InstagramApiResult.Failure -> {
+          val authExpired =
+            res.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              res.code == InstagramErrorCode.INVALID_TOKEN
+          if (authExpired) {
+            instagramTokenStore.updateInstagramTokenValidation(
+              isValid = false,
+              expiresAtEpochMs = res.expiresAtEpochMs,
+              neverExpires = false,
+              expiryVerified = res.expiresAtEpochMs != null,
+              tokenKind = res.tokenKind.orEmpty(),
+              errorMessage = res.message,
+            )
+          }
           _instagramTestResult.value =
             InstagramConnectionTestResult.Failure(
               message = res.message,
               rawDetail = res.rawDetail,
+              authExpired = authExpired,
             )
           _statusBanner.value = res.message
         }
@@ -596,31 +679,61 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       ) {
         is InstagramApiResult.Success -> {
           val info = res.data
+          val validation = info.tokenValidation
           instagramTokenStore.updateVerifiedFacebookPage(
             pageId = info.pageId,
             pageName = info.name,
             resolvedPageAccessToken = info.resolvedPageAccessToken,
           )
+          instagramTokenStore.updateFacebookTokenValidation(
+            isValid = true,
+            expiresAtEpochMs = validation?.expiresAtEpochMs,
+            neverExpires = validation?.neverExpires == true,
+            expiryVerified = validation != null && !validation.debugUnavailableRequiresAppToken,
+            tokenKind =
+              if (!info.resolvedPageAccessToken.isNullOrBlank()) "PAGE"
+              else validation?.tokenKind.orEmpty(),
+          )
+          if (!info.resolvedPageAccessToken.isNullOrBlank()) {
+            _facebookSaveConfirmation.value =
+              "Page Access Token resolved (${info.resolvedPageAccessToken.length} chars)"
+          }
           _facebookTestResult.value =
             InstagramConnectionTestResult.Success("Connected (${info.name} · ${saved.graphApiVersion})")
           _statusBanner.value = "Facebook Page connected: ${info.name}"
         }
         is InstagramApiResult.Failure -> {
-          if (res.code == com.example.instagram.InstagramErrorCode.INVALID_TOKEN ||
-            res.code == com.example.instagram.InstagramErrorCode.TOKEN_EXPIRED ||
-            res.code == com.example.instagram.InstagramErrorCode.MISSING_PERMISSIONS
-          ) {
-            instagramTokenStore.clearVerifiedFacebookPage()
+          val authExpired =
+            res.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              res.code == InstagramErrorCode.INVALID_TOKEN
+          if (authExpired) {
+            instagramTokenStore.updateFacebookTokenValidation(
+              isValid = false,
+              expiresAtEpochMs = res.expiresAtEpochMs,
+              neverExpires = false,
+              expiryVerified = res.expiresAtEpochMs != null,
+              tokenKind = res.tokenKind.orEmpty(),
+              errorMessage = res.message,
+            )
           }
           _facebookTestResult.value =
             InstagramConnectionTestResult.Failure(
               message = res.message,
               rawDetail = res.rawDetail,
+              authExpired = authExpired,
             )
           _statusBanner.value = res.message
         }
       }
     }
+  }
+
+  fun openOptionsForReconnect(reason: String = "Reconnect your expired Meta token and tap Test") {
+    _instagramTestResult.value = InstagramConnectionTestResult.Idle
+    _cloudinaryTestResult.value = InstagramConnectionTestResult.Idle
+    _facebookTestResult.value = InstagramConnectionTestResult.Idle
+    _statusBanner.value = reason
+    _destination.value = AppDestination.Options
   }
 
   fun testCloudinaryUpload() {
@@ -760,22 +873,15 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             source = payload.workingBitmap,
             guideQuad = payload.guideQuad,
             previewQuad = payload.previewQuad,
-            mode = detectionMode.value,
           )
         }
       val verified = outcome.target
       if (verified == null) {
         payload.workingBitmap.recycle()
-        val msg =
-          if (!outcome.failureReason.isNullOrBlank()) {
-            val tip = outcome.failureTip?.takeIf { it.isNotBlank() }
-            if (tip != null) "${outcome.failureReason}\n$tip" else outcome.failureReason
-          } else {
-            val resId =
-              if (outcome.lowEdgeConfidence) R.string.detection_failed_low_edge_confidence
-              else R.string.detection_failed_body
-            getApplication<Application>().getString(resId)
-          }
+        val resId =
+          if (outcome.lowEdgeConfidence) R.string.detection_failed_low_edge_confidence
+          else R.string.detection_failed_body
+        val msg = getApplication<Application>().getString(resId)
         _destination.value = AppDestination.Performance(PerformanceStage.DetectionFailed(msg))
       } else {
         repository.savePendingCapture(payload.workingBitmap)
@@ -1015,6 +1121,14 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             FacebookPublishState.Failed(
               message = "Enter Cloudinary Cloud Name & Preset in Options",
               missingConfig = true,
+            )
+          runFb = false
+        }
+        settings.isFacebookExpired() -> {
+          _facebookPublishState.value =
+            FacebookPublishState.Failed(
+              message = InstagramGraphApiClient.FACEBOOK_TOKEN_EXPIRED_USER_MESSAGE,
+              authExpired = true,
             )
           runFb = false
         }

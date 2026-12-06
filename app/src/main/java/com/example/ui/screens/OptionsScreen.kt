@@ -81,6 +81,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -163,6 +164,7 @@ fun OptionsScreen(
   ) -> Unit = { _, _, _ -> },
   onTestInstagram: () -> Unit = {},
   onRefreshInstagramToken: () -> Unit = {},
+  onValidateInstagramToken: () -> Unit = {},
   onSelectGraphApiVersion: (String) -> Unit = {},
   onTestFacebook: () -> Unit = {},
   onTestCloudinary: () -> Unit = {},
@@ -201,6 +203,7 @@ fun OptionsScreen(
     }
 
   val clipboard = LocalClipboardManager.current
+  val uriHandler = LocalUriHandler.current
 
   var igUserIdDraft by remember { mutableStateOf(instagramSettings.instagramUserId) }
   var igTokenDraft by remember { mutableStateOf(instagramSettings.instagramAccessToken) }
@@ -809,7 +812,11 @@ fun OptionsScreen(
             border = BorderStroke(1.dp, ObsidianBorder),
           ) {
             Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
-              val isConfigured = instagramSettings.isInstagramConfigured && !instagramSettings.isExpired()
+              val igExpired =
+                instagramSettings.hasInstagramCredentials &&
+                  (instagramSettings.isExpired() ||
+                    (instagramTestResult as? InstagramConnectionTestResult.Failure)?.authExpired == true)
+              val isConfigured = instagramSettings.isInstagramConfigured && !igExpired
               val isVerified = instagramSettings.verifiedUsername.isNotBlank() && isConfigured
               val green = Color(0xFF22C55E)
 
@@ -827,12 +834,19 @@ fun OptionsScreen(
                 Surface(
                   shape = RoundedCornerShape(50),
                   color =
-                    if (isVerified) green.copy(alpha = 0.16f)
-                    else ObsidianCardElevated,
+                    when {
+                      igExpired -> CrimsonSuit.copy(alpha = 0.16f)
+                      isVerified || isConfigured -> green.copy(alpha = 0.16f)
+                      else -> ObsidianCardElevated
+                    },
                   border =
                     BorderStroke(
                       1.dp,
-                      if (isVerified) green.copy(alpha = 0.7f) else ObsidianBorder,
+                      when {
+                        igExpired -> CrimsonSuit.copy(alpha = 0.7f)
+                        isVerified || isConfigured -> green.copy(alpha = 0.7f)
+                        else -> ObsidianBorder
+                      },
                     ),
                   modifier = Modifier.testTag("options_instagram_status_chip"),
                 ) {
@@ -842,15 +856,25 @@ fun OptionsScreen(
                   ) {
                     Icon(
                       imageVector =
-                        if (isVerified) Icons.Rounded.CheckCircle else Icons.Rounded.Public,
+                        when {
+                          igExpired -> Icons.Rounded.WarningAmber
+                          isVerified || isConfigured -> Icons.Rounded.CheckCircle
+                          else -> Icons.Rounded.Public
+                        },
                       contentDescription = "Instagram configuration status",
-                      tint = if (isVerified) green else MutedText,
+                      tint =
+                        when {
+                          igExpired -> CrimsonSuit
+                          isVerified || isConfigured -> green
+                          else -> MutedText
+                        },
                       modifier = Modifier.size(14.dp),
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
                       text =
                         when {
+                          igExpired -> stringResource(R.string.chip_session_expired)
                           isVerified ->
                             stringResource(
                               R.string.instagram_chip_connected,
@@ -870,7 +894,12 @@ fun OptionsScreen(
                         },
                       fontSize = 11.sp,
                       fontWeight = FontWeight.SemiBold,
-                      color = if (isConfigured) green else MutedText,
+                      color =
+                        when {
+                          igExpired -> CrimsonSuit
+                          isConfigured -> green
+                          else -> MutedText
+                        },
                     )
                   }
                 }
@@ -1047,46 +1076,99 @@ fun OptionsScreen(
                 )
               }
 
-              // Token expiry & < 7 days warning readout
+              // Token expiry & Meta validation readout (never fabricates unverified 60-day dates)
               val expiryMs = instagramSettings.effectiveExpiresAtEpochMs
-              if (instagramSettings.instagramAccessToken.isNotBlank() && expiryMs > 0L) {
+              if (instagramSettings.instagramAccessToken.isNotBlank()) {
                 val now = System.currentTimeMillis()
-                val expired = instagramSettings.isExpired(now)
-                val warnSoon = instagramSettings.isExpiringSoon(now)
+                val expired = igExpired
+                val warnSoon = instagramSettings.tokenExpiryVerifiedByMeta && instagramSettings.isExpiringSoon(now)
                 val daysLeft = instagramSettings.daysRemaining(now)
                 val formattedDate =
                   remember(expiryMs) {
-                    SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(expiryMs))
+                    if (expiryMs > 0L) {
+                      SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(expiryMs))
+                    } else {
+                      ""
+                    }
                   }
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(
                   verticalAlignment = Alignment.CenterVertically,
                   modifier = Modifier.fillMaxWidth().testTag("options_ig_token_expiry_text"),
                 ) {
-                  if (expired || warnSoon) {
-                    Icon(
-                      imageVector = Icons.Rounded.WarningAmber,
-                      contentDescription = null,
-                      tint = if (expired) CrimsonSuit else ChampagneGold,
-                      modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
+                  when {
+                    expired || warnSoon -> {
+                      Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = if (expired) CrimsonSuit else ChampagneGold,
+                        modifier = Modifier.size(15.dp),
+                      )
+                      Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    instagramSettings.tokenNeverExpires -> {
+                      Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = green,
+                        modifier = Modifier.size(15.dp),
+                      )
+                      Spacer(modifier = Modifier.width(6.dp))
+                    }
                   }
                   Text(
                     text =
                       when {
+                        expired && formattedDate.isNotEmpty() ->
+                          "Session expired on $formattedDate — Reconnect required"
+                        expired && instagramSettings.lastTokenErrorMessage.isNotBlank() ->
+                          "${instagramSettings.lastTokenErrorMessage} — Reconnect required"
                         expired -> InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE
-                        warnSoon -> "Token expires on $formattedDate ($daysLeft day(s) left — renew soon)"
-                        else -> "Token expires on $formattedDate ($daysLeft days remaining)"
+                        instagramSettings.tokenNeverExpires ->
+                          "Token valid · Never expires (Meta verified)"
+                        instagramSettings.tokenExpiryVerifiedByMeta && expiryMs > 0L && warnSoon ->
+                          "Token expires on $formattedDate ($daysLeft day(s) left — renew soon)"
+                        instagramSettings.tokenExpiryVerifiedByMeta && expiryMs > 0L ->
+                          "Token expires on $formattedDate ($daysLeft days remaining · Meta verified)"
+                        else ->
+                          "Expiration not verified by Meta yet — tap Test Instagram (${instagramSettings.graphApiVersion})"
                       },
                     style = MaterialTheme.typography.labelSmall,
                     color =
                       when {
                         expired -> CrimsonSuit
                         warnSoon -> ChampagneGold
+                        instagramSettings.tokenNeverExpires -> green
                         else -> MutedText
                       },
                   )
+                }
+
+                if (expired) {
+                  Spacer(modifier = Modifier.height(8.dp))
+                  OutlinedButton(
+                    onClick = {
+                      tokenVisible = true
+                      runCatching { uriHandler.openUri("https://developers.facebook.com/tools/explorer/") }
+                    },
+                    border = BorderStroke(1.dp, CrimsonSuit),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("options_ig_reconnect_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                      contentDescription = null,
+                      tint = CrimsonSuit,
+                      modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                      text = stringResource(R.string.action_reconnect_instagram),
+                      color = CrimsonSuit,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Bold,
+                    )
+                  }
                 }
               }
 
@@ -1313,6 +1395,7 @@ fun OptionsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
+                val isFacebookLoginToken = tokenType == InstagramTokenType.FACEBOOK_LOGIN
                 OutlinedButton(
                   onClick = {
                     persistDrafts(
@@ -1323,7 +1406,11 @@ fun OptionsScreen(
                       caption = captionDraft,
                       explicitSave = false,
                     )
-                    onRefreshInstagramToken()
+                    if (isFacebookLoginToken) {
+                      onValidateInstagramToken()
+                    } else {
+                      onRefreshInstagramToken()
+                    }
                   },
                   enabled =
                     savedTokenLen > 0 &&
@@ -1337,7 +1424,9 @@ fun OptionsScreen(
                       .testTag("options_refresh_instagram_token_button"),
                 ) {
                   Text(
-                    text = "Refresh Token (60d)",
+                    text =
+                      if (isFacebookLoginToken) "Validate Token (${instagramSettings.graphApiVersion})"
+                      else "Refresh Token (60d)",
                     color = SilverText,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -1611,13 +1700,15 @@ fun OptionsScreen(
             border = BorderStroke(1.dp, ObsidianBorder),
           ) {
             Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
-              val isFbConfigured = instagramSettings.isFacebookConfigured
-              val isFbError = facebookTestResult is InstagramConnectionTestResult.Failure
+              val fbExpired =
+                instagramSettings.facebookPageAccessToken.isNotBlank() &&
+                  (instagramSettings.isFacebookExpired() ||
+                    (facebookTestResult as? InstagramConnectionTestResult.Failure)?.authExpired == true)
+              val isFbConfigured = instagramSettings.isFacebookConfigured && !fbExpired
               val isFbVerified =
-                instagramSettings.verifiedFacebookPageName.isNotBlank() && isFbConfigured && !isFbError
+                instagramSettings.verifiedFacebookPageName.isNotBlank() && isFbConfigured
               val green = Color(0xFF22C55E)
               val fbBlue = Color(0xFF3B82F6)
-              val amber = ChampagneGold
 
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1634,18 +1725,16 @@ fun OptionsScreen(
                   shape = RoundedCornerShape(50),
                   color =
                     when {
-                      isFbError -> CrimsonSuit.copy(alpha = 0.16f)
-                      isFbVerified -> green.copy(alpha = 0.16f)
-                      isFbConfigured -> amber.copy(alpha = 0.14f)
+                      fbExpired -> CrimsonSuit.copy(alpha = 0.16f)
+                      isFbVerified || isFbConfigured -> green.copy(alpha = 0.16f)
                       else -> ObsidianCardElevated
                     },
                   border =
                     BorderStroke(
                       1.dp,
                       when {
-                        isFbError -> CrimsonSuit.copy(alpha = 0.7f)
-                        isFbVerified -> green.copy(alpha = 0.7f)
-                        isFbConfigured -> amber.copy(alpha = 0.6f)
+                        fbExpired -> CrimsonSuit.copy(alpha = 0.7f)
+                        isFbVerified || isFbConfigured -> green.copy(alpha = 0.7f)
                         else -> ObsidianBorder
                       },
                     ),
@@ -1658,16 +1747,15 @@ fun OptionsScreen(
                     Icon(
                       imageVector =
                         when {
-                          isFbError -> Icons.Rounded.WarningAmber
-                          isFbVerified -> Icons.Rounded.CheckCircle
+                          fbExpired -> Icons.Rounded.WarningAmber
+                          isFbVerified || isFbConfigured -> Icons.Rounded.CheckCircle
                           else -> Icons.Rounded.Public
                         },
                       contentDescription = "Facebook Page configuration status",
                       tint =
                         when {
-                          isFbError -> CrimsonSuit
-                          isFbVerified -> green
-                          isFbConfigured -> amber
+                          fbExpired -> CrimsonSuit
+                          isFbVerified || isFbConfigured -> green
                           else -> MutedText
                         },
                       modifier = Modifier.size(14.dp),
@@ -1676,22 +1764,25 @@ fun OptionsScreen(
                     Text(
                       text =
                         when {
-                          isFbError -> "Permission / Token Error"
+                          fbExpired -> stringResource(R.string.chip_session_expired)
                           isFbVerified ->
                             stringResource(
                               R.string.facebook_chip_connected,
                               instagramSettings.verifiedFacebookPageName,
                             )
-                          isFbConfigured -> "Saved · Tap Test"
+                          isFbConfigured ->
+                            stringResource(
+                              R.string.facebook_chip_connected,
+                              instagramSettings.facebookPageId,
+                            )
                           else -> stringResource(R.string.facebook_chip_not_configured)
                         },
                       fontSize = 11.sp,
                       fontWeight = FontWeight.SemiBold,
                       color =
                         when {
-                          isFbError -> CrimsonSuit
-                          isFbVerified -> green
-                          isFbConfigured -> amber
+                          fbExpired -> CrimsonSuit
+                          isFbVerified || isFbConfigured -> green
                           else -> MutedText
                         },
                     )
@@ -1831,6 +1922,102 @@ fun OptionsScreen(
                   style = MaterialTheme.typography.labelSmall,
                   color = if (savedFbTokenLen > 0) green else MutedText,
                 )
+              }
+
+              // Facebook token Meta verification & expiry readout
+              if (instagramSettings.facebookPageAccessToken.isNotBlank()) {
+                val now = System.currentTimeMillis()
+                val fbExpiryMs = instagramSettings.effectiveFacebookExpiresAtEpochMs
+                val fbWarnSoon =
+                  instagramSettings.facebookTokenExpiryVerifiedByMeta && instagramSettings.isFacebookExpiringSoon(now)
+                val fbDaysLeft = instagramSettings.facebookDaysRemaining(now)
+                val formattedFbDate =
+                  remember(fbExpiryMs) {
+                    if (fbExpiryMs > 0L) {
+                      SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(fbExpiryMs))
+                    } else {
+                      ""
+                    }
+                  }
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  modifier = Modifier.fillMaxWidth().testTag("options_fb_token_expiry_text"),
+                ) {
+                  when {
+                    fbExpired || fbWarnSoon -> {
+                      Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = if (fbExpired) CrimsonSuit else ChampagneGold,
+                        modifier = Modifier.size(15.dp),
+                      )
+                      Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    instagramSettings.facebookTokenNeverExpires -> {
+                      Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = green,
+                        modifier = Modifier.size(15.dp),
+                      )
+                      Spacer(modifier = Modifier.width(6.dp))
+                    }
+                  }
+                  Text(
+                    text =
+                      when {
+                        fbExpired && formattedFbDate.isNotEmpty() ->
+                          "Session expired on $formattedFbDate — Reconnect required"
+                        fbExpired && instagramSettings.lastFacebookTokenErrorMessage.isNotBlank() ->
+                          "${instagramSettings.lastFacebookTokenErrorMessage} — Reconnect required"
+                        fbExpired -> InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE
+                        instagramSettings.facebookTokenNeverExpires ->
+                          "Page token valid · Never expires (Meta verified)"
+                        instagramSettings.facebookTokenExpiryVerifiedByMeta && fbExpiryMs > 0L && fbWarnSoon ->
+                          "Page token expires on $formattedFbDate ($fbDaysLeft day(s) left — renew soon)"
+                        instagramSettings.facebookTokenExpiryVerifiedByMeta && fbExpiryMs > 0L ->
+                          "Page token expires on $formattedFbDate ($fbDaysLeft days remaining · Meta verified)"
+                        else ->
+                          "Expiration not verified by Meta yet — tap Test Facebook (${instagramSettings.graphApiVersion})"
+                      },
+                    style = MaterialTheme.typography.labelSmall,
+                    color =
+                      when {
+                        fbExpired -> CrimsonSuit
+                        fbWarnSoon -> ChampagneGold
+                        instagramSettings.facebookTokenNeverExpires -> green
+                        else -> MutedText
+                      },
+                  )
+                }
+
+                if (fbExpired) {
+                  Spacer(modifier = Modifier.height(8.dp))
+                  OutlinedButton(
+                    onClick = {
+                      fbTokenVisible = true
+                      runCatching { uriHandler.openUri("https://developers.facebook.com/tools/explorer/") }
+                    },
+                    border = BorderStroke(1.dp, CrimsonSuit),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("options_fb_reconnect_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                      contentDescription = null,
+                      tint = CrimsonSuit,
+                      modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                      text = stringResource(R.string.action_reconnect_facebook),
+                      color = CrimsonSuit,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Bold,
+                    )
+                  }
+                }
               }
 
               if (!facebookSaveConfirmation.isNullOrBlank()) {

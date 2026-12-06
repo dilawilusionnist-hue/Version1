@@ -4,18 +4,35 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.ListenableWorker
+import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.workDataOf
 import com.example.data.InstagramShareTarget
 import com.example.guide.GuideContentRepository
 import com.example.guide.GuideLanguage
+import com.example.instagram.FacebookPublishState
 import com.example.instagram.InstagramApiResult
+import com.example.instagram.InstagramConnectionTestResult
 import com.example.instagram.InstagramErrorCode
 import com.example.instagram.InstagramGraphApiClient
 import com.example.instagram.InstagramImagePreparer
+import com.example.instagram.InstagramPublishState
+import com.example.instagram.InstagramPublishWorker
 import com.example.instagram.InstagramSettings
+import com.example.instagram.InstagramTokenType
 import com.example.instagram.SecureInstagramTokenStore
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
+import com.example.ui.screens.OptionsScreen
+import com.example.ui.screens.ResultScreen
+import com.example.ui.theme.ArcanaTheme
 import com.example.viewmodel.AppDestination
 import com.example.viewmodel.MagicViewModel
 import com.example.viewmodel.PerformanceStage
@@ -23,11 +40,12 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -36,6 +54,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -44,6 +63,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class InstagramIntegrationTest {
+
+  @get:Rule
+  val composeTestRule = createComposeRule()
 
   private lateinit var server: MockWebServer
   private lateinit var context: Context
@@ -57,6 +79,8 @@ class InstagramIntegrationTest {
 
   @After
   fun tearDown() {
+    InstagramPublishWorker.testApiClientOverride = null
+    SecureInstagramTokenStore(context).clearAll()
     server.shutdown()
   }
 
@@ -72,7 +96,7 @@ class InstagramIntegrationTest {
   }
 
   @Test
-  fun `testInstagramConnection sends url-encoded access_token query param, skips API when empty, and exposes raw error without token`(): Unit =
+  fun `testInstagramConnection sends url-encoded access_token query param via v27, skips API when empty, and exposes raw error without token`(): Unit =
     runBlocking {
       val client = newClient()
 
@@ -136,10 +160,11 @@ class InstagramIntegrationTest {
       server.enqueue(
         MockResponse()
           .setResponseCode(400)
-          .setBody("""{"error":{"message":"Session has expired","code":190}}"""),
+          .setBody("""{"error":{"message":"Session has expired","code":190,"error_subcode":463}}"""),
       )
       val code190Res = client.testInstagramConnection("ig_secret_tok") as InstagramApiResult.Failure
       assertEquals(InstagramErrorCode.TOKEN_EXPIRED, code190Res.code)
+      assertEquals(463, code190Res.apiErrorSubcode)
       assertEquals(InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE, code190Res.message)
     }
 
@@ -176,16 +201,16 @@ class InstagramIntegrationTest {
     }
 
   @Test
-  fun `refreshTokenIfNeeded refreshes between 24h and 60d and flags expired tokens`(): Unit =
+  fun `refreshTokenIfNeeded refreshes IG tokens between 24h and 60d and never calls ig_refresh_token on Facebook EAA tokens`(): Unit =
     runBlocking {
       val now = 1_700_000_000_000L
       val client = newClient { now }
 
-      // Fresh token (< 24h) -> skipped
+      // Fresh IG token (< 24h) -> skipped
       val fresh =
         InstagramSettings(
           instagramUserId = "1784",
-          instagramAccessToken = "tok_fresh",
+          instagramAccessToken = "IGAA_fresh_token_1234567890",
           cloudinaryCloudName = "cloud",
           cloudinaryUploadPreset = "preset",
           tokenAddedAtEpochMs = now - 2_000_000L,
@@ -194,13 +219,13 @@ class InstagramIntegrationTest {
       assertFalse(fresh.shouldRefreshToken(now))
       val freshRes = client.refreshTokenIfNeeded(fresh)
       assertTrue(freshRes is InstagramApiResult.Success)
-      assertEquals("tok_fresh", (freshRes as InstagramApiResult.Success).data.instagramAccessToken)
+      assertEquals("IGAA_fresh_token_1234567890", (freshRes as InstagramApiResult.Success).data.instagramAccessToken)
       assertEquals(0, server.requestCount)
 
-      // Token older than 24h and under 60d -> calls ig_refresh_token
+      // IG token older than 24h and under 60d -> calls graph.instagram.com/refresh_access_token (unversioned)
       val dueForRefresh =
         fresh.copy(
-          instagramAccessToken = "tok_old",
+          instagramAccessToken = "IGAA_old_token_1234567890",
           tokenAddedAtEpochMs = now - 3L * InstagramSettings.ONE_DAY_MS,
           tokenExpiresAtEpochMs = now + 57L * InstagramSettings.ONE_DAY_MS,
         )
@@ -208,21 +233,35 @@ class InstagramIntegrationTest {
       server.enqueue(
         MockResponse()
           .setResponseCode(200)
-          .setBody("""{"access_token":"tok_refreshed_60d","token_type":"bearer","expires_in":5184000}"""),
+          .setBody("""{"access_token":"IGAA_refreshed_60d","token_type":"bearer","expires_in":5184000}"""),
       )
       val refreshedRes = client.refreshTokenIfNeeded(dueForRefresh)
       assertTrue(refreshedRes is InstagramApiResult.Success)
       val refreshedSettings = (refreshedRes as InstagramApiResult.Success).data
-      assertEquals("tok_refreshed_60d", refreshedSettings.instagramAccessToken)
+      assertEquals("IGAA_refreshed_60d", refreshedSettings.instagramAccessToken)
       assertEquals(now, refreshedSettings.tokenAddedAtEpochMs)
       assertEquals(now + 5_184_000_000L, refreshedSettings.tokenExpiresAtEpochMs)
+      assertTrue(refreshedSettings.tokenExpiryVerifiedByMeta)
 
       val req = server.takeRequest()
       assertEquals("/refresh_access_token", req.requestUrl!!.encodedPath)
       assertEquals("ig_refresh_token", req.requestUrl!!.queryParameter("grant_type"))
-      assertEquals("tok_old", req.requestUrl!!.queryParameter("access_token"))
+      assertEquals("IGAA_old_token_1234567890", req.requestUrl!!.queryParameter("access_token"))
 
-      // Expired token -> explicit error message
+      // Facebook Login token (EAA...) -> NEVER eligible for ig_refresh_token, 0 HTTP calls
+      val fbLoginSettings =
+        dueForRefresh.copy(
+          instagramAccessToken = "EAA_facebook_login_token_1234567890",
+        )
+      assertEquals(InstagramTokenType.FACEBOOK_LOGIN, fbLoginSettings.tokenType)
+      assertFalse(fbLoginSettings.shouldRefreshToken(now))
+      val noOpIfNeeded = client.refreshTokenIfNeeded(fbLoginSettings)
+      assertTrue(noOpIfNeeded is InstagramApiResult.Success)
+      val manualRefreshAttempt = client.refreshTokenNow(fbLoginSettings)
+      assertTrue(manualRefreshAttempt is InstagramApiResult.Failure)
+      assertEquals(1, server.requestCount)
+
+      // Expired IG token -> explicit error message
       val expired =
         fresh.copy(
           tokenAddedAtEpochMs = now - 62L * InstagramSettings.ONE_DAY_MS,
@@ -233,7 +272,7 @@ class InstagramIntegrationTest {
       assertTrue(expiredRes is InstagramApiResult.Failure)
       assertEquals(InstagramErrorCode.TOKEN_EXPIRED, (expiredRes as InstagramApiResult.Failure).code)
       assertEquals(
-        "Token expired: generate a new one from the Meta dashboard",
+        InstagramGraphApiClient.TOKEN_EXPIRED_USER_MESSAGE,
         expiredRes.message,
       )
     }
@@ -246,7 +285,7 @@ class InstagramIntegrationTest {
       val settings =
         InstagramSettings(
           instagramUserId = "17841400999",
-          instagramAccessToken = "long_tok",
+          instagramAccessToken = "IGAA_long_tok",
           cloudinaryCloudName = "demo_cloud",
           cloudinaryUploadPreset = "unsigned_preset",
           defaultCaption = "Default Magic Caption",
@@ -287,7 +326,7 @@ class InstagramIntegrationTest {
 
         val rCreateFeed = server.takeRequest()
         assertEquals("/v27.0/17841400999/media", rCreateFeed.requestUrl!!.encodedPath)
-        assertEquals("Bearer long_tok", rCreateFeed.getHeader("Authorization"))
+        assertEquals("Bearer IGAA_long_tok", rCreateFeed.getHeader("Authorization"))
         val feedBody = java.net.URLDecoder.decode(rCreateFeed.body.readUtf8(), "UTF-8")
         assertTrue(feedBody.contains("https://res.cloudinary.com"))
         assertTrue(feedBody.contains("Default Magic Caption"))
@@ -297,7 +336,7 @@ class InstagramIntegrationTest {
         server.takeRequest() // FINISHED
         val rPubFeed = server.takeRequest()
         assertEquals("/v27.0/17841400999/media_publish", rPubFeed.requestUrl!!.encodedPath)
-        assertEquals("Bearer long_tok", rPubFeed.getHeader("Authorization"))
+        assertEquals("Bearer IGAA_long_tok", rPubFeed.getHeader("Authorization"))
         assertTrue(rPubFeed.body.readUtf8().contains("creation_feed_1"))
 
         // Rate limit / unreachable URL error mapping
@@ -364,11 +403,35 @@ class InstagramIntegrationTest {
   }
 
   @Test
-  fun `instagram settings store persists fields, warns under 7 days, and clears cleanly`() {
+  fun `instagram settings store never fabricates 60d expiry on save, tracks Meta-verified expiry, and migrates legacy defaults cleanly`() {
     val prefs = context.getSharedPreferences("test_ig_prefs_${System.nanoTime()}", Context.MODE_PRIVATE)
-    var clock = 1_700_000_000_000L
-    val store = SecureInstagramTokenStore(context, clockMs = { clock }, prefsOverride = prefs)
+    val clock = 1_700_000_000_000L
 
+    // Simulate legacy v1.x stored preferences (v26.0 + unverified guessed +60d expiration date)
+    prefs.edit()
+      .putString("ig_user_id", "1784001")
+      .putString("ig_access_token", "EAA_existing_token_271_chars")
+      .putString("cloudinary_cloud_name", "preserved_cloud")
+      .putString("cloudinary_upload_preset", "preserved_preset")
+      .putString("fb_page_id", "99887766")
+      .putString("fb_page_access_token", "EAA_fb_preserved")
+      .putString("graph_api_version", "v26.0")
+      .putLong("token_expires_at_epoch_ms", clock + InstagramSettings.SIXTY_DAYS_MS)
+      .apply()
+
+    val store = SecureInstagramTokenStore(context, clockMs = { clock }, prefsOverride = prefs)
+    val migrated = store.getSettings()
+    // Migration upgrades default to v27.0 and removes unverified 60-day estimate without wiping credentials
+    assertEquals("v27.0", migrated.graphApiVersion)
+    assertEquals(0L, migrated.effectiveExpiresAtEpochMs)
+    assertFalse(migrated.tokenExpiryVerifiedByMeta)
+    assertEquals("EAA_existing_token_271_chars", migrated.instagramAccessToken)
+    assertEquals("preserved_cloud", migrated.cloudinaryCloudName)
+    assertEquals("preserved_preset", migrated.cloudinaryUploadPreset)
+    assertEquals("99887766", migrated.facebookPageId)
+    assertEquals("EAA_fb_preserved", migrated.facebookPageAccessToken)
+
+    // Explicit save must keep tokens & never invent a +60d expiration
     val saved =
       store.saveSettings(
         instagramUserId = " 1784001 ",
@@ -382,13 +445,24 @@ class InstagramIntegrationTest {
     assertEquals("my_cloud", saved.cloudinaryCloudName)
     assertEquals("my_preset", saved.cloudinaryUploadPreset)
     assertEquals("Mind-Print #magic", saved.defaultCaption)
+    assertEquals(0L, saved.effectiveExpiresAtEpochMs)
+    assertFalse(saved.tokenExpiryVerifiedByMeta)
     assertTrue(saved.isConfigured)
-    assertFalse(saved.isExpiringSoon(clock))
 
-    // 55 days later -> 5 days remaining -> warning triggers
+    // Store real Meta-verified expiration (60 days) -> warns under 7 days remaining
+    val verified =
+      store.updateInstagramTokenValidation(
+        isValid = true,
+        expiresAtEpochMs = clock + InstagramSettings.SIXTY_DAYS_MS,
+        neverExpires = false,
+        expiryVerified = true,
+        tokenKind = "USER",
+      )
+    assertTrue(verified.tokenExpiryVerifiedByMeta)
+    assertFalse(verified.isExpiringSoon(clock))
     val fiftyFiveDaysLater = clock + 55L * InstagramSettings.ONE_DAY_MS
-    assertTrue(saved.isExpiringSoon(fiftyFiveDaysLater))
-    assertEquals(5, saved.daysRemaining(fiftyFiveDaysLater))
+    assertTrue(verified.isExpiringSoon(fiftyFiveDaysLater))
+    assertEquals(5, verified.daysRemaining(fiftyFiveDaysLater))
 
     store.updateVerifiedProfile(username = "dw_stage", accountType = "BUSINESS")
     assertEquals("dw_stage", store.getSettings().verifiedUsername)
@@ -429,33 +503,6 @@ class InstagramIntegrationTest {
     val parsed = GuideContentRepository.parseStepsJson(json)
     assertEquals(2, parsed["tutorial_04.png"]?.size)
     assertEquals("Hint Bar", parsed["tutorial_04.png"]?.first()?.label)
-
-    // Verify ONLY IG (step 9) and FB (step 10) carry expanded interactive v27.0 setup fields
-    val igStep = GuideContentRepository.STEPS[8]
-    val fbStep = GuideContentRepository.STEPS[9]
-    assertTrue(igStep.body.en.contains("v27.0"))
-    assertTrue(igStep.body.ar.contains("v27.0"))
-    assertTrue(fbStep.body.en.contains("v27.0"))
-    assertTrue(fbStep.body.ar.contains("v27.0"))
-    assertFalse(fbStep.body.en.contains("Graph API v27.0") && igStep.body.en.contains("v26.0"))
-    assertNotNull(igStep.moreDetails)
-    assertNotNull(fbStep.moreDetails)
-    assertTrue(igStep.actionLinks.any { it.url.contains("developers.facebook.com") })
-    assertTrue(igStep.actionLinks.any { it.url.contains("cloudinary.com") })
-    assertTrue(igStep.actionLinks.any { it.url.contains("instagram.com") })
-    assertTrue(fbStep.copySnippets.any { it.value == "pages_show_list,pages_read_engagement,pages_manage_posts" })
-    assertTrue(igStep.copySnippets.any { it.value == "instagram_business_basic,instagram_business_content_publish" })
-    assertTrue(igStep.checklistItems.size >= 3 && fbStep.checklistItems.size >= 3)
-    assertTrue(GuideContentRepository.STEPS.subList(0, 8).all { it.checklistItems.isEmpty() && it.moreDetails == null })
-    assertTrue(GuideContentRepository.STEPS.subList(10, 12).all { it.checklistItems.isEmpty() && it.moreDetails == null })
-
-    runBlocking {
-      val repo = com.example.data.MagicRepository(context)
-      repo.setGuideChecklistItemCompleted("ig_token_v27", true)
-      assertTrue("ig_token_v27" in repo.guideCompletedChecklistIds.first())
-      repo.setGuideChecklistItemCompleted("ig_token_v27", false)
-      assertFalse("ig_token_v27" in repo.guideCompletedChecklistIds.first())
-    }
   }
 
   @Test
@@ -517,10 +564,10 @@ class InstagramIntegrationTest {
     vm.testInstagramConnection()
 
     val emptyResult = vm.instagramTestResult.value
-    assertTrue(emptyResult is com.example.instagram.InstagramConnectionTestResult.Failure)
+    assertTrue(emptyResult is InstagramConnectionTestResult.Failure)
     assertEquals(
       "Access token field is empty",
-      (emptyResult as com.example.instagram.InstagramConnectionTestResult.Failure).message,
+      (emptyResult as InstagramConnectionTestResult.Failure).message,
     )
 
     vm.saveInstagramPublishingSettings(
@@ -550,73 +597,109 @@ class InstagramIntegrationTest {
   }
 
   @Test
-  fun `facebook page connection tests id, name, error codes 190 200 80001 and redacts token`(): Unit =
+  fun `facebook page connection tests v27 debug_token, permissions, USER-to-PAGE exchange, errors 190 200 80001 and redacts token`(): Unit =
     runBlocking {
-      val client = newClient()
+      val now = 1_700_000_000_000L
+      val client = newClient { now }
+
+      // 1. Valid USER token via /v27.0/debug_token resolves Page token via /v27.0/me/accounts and tests /v27.0/<pageId>
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """{"data":{"is_valid":true,"expires_at":0,"type":"USER","scopes":["pages_show_list","pages_read_engagement","pages_manage_posts"]}}""",
+          ),
+      )
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """{"data":[{"id":"99887766","name":"The DW Magic Stage","access_token":"EAA_resolved_page_token","tasks":["MANAGE","CREATE_CONTENT"]}]}""",
+          ),
+      )
       server.enqueue(
         MockResponse()
           .setResponseCode(200)
           .setBody("""{"id":"99887766","name":"The DW Magic Stage"}"""),
       )
 
-      val ok = client.testFacebookPageConnection(" 9988\n7766 ", " fb_secret_\npage_tok ")
+      val ok = client.testFacebookPageConnection(" 9988\n7766 ", " EAA_user_\ntoken ")
       assertTrue(ok is InstagramApiResult.Success)
       val page = (ok as InstagramApiResult.Success).data
       assertEquals("99887766", page.pageId)
       assertEquals("The DW Magic Stage", page.name)
+      assertEquals("EAA_resolved_page_token", page.resolvedPageAccessToken)
+      assertEquals(true, page.tokenValidation?.neverExpires)
 
-      val req = server.takeRequest()
-      assertEquals("/v27.0/99887766", req.requestUrl!!.encodedPath)
-      assertEquals("id,name", req.requestUrl!!.queryParameter("fields"))
-      assertEquals("fb_secret_page_tok", req.requestUrl!!.queryParameter("access_token"))
+      val dbgReq = server.takeRequest()
+      assertEquals("/v27.0/debug_token", dbgReq.requestUrl!!.encodedPath)
+      val acctsReq = server.takeRequest()
+      assertEquals("/v27.0/me/accounts", acctsReq.requestUrl!!.encodedPath)
+      val pageReq = server.takeRequest()
+      assertEquals("/v27.0/99887766", pageReq.requestUrl!!.encodedPath)
+      assertEquals("id,name", pageReq.requestUrl!!.queryParameter("fields"))
+      assertEquals("EAA_resolved_page_token", pageReq.requestUrl!!.queryParameter("access_token"))
 
-      // Code 190 -> TOKEN_EXPIRED
+      // 2. debug_token reports is_valid=false, code=190, subcode=463 -> TOKEN_EXPIRED
       server.enqueue(
         MockResponse()
-          .setResponseCode(400)
-          .setBody("""{"error":{"message":"Invalid OAuth access token fb_secret_page_tok","code":190}}"""),
+          .setResponseCode(200)
+          .setBody(
+            """{"data":{"is_valid":false,"expires_at":1699000000,"error":{"code":190,"subcode":463,"message":"Error validating access token: Session has expired on December 4, 2026 EAA_secret_tok"}}}""",
+          ),
       )
-      val err190 = client.testFacebookPageConnection("99887766", "fb_secret_page_tok") as InstagramApiResult.Failure
+      val err190 = client.testFacebookPageConnection("99887766", "EAA_secret_tok") as InstagramApiResult.Failure
       assertEquals(InstagramErrorCode.TOKEN_EXPIRED, err190.code)
-      assertFalse(err190.rawDetail!!.contains("fb_secret_page_tok"))
+      assertEquals(463, err190.apiErrorSubcode)
+      assertEquals(1_699_000_000_000L, err190.expiresAtEpochMs)
+      assertFalse(err190.rawDetail!!.contains("EAA_secret_tok"))
 
-      // Code 200 -> MISSING_PERMISSIONS
+      // 3. Missing required Facebook Page permissions in debug_token scopes -> MISSING_PERMISSIONS
       server.enqueue(
         MockResponse()
-          .setResponseCode(403)
-          .setBody("""{"error":{"message":"(#200) Requires pages_manage_posts permission","code":200}}"""),
+          .setResponseCode(200)
+          .setBody(
+            """{"data":{"is_valid":true,"expires_at":1800000000,"type":"USER","scopes":["pages_show_list","pages_read_engagement"]}}""",
+          ),
       )
-      val err200 = client.testFacebookPageConnection("99887766", "fb_secret_page_tok") as InstagramApiResult.Failure
+      val err200 = client.testFacebookPageConnection("99887766", "EAA_secret_tok") as InstagramApiResult.Failure
       assertEquals(InstagramErrorCode.MISSING_PERMISSIONS, err200.code)
       assertTrue(err200.message.contains("pages_manage_posts"))
 
-      // Code 80001 -> RATE_LIMIT
+      // 4. Code 80001 on Page GET -> RATE_LIMIT
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """{"data":{"is_valid":true,"expires_at":0,"type":"PAGE","scopes":["pages_read_engagement","pages_manage_posts"]}}""",
+          ),
+      )
       server.enqueue(
         MockResponse()
           .setResponseCode(429)
           .setBody("""{"error":{"message":"Page request limit reached","code":80001}}"""),
       )
-      val err80001 = client.testFacebookPageConnection("99887766", "fb_secret_page_tok") as InstagramApiResult.Failure
+      val err80001 = client.testFacebookPageConnection("99887766", "EAA_secret_tok") as InstagramApiResult.Failure
       assertEquals(InstagramErrorCode.RATE_LIMIT, err80001.code)
     }
 
   @Test
-  fun `parallel publish uploads once to cloudinary, auto-fetches blank IG user id, and isolates platform failures`(): Unit =
+  fun `parallel publish uploads once to cloudinary, auto-fetches blank IG user id via v27, and isolates platform failures`(): Unit =
     runBlocking {
       val now = 1_700_000_000_000L
       val client = newClient { now }
-      // Intentionally leave instagramUserId blank to verify auto-resolution via /v26.0/me
+      // Intentionally leave instagramUserId blank to verify auto-resolution via /v27.0/me
       val settings =
         InstagramSettings(
           instagramUserId = "",
-          instagramAccessToken = "ig_tok_ok",
+          instagramAccessToken = "IGAA_tok_ok",
           cloudinaryCloudName = "demo_cloud",
           cloudinaryUploadPreset = "unsigned_preset",
           defaultCaption = "Magic Reveal",
           tokenAddedAtEpochMs = now - 1_000L,
           tokenExpiresAtEpochMs = now + 59L * InstagramSettings.ONE_DAY_MS,
           facebookPageId = "55443322",
-          facebookPageAccessToken = "fb_page_tok_ok",
+          facebookPageAccessToken = "EAA_fb_page_tok_ok",
         )
       val tempPhoto =
         File(context.cacheDir, "dual_publish_test.jpg").apply {
@@ -628,8 +711,8 @@ class InstagramIntegrationTest {
       try {
         var resolvedUserId = ""
         server.dispatcher =
-          object : okhttp3.mockwebserver.Dispatcher() {
-            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+          object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
               val path = request.requestUrl?.encodedPath.orEmpty()
               return when {
                 path == "/v1_1/demo_cloud/image/upload" ->
@@ -667,10 +750,10 @@ class InstagramIntegrationTest {
         val fbData = (bundle.facebookResult as InstagramApiResult.Success).data
         assertEquals("55443322_987", fbData.postId)
         assertEquals("https://www.facebook.com/55443322_987", fbData.postUrl)
-        // Exactly 3 HTTP calls: 1 Cloudinary upload, 1 /me, 1 /media, 1 /photos = 4 (only 1 Cloudinary upload)
         assertEquals(4, server.requestCount)
 
-        // Verify fallback `id` when `post_id` absent + localized guide mentions Facebook & error codes
+        // Verify localized guide uses v27.0 & mentions debug_token and error codes
+        assertTrue(GuideContentRepository.STEPS[8].body.en.contains("v27.0"))
         assertTrue(GuideContentRepository.STEPS[8].body.en.contains("pages_manage_posts"))
         assertTrue(GuideContentRepository.STEPS[8].body.ar.contains("pages_manage_posts"))
         assertTrue(GuideContentRepository.STEPS[9].body.en.contains("80001"))
@@ -681,7 +764,7 @@ class InstagramIntegrationTest {
     }
 
   @Test
-  fun `detects 32-char hex App Secret locally, separates malformed 190 from expired 190, and routes EAA token with selected API version`(): Unit =
+  fun `detects 32-char hex App Secret locally, separates malformed 190 from expired 190, and routes EAA token via debug_token`(): Unit =
     runBlocking {
       val now = 1_700_000_000_000L
       val igServer = MockWebServer().apply { start() }
@@ -723,7 +806,12 @@ class InstagramIntegrationTest {
         assertEquals("/v22.0/me", igReq.requestUrl!!.encodedPath)
         assertEquals("IGAA_malformed_sample_token_1234567890", igReq.requestUrl!!.queryParameter("access_token"))
 
-        // 3. Facebook Login token (EAA...) -> routes to graph.facebook.com and resolves /me/accounts
+        // 3. Facebook Login token (EAA...) -> calls debug_token first on graph.facebook.com, then resolves /me/accounts
+        fbServer.enqueue(
+          MockResponse()
+            .setResponseCode(200)
+            .setBody("""{"data":{"is_valid":true,"expires_at":1705000000,"type":"USER","scopes":["instagram_basic","pages_show_list"]}}"""),
+        )
         fbServer.enqueue(
           MockResponse()
             .setResponseCode(200)
@@ -741,8 +829,9 @@ class InstagramIntegrationTest {
         val info = (fbRes as InstagramApiResult.Success).data
         assertEquals("1784555666", info.userId)
         assertEquals("dw_fb_linked", info.username)
-        val fbReq = fbServer.takeRequest()
-        assertEquals("/v25.0/me/accounts", fbReq.requestUrl!!.encodedPath)
+        assertEquals(1_705_000_000_000L, info.tokenValidation?.expiresAtEpochMs)
+        assertEquals("/v25.0/debug_token", fbServer.takeRequest().requestUrl!!.encodedPath)
+        assertEquals("/v25.0/me/accounts", fbServer.takeRequest().requestUrl!!.encodedPath)
 
         // 4. Manual refreshTokenNow works immediately for IG... tokens
         igServer.enqueue(
@@ -766,101 +855,246 @@ class InstagramIntegrationTest {
     }
 
   @Test
-  fun `facebook EAA token verifies permissions, rejects missing pages_manage_posts, and exchanges User token for Page Access Token in v27`(): Unit =
+  fun `facebook short-lived token exchange uses v27 oauth endpoint and secure backend endpoint`(): Unit =
     runBlocking {
-      assertEquals("v27.0", InstagramSettings.DEFAULT_GRAPH_API_VERSION)
-      assertTrue(InstagramSettings.SUPPORTED_GRAPH_API_VERSIONS.contains("v27.0"))
-      assertEquals("v27.0", InstagramSettings.SUPPORTED_GRAPH_API_VERSIONS.first())
-
       val client = newClient()
-      // 1. User token missing pages_manage_posts -> MISSING_PERMISSIONS naming pages_manage_posts
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"99887766","name":"DW Page"}"""))
       server.enqueue(
         MockResponse()
           .setResponseCode(200)
-          .setBody(
-            """{"data":[{"permission":"pages_show_list","status":"granted"},{"permission":"pages_read_engagement","status":"granted"}]}""",
-          ),
+          .setBody("""{"access_token":"EAA_long_lived_exchanged_60d","token_type":"bearer","expires_in":5184000}"""),
       )
-      val missingRes =
-        client.testFacebookPageConnection(
-          pageId = "99887766",
-          pageAccessToken = "EAA_user_token_missing_perm_1234567890",
-        )
-      assertTrue(missingRes is InstagramApiResult.Failure)
-      val missingFail = missingRes as InstagramApiResult.Failure
-      assertEquals(InstagramErrorCode.MISSING_PERMISSIONS, missingFail.code)
-      assertTrue(missingFail.message.contains("pages_manage_posts"))
-      assertEquals("/v27.0/99887766", server.takeRequest().requestUrl!!.encodedPath)
-      assertEquals("/v27.0/me/permissions", server.takeRequest().requestUrl!!.encodedPath)
 
-      // 2. User token with all 3 permissions -> exchanges via /me/accounts for true Page Access Token
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"99887766","name":"DW Page"}"""))
-      server.enqueue(
-        MockResponse()
-          .setResponseCode(200)
-          .setBody(
-            """{"data":[{"permission":"pages_show_list","status":"granted"},{"permission":"pages_read_engagement","status":"granted"},{"permission":"pages_manage_posts","status":"granted"}]}""",
-          ),
-      )
-      server.enqueue(
-        MockResponse()
-          .setResponseCode(200)
-          .setBody(
-            """{"data":[{"id":"99887766","name":"DW Page Official","access_token":"EAA_EXCHANGED_PAGE_TOKEN_XYZ","tasks":["MANAGE","CREATE_CONTENT"]}]}""",
-          ),
-      )
-      val exchangedRes =
-        client.testFacebookPageConnection(
-          pageId = "99887766",
-          pageAccessToken = "EAA_user_token_all_perms_1234567890",
-          graphApiVersion = "v27.0",
+      val directExchange =
+        client.exchangeFacebookShortLivedToken(
+          shortLivedToken = "EAA_short_lived_12345",
+          appId = "123456789",
+          appSecret = "runtime_supplied_secret",
         )
-      assertTrue(exchangedRes is InstagramApiResult.Success)
-      val pageInfo = (exchangedRes as InstagramApiResult.Success).data
-      assertEquals("DW Page Official", pageInfo.name)
-      assertEquals("EAA_EXCHANGED_PAGE_TOKEN_XYZ", pageInfo.resolvedPageAccessToken)
-      server.takeRequest()
-      server.takeRequest()
-      assertEquals("/v27.0/me/accounts", server.takeRequest().requestUrl!!.encodedPath)
+      assertTrue(directExchange is InstagramApiResult.Success)
+      val (longTok, expiresInSec) = (directExchange as InstagramApiResult.Success).data
+      assertEquals("EAA_long_lived_exchanged_60d", longTok)
+      assertEquals(5184000L, expiresInSec)
+      val req = server.takeRequest()
+      assertEquals("/v27.0/oauth/access_token", req.requestUrl!!.encodedPath)
+      assertEquals("fb_exchange_token", req.requestUrl!!.queryParameter("grant_type"))
+      assertEquals("EAA_short_lived_12345", req.requestUrl!!.queryParameter("fb_exchange_token"))
 
-      // 3. Publish with User token hitting #200 auto-resolves Page Access Token and retries once on v27.0
-      server.enqueue(
-        MockResponse()
-          .setResponseCode(403)
-          .setBody("""{"error":{"message":"(#200) Requires pages_manage_posts permission","code":200}}"""),
-      )
-      server.enqueue(
-        MockResponse()
-          .setResponseCode(200)
-          .setBody(
-            """{"data":[{"id":"99887766","name":"DW Page Official","access_token":"EAA_TRUE_PAGE_TOKEN_999"}]}""",
-          ),
-      )
+      // Missing secret refuses exchange safely
+      val noSecretErr = client.exchangeFacebookShortLivedToken("EAA_short", "12345", "")
+      assertTrue(noSecretErr is InstagramApiResult.Failure)
+
+      // Secure backend proxy exchange preserves v27 version in request payload
       server.enqueue(
         MockResponse()
           .setResponseCode(200)
-          .setBody("""{"id":"777","post_id":"99887766_777"}"""),
+          .setBody("""{"access_token":"EAA_backend_long_tok","expires_in":5184000}"""),
       )
-      var callbackToken = ""
-      val pubRes =
-        client.publishPhotoToFacebookPageWithUrl(
-          pageId = "99887766",
-          pageAccessToken = "EAA_user_token_direct_publish",
-          imageUrl = "https://res.cloudinary.com/demo/image/upload/v1/card.jpg",
-          caption = "Reveal",
-          graphApiVersion = "v27.0",
-          onResolvedPageToken = { _, tok -> callbackToken = tok },
+      val backendUrl = server.url("/api/meta/exchange").toString()
+      val backendRes =
+        client.exchangeFacebookTokenViaBackend(
+          backendExchangeUrl = backendUrl,
+          shortLivedToken = "EAA_short_lived_proxy",
         )
-      assertTrue(pubRes is InstagramApiResult.Success)
-      assertEquals("EAA_TRUE_PAGE_TOKEN_999", callbackToken)
-      assertEquals("99887766_777", (pubRes as InstagramApiResult.Success).data.postId)
-      val firstPost = server.takeRequest()
-      assertEquals("/v27.0/99887766/photos", firstPost.requestUrl!!.encodedPath)
-      val acctReq = server.takeRequest()
-      assertEquals("/v27.0/me/accounts", acctReq.requestUrl!!.encodedPath)
-      val retryPost = server.takeRequest()
-      assertEquals("/v27.0/99887766/photos", retryPost.requestUrl!!.encodedPath)
-      assertTrue(retryPost.body.readUtf8().contains("EAA_TRUE_PAGE_TOKEN_999"))
+      assertTrue(backendRes is InstagramApiResult.Success)
+      assertEquals("EAA_backend_long_tok", (backendRes as InstagramApiResult.Success).data.first)
+      val proxyReq = server.takeRequest()
+      assertEquals("POST", proxyReq.method)
+      assertTrue(proxyReq.body.readUtf8().contains("\"graph_api_version\":\"v27.0\""))
     }
+
+  @Test
+  fun `worker validates live tokens BEFORE cloudinary upload, aborts expired subcode 463, and persists expired state`(): Unit =
+    runBlocking {
+      val clock = 1_700_000_000_000L
+      val store = SecureInstagramTokenStore(context, clockMs = { clock })
+      // Even if a stored expiration looks far in the future, live Meta debug_token subcode 463 must abort BEFORE Cloudinary
+      store.saveSettings(
+        instagramUserId = "17841400001",
+        instagramAccessToken = "EAA_expired_facebook_login_token_271_chars_sample_1234567890",
+        cloudinaryCloudName = "demo_cloud",
+        cloudinaryUploadPreset = "unsigned_preset",
+        defaultCaption = "Magic",
+        graphApiVersion = "v27.0",
+      )
+      store.updateInstagramTokenValidation(
+        isValid = true,
+        expiresAtEpochMs = clock + InstagramSettings.SIXTY_DAYS_MS,
+        neverExpires = false,
+        expiryVerified = true,
+        tokenKind = "USER",
+      )
+
+      val photoFile =
+        File(context.cacheDir, "worker_expired_test.jpg").apply {
+          val bmp = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+          FileOutputStream(this).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 90, out) }
+          bmp.recycle()
+        }
+
+      try {
+        var cloudinaryCalled = false
+        server.dispatcher =
+          object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+              val path = request.requestUrl?.encodedPath.orEmpty()
+              if (path.contains("image/upload")) {
+                cloudinaryCalled = true
+              }
+              return when (path) {
+                "/v27.0/debug_token" ->
+                  MockResponse()
+                    .setResponseCode(200)
+                    .setBody(
+                      """{"data":{"is_valid":false,"expires_at":1699000000,"error":{"code":190,"subcode":463,"message":"Error validating access token: Session has expired"}}}""",
+                    )
+                else -> MockResponse().setResponseCode(404)
+              }
+            }
+          }
+
+        InstagramPublishWorker.testApiClientOverride = newClient { clock }
+
+        val worker =
+          TestListenableWorkerBuilder<InstagramPublishWorker>(context)
+            .setInputData(
+              workDataOf(
+                InstagramPublishWorker.KEY_IMAGE_PATH to photoFile.absolutePath,
+                InstagramPublishWorker.KEY_TARGET to InstagramShareTarget.FEED.name,
+                InstagramPublishWorker.KEY_PUBLISH_INSTAGRAM to true,
+                InstagramPublishWorker.KEY_PUBLISH_FACEBOOK to false,
+              ),
+            )
+            .build()
+
+        val result = worker.doWork()
+        assertTrue(result is ListenableWorker.Result.Failure)
+        val outData = (result as ListenableWorker.Result.Failure).outputData
+        assertFalse(outData.getBoolean(InstagramPublishWorker.KEY_IG_SUCCEEDED, true))
+        assertTrue(outData.getBoolean(InstagramPublishWorker.KEY_IG_AUTH_EXPIRED, false))
+        assertFalse("Cloudinary upload must be skipped when token fails pre-publish check", cloudinaryCalled)
+        assertEquals(1, server.requestCount)
+
+        // Worker must also persist the Meta-verified expired state to SecureInstagramTokenStore
+        val updatedSettings = store.getSettings()
+        assertTrue(updatedSettings.isExpired(clock))
+        assertTrue(updatedSettings.tokenInvalidOrExpired)
+      } finally {
+        photoFile.delete()
+      }
+    }
+
+  @Test
+  fun `expired tokens show Session Expired and Reconnect button in OptionsScreen UI`() {
+    val now = 1_700_000_000_000L
+    val expiredSettings =
+      InstagramSettings(
+        instagramUserId = "1784001",
+        instagramAccessToken = "EAA_expired_fb_login_token_sample_value",
+        cloudinaryCloudName = "my_cloud",
+        cloudinaryUploadPreset = "my_preset",
+        verifiedUsername = "dw_creator",
+        tokenExpiresAtEpochMs = now - InstagramSettings.ONE_DAY_MS,
+        tokenExpiryVerifiedByMeta = true,
+        tokenInvalidOrExpired = true,
+        facebookPageId = "99887766",
+        facebookPageAccessToken = "EAA_expired_fb_page_token_sample_value",
+        verifiedFacebookPageName = "DW Stage Page",
+        facebookTokenExpiresAtEpochMs = now - InstagramSettings.ONE_DAY_MS,
+        facebookTokenExpiryVerifiedByMeta = true,
+        facebookTokenInvalidOrExpired = true,
+        graphApiVersion = "v27.0",
+      )
+
+    composeTestRule.setContent {
+      ArcanaTheme {
+        OptionsScreen(
+          lockBackgroundPath = null,
+          galleryPhotos = emptyList(),
+          lastPerformancePhotoId = null,
+          autoCaptureEnabled = true,
+          autoSaveToGallery = true,
+          instagramSettings = expiredSettings,
+          statusBanner = null,
+          onClearStatusBanner = {},
+          onPickLockBackground = {},
+          onResetLockBackground = {},
+          onAddGalleryPhotos = {},
+          onOpenGallery = {},
+          onToggleAutoCapture = {},
+          onToggleAutoSaveToGallery = {},
+          onResetLastPerformancePhoto = {},
+          onBack = {},
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithTag("options_ig_reconnect_button").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithText("Validate Token (v27.0)").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("options_fb_reconnect_button").performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
+  fun `expired publish failure shows Reconnect button in ResultScreen and ViewModel reconnect opens Options and resets expired state`() {
+    val now = 1_700_000_000_000L
+    var reconnectTappedCount = 0
+    val dummyPhoto =
+      GalleryPhoto(
+        id = "perf_res.jpg",
+        filePath = File(context.cacheDir, "nonexistent.jpg").absolutePath,
+        timestampMillis = now,
+        isPerformancePhoto = true,
+      )
+    composeTestRule.setContent {
+      ArcanaTheme {
+        ResultScreen(
+          photo = dummyPhoto,
+          timings = PipelineTimings(10, 10, 10, 10, 40),
+          statusMessage = null,
+          instagramPublishState =
+            InstagramPublishState.Failed(
+              message = "Token expired: generate a new one from the Meta dashboard",
+              authExpired = true,
+            ),
+          facebookPublishState = FacebookPublishState.Idle,
+          onClearStatus = {},
+          onReconnect = { reconnectTappedCount++ },
+          onSaveAndShare = {},
+          onRetake = {},
+          onOpenGallery = {},
+          onBackToHome = {},
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithTag("result_reconnect_button").assertIsDisplayed().performClick()
+    assertEquals(1, reconnectTappedCount)
+
+    val vm = MagicViewModel(ApplicationProvider.getApplicationContext())
+    vm.openOptionsForReconnect("Session expired — reconnect required")
+    assertEquals(AppDestination.Options, vm.destination.value)
+    assertEquals("Session expired — reconnect required", vm.statusBanner.value)
+
+    // Saving a fresh token clears prior invalid/expired flag
+    val store = SecureInstagramTokenStore(context, clockMs = { now })
+    store.updateInstagramTokenValidation(
+      isValid = false,
+      expiresAtEpochMs = now - InstagramSettings.ONE_DAY_MS,
+      neverExpires = false,
+      expiryVerified = true,
+      tokenKind = "USER",
+      errorMessage = "Session expired",
+    )
+    assertTrue(store.getSettings().tokenInvalidOrExpired)
+
+    vm.saveInstagramPublishingSettings(
+      instagramUserId = "178414001",
+      instagramAccessToken = "EAA_brand_new_reconnected_token_123456",
+      cloudinaryCloudName = "my_cloud",
+      cloudinaryUploadPreset = "my_preset",
+      defaultCaption = "Magic",
+      explicitSave = true,
+    )
+    assertFalse(vm.instagramSettings.value.tokenInvalidOrExpired)
+    assertFalse(vm.instagramSettings.value.isExpired(now))
+  }
 }

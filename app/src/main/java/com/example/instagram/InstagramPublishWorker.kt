@@ -71,7 +71,7 @@ class InstagramPublishWorker(
     }
 
     val tokenStore = SecureInstagramTokenStore(applicationContext)
-    val settings = tokenStore.getSettings()
+    var settings = tokenStore.getSettings()
     val checkpointFile = checkpointFileFor(applicationContext.cacheDir, imagePath, target)
     var checkpoint = loadCheckpoint(checkpointFile)
 
@@ -92,8 +92,8 @@ class InstagramPublishWorker(
         else -> null
       }
 
-    val needIgCall = publishIg && !checkpoint.igDone && igMissingMsg == null
-    val needFbCall = publishFb && !checkpoint.fbDone && fbMissingMsg == null
+    var needIgCall = publishIg && !checkpoint.igDone && igMissingMsg == null
+    var needFbCall = publishFb && !checkpoint.fbDone && fbMissingMsg == null
 
     if (!needIgCall && !needFbCall && !checkpoint.igDone && !checkpoint.fbDone) {
       val firstErr = igMissingMsg ?: fbMissingMsg ?: "Social publishing not configured"
@@ -112,7 +112,161 @@ class InstagramPublishWorker(
       )
     }
 
-    val apiClient = InstagramGraphApiClient()
+    val apiClient = testApiClientOverride ?: InstagramGraphApiClient()
+    var igPrecheckFailure: InstagramApiResult.Failure? = null
+    var fbPrecheckFailure: InstagramApiResult.Failure? = null
+
+    if (needIgCall || needFbCall) {
+      setProgress(workDataOf(KEY_PROGRESS_STEP to "Validating Meta tokens"))
+      supervisorScope {
+        val igCheckTask =
+          if (needIgCall) {
+            async { apiClient.validateAndPrepareInstagramToken(settings) }
+          } else {
+            null
+          }
+        val fbCheckTask =
+          if (needFbCall) {
+            async { apiClient.validateFacebookTokenBeforePublish(settings) }
+          } else {
+            null
+          }
+
+        when (val igValidation = igCheckTask?.await()) {
+          is InstagramApiResult.Success -> {
+            val outcome = igValidation.data
+            if (outcome.refreshed) {
+              settings =
+                tokenStore.updateRefreshedToken(
+                  newToken = outcome.updatedSettings.instagramAccessToken,
+                  addedAtEpochMs = outcome.updatedSettings.tokenAddedAtEpochMs,
+                  expiresAtEpochMs = outcome.updatedSettings.tokenExpiresAtEpochMs,
+                )
+            } else {
+              val v = outcome.validation
+              settings =
+                tokenStore.updateInstagramTokenValidation(
+                  isValid = true,
+                  expiresAtEpochMs = v?.expiresAtEpochMs,
+                  neverExpires = v?.neverExpires == true,
+                  expiryVerified = v != null && !v.debugUnavailableRequiresAppToken,
+                  tokenKind = v?.tokenKind.orEmpty(),
+                )
+            }
+            if (outcome.updatedSettings.instagramUserId.isNotBlank() && settings.instagramUserId.isBlank()) {
+              settings =
+                tokenStore.updateVerifiedProfile(
+                  userId = outcome.updatedSettings.instagramUserId,
+                  username = outcome.updatedSettings.verifiedUsername,
+                  accountType = outcome.updatedSettings.verifiedAccountType,
+                )
+            }
+          }
+          is InstagramApiResult.Failure -> {
+            needIgCall = false
+            igPrecheckFailure = igValidation
+            if (igValidation.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              igValidation.code == InstagramErrorCode.INVALID_TOKEN
+            ) {
+              tokenStore.updateInstagramTokenValidation(
+                isValid = false,
+                expiresAtEpochMs = igValidation.expiresAtEpochMs,
+                neverExpires = false,
+                expiryVerified = igValidation.expiresAtEpochMs != null,
+                tokenKind = igValidation.tokenKind.orEmpty(),
+                errorMessage = igValidation.message,
+              )
+            }
+          }
+          null -> Unit
+        }
+
+        when (val fbValidation = fbCheckTask?.await()) {
+          is InstagramApiResult.Success -> {
+            val info = fbValidation.data
+            val v = info.tokenValidation
+            settings =
+              tokenStore.updateVerifiedFacebookPage(
+                pageId = info.pageId,
+                pageName = info.name,
+                resolvedPageAccessToken = info.resolvedPageAccessToken,
+              )
+            settings =
+              tokenStore.updateFacebookTokenValidation(
+                isValid = true,
+                expiresAtEpochMs = v?.expiresAtEpochMs,
+                neverExpires = v?.neverExpires == true,
+                expiryVerified = v != null && !v.debugUnavailableRequiresAppToken,
+                tokenKind =
+                  if (!info.resolvedPageAccessToken.isNullOrBlank()) "PAGE"
+                  else v?.tokenKind.orEmpty(),
+              )
+          }
+          is InstagramApiResult.Failure -> {
+            needFbCall = false
+            fbPrecheckFailure = fbValidation
+            if (fbValidation.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              fbValidation.code == InstagramErrorCode.INVALID_TOKEN
+            ) {
+              tokenStore.updateFacebookTokenValidation(
+                isValid = false,
+                expiresAtEpochMs = fbValidation.expiresAtEpochMs,
+                neverExpires = false,
+                expiryVerified = fbValidation.expiresAtEpochMs != null,
+                tokenKind = fbValidation.tokenKind.orEmpty(),
+                errorMessage = fbValidation.message,
+              )
+            }
+          }
+          null -> Unit
+        }
+      }
+    }
+
+    if (!needIgCall && !needFbCall && !checkpoint.igDone && !checkpoint.fbDone) {
+      val igRetryablePre =
+        igPrecheckFailure?.let {
+          (it.code == InstagramErrorCode.NETWORK_ERROR || it.code == InstagramErrorCode.RATE_LIMIT) &&
+            runAttemptCount < MAX_AUTO_RETRIES
+        } ?: false
+      val fbRetryablePre =
+        fbPrecheckFailure?.let {
+          (it.code == InstagramErrorCode.NETWORK_ERROR || it.code == InstagramErrorCode.RATE_LIMIT) &&
+            runAttemptCount < MAX_AUTO_RETRIES
+        } ?: false
+      if (igRetryablePre || fbRetryablePre) {
+        return Result.retry()
+      }
+
+      deleteCheckpoint(checkpointFile)
+      val igErr = igPrecheckFailure?.message ?: igMissingMsg
+      val fbErr = fbPrecheckFailure?.message ?: fbMissingMsg
+      val summaryErr = igErr ?: fbErr ?: "Social authentication required"
+      postNotification(title = "Publish paused — reconnect required", body = summaryErr)
+      return Result.failure(
+        workDataOf(
+          KEY_IG_REQUESTED to publishIg,
+          KEY_IG_SUCCEEDED to false,
+          KEY_IG_ERROR to igErr,
+          KEY_IG_RAW_ERROR to igPrecheckFailure?.rawDetail,
+          KEY_IG_AUTH_EXPIRED to
+            (igPrecheckFailure?.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              igPrecheckFailure?.code == InstagramErrorCode.INVALID_TOKEN),
+          KEY_IG_MISSING_CONFIG to
+            (igMissingMsg != null || igPrecheckFailure?.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG),
+          KEY_FB_REQUESTED to publishFb,
+          KEY_FB_SUCCEEDED to false,
+          KEY_FB_ERROR to fbErr,
+          KEY_FB_RAW_ERROR to fbPrecheckFailure?.rawDetail,
+          KEY_FB_AUTH_EXPIRED to
+            (fbPrecheckFailure?.code == InstagramErrorCode.TOKEN_EXPIRED ||
+              fbPrecheckFailure?.code == InstagramErrorCode.INVALID_TOKEN),
+          KEY_FB_MISSING_CONFIG to
+            (fbMissingMsg != null || fbPrecheckFailure?.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG),
+        ),
+      )
+    }
+
     val preparedCopy =
       if (checkpoint.cloudinaryUrl.isBlank() && (needIgCall || needFbCall)) {
         InstagramImagePreparer.prepareUploadCopy(
@@ -178,13 +332,19 @@ class InstagramPublishWorker(
           workDataOf(
             KEY_IG_REQUESTED to publishIg,
             KEY_IG_SUCCEEDED to checkpoint.igDone,
-            KEY_IG_ERROR to uploadFailure.message,
-            KEY_IG_RAW_ERROR to uploadFailure.rawDetail,
+            KEY_IG_ERROR to (igPrecheckFailure?.message ?: uploadFailure.message),
+            KEY_IG_RAW_ERROR to (igPrecheckFailure?.rawDetail ?: uploadFailure.rawDetail),
+            KEY_IG_AUTH_EXPIRED to
+              (igPrecheckFailure?.code == InstagramErrorCode.TOKEN_EXPIRED ||
+                igPrecheckFailure?.code == InstagramErrorCode.INVALID_TOKEN),
             KEY_IG_MISSING_CONFIG to (uploadFailure.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG),
             KEY_FB_REQUESTED to publishFb,
             KEY_FB_SUCCEEDED to checkpoint.fbDone,
-            KEY_FB_ERROR to uploadFailure.message,
-            KEY_FB_RAW_ERROR to uploadFailure.rawDetail,
+            KEY_FB_ERROR to (fbPrecheckFailure?.message ?: uploadFailure.message),
+            KEY_FB_RAW_ERROR to (fbPrecheckFailure?.rawDetail ?: uploadFailure.rawDetail),
+            KEY_FB_AUTH_EXPIRED to
+              (fbPrecheckFailure?.code == InstagramErrorCode.TOKEN_EXPIRED ||
+                fbPrecheckFailure?.code == InstagramErrorCode.INVALID_TOKEN),
             KEY_FB_MISSING_CONFIG to (uploadFailure.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG),
           ),
         )
@@ -229,13 +389,6 @@ class InstagramPublishWorker(
                   imageUrl = secureUrl,
                   caption = effectiveCaption,
                   graphApiVersion = settings.graphApiVersion,
-                  onResolvedPageToken = { resolvedName, resolvedTok ->
-                    tokenStore.updateVerifiedFacebookPage(
-                      pageId = settings.facebookPageId,
-                      pageName = resolvedName.ifBlank { settings.verifiedFacebookPageName.ifBlank { settings.facebookPageId } },
-                      resolvedPageAccessToken = resolvedTok,
-                    )
-                  },
                 )
               }
             } else {
@@ -248,10 +401,13 @@ class InstagramPublishWorker(
       var igSucceeded = checkpoint.igDone
       var igMediaId = checkpoint.igMediaId
       var igUsername = checkpoint.igUsername.ifBlank { settings.verifiedUsername.ifBlank { settings.instagramUserId } }
-      var igErrMsg: String? = igMissingMsg
-      var igRawErr: String? = null
-      var igAuthExpired = false
-      var igMissingCfg = igMissingMsg != null
+      var igErrMsg: String? = igPrecheckFailure?.message ?: igMissingMsg
+      var igRawErr: String? = igPrecheckFailure?.rawDetail
+      var igAuthExpired =
+        igPrecheckFailure?.code == InstagramErrorCode.TOKEN_EXPIRED ||
+          igPrecheckFailure?.code == InstagramErrorCode.INVALID_TOKEN
+      var igMissingCfg =
+        igMissingMsg != null || igPrecheckFailure?.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG
       var igRetryable = false
 
       when (igRes) {
@@ -270,6 +426,8 @@ class InstagramPublishWorker(
           igMediaId = igRes.data.mediaId
           igUsername = updated.verifiedUsername.ifBlank { updated.instagramUserId }
           igErrMsg = null
+          igRawErr = null
+          igAuthExpired = false
           igMissingCfg = false
           checkpoint = checkpoint.copy(igDone = true, igMediaId = igMediaId, igUsername = igUsername)
         }
@@ -280,6 +438,16 @@ class InstagramPublishWorker(
           igAuthExpired =
             igRes.code == InstagramErrorCode.TOKEN_EXPIRED ||
               igRes.code == InstagramErrorCode.INVALID_TOKEN
+          if (igAuthExpired) {
+            tokenStore.updateInstagramTokenValidation(
+              isValid = false,
+              expiresAtEpochMs = igRes.expiresAtEpochMs,
+              neverExpires = false,
+              expiryVerified = igRes.expiresAtEpochMs != null,
+              tokenKind = igRes.tokenKind.orEmpty(),
+              errorMessage = igRes.message,
+            )
+          }
           igMissingCfg =
             igRes.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG ||
               igRes.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG
@@ -294,18 +462,30 @@ class InstagramPublishWorker(
       var fbPostId = checkpoint.fbPostId
       var fbPostUrl = checkpoint.fbPostUrl
       val fbPageName = settings.verifiedFacebookPageName.ifBlank { settings.facebookPageId }
-      var fbErrMsg: String? = fbMissingMsg
-      var fbRawErr: String? = null
-      var fbAuthExpired = false
-      var fbMissingCfg = fbMissingMsg != null
+      var fbErrMsg: String? = fbPrecheckFailure?.message ?: fbMissingMsg
+      var fbRawErr: String? = fbPrecheckFailure?.rawDetail
+      var fbAuthExpired =
+        fbPrecheckFailure?.code == InstagramErrorCode.TOKEN_EXPIRED ||
+          fbPrecheckFailure?.code == InstagramErrorCode.INVALID_TOKEN
+      var fbMissingCfg =
+        fbMissingMsg != null || fbPrecheckFailure?.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG
       var fbRetryable = false
 
       when (fbRes) {
         is InstagramApiResult.Success -> {
+          if (!fbRes.data.resolvedPageAccessToken.isNullOrBlank()) {
+            tokenStore.updateVerifiedFacebookPage(
+              pageId = settings.facebookPageId,
+              pageName = fbPageName,
+              resolvedPageAccessToken = fbRes.data.resolvedPageAccessToken,
+            )
+          }
           fbSucceeded = true
           fbPostId = fbRes.data.postId
           fbPostUrl = fbRes.data.postUrl
           fbErrMsg = null
+          fbRawErr = null
+          fbAuthExpired = false
           fbMissingCfg = false
           checkpoint =
             checkpoint.copy(
@@ -319,15 +499,19 @@ class InstagramPublishWorker(
           fbSucceeded = false
           fbErrMsg = fbRes.message
           fbRawErr = fbRes.rawDetail
-          if (fbRes.code == InstagramErrorCode.TOKEN_EXPIRED ||
-            fbRes.code == InstagramErrorCode.INVALID_TOKEN ||
-            fbRes.code == InstagramErrorCode.MISSING_PERMISSIONS
-          ) {
-            tokenStore.clearVerifiedFacebookPage()
-          }
           fbAuthExpired =
             fbRes.code == InstagramErrorCode.TOKEN_EXPIRED ||
               fbRes.code == InstagramErrorCode.INVALID_TOKEN
+          if (fbAuthExpired) {
+            tokenStore.updateFacebookTokenValidation(
+              isValid = false,
+              expiresAtEpochMs = fbRes.expiresAtEpochMs,
+              neverExpires = false,
+              expiryVerified = fbRes.expiresAtEpochMs != null,
+              tokenKind = fbRes.tokenKind.orEmpty(),
+              errorMessage = fbRes.message,
+            )
+          }
           fbMissingCfg =
             fbRes.code == InstagramErrorCode.MISSING_INSTAGRAM_CONFIG ||
               fbRes.code == InstagramErrorCode.MISSING_CLOUDINARY_CONFIG
@@ -464,6 +648,8 @@ class InstagramPublishWorker(
   }
 
   companion object {
+    @Volatile internal var testApiClientOverride: InstagramGraphApiClient? = null
+
     const val CHANNEL_ID = "mindprint_instagram_publish"
     private const val NOTIFICATION_ID = 4102
     private const val MAX_AUTO_RETRIES = 2

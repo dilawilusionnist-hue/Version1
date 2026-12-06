@@ -146,7 +146,6 @@ private fun ArcanaAppRoot(
   val protectGuideWithPasscode by viewModel.protectGuideWithPasscode.collectAsStateWithLifecycle()
   val guideDontShowAgain by viewModel.guideDontShowAgain.collectAsStateWithLifecycle()
   val guideLanguage by viewModel.guideLanguage.collectAsStateWithLifecycle()
-  val guideCompletedChecklistIds by viewModel.guideCompletedChecklistIds.collectAsStateWithLifecycle()
   val showGuidePasscodePrompt by viewModel.showGuidePasscodePrompt.collectAsStateWithLifecycle()
   val pendingLegacySavePhoto by viewModel.pendingLegacyGallerySavePhoto.collectAsStateWithLifecycle()
   val pinDigits by viewModel.pinDigits.collectAsStateWithLifecycle()
@@ -155,7 +154,6 @@ private fun ArcanaAppRoot(
   val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
   val assetValidationSummary by viewModel.assetValidationSummary.collectAsStateWithLifecycle()
   val all52State by viewModel.all52TestState.collectAsStateWithLifecycle()
-  val detectionMode by viewModel.detectionMode.collectAsStateWithLifecycle()
 
   val cameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -236,8 +234,6 @@ private fun ArcanaAppRoot(
           dontShowAgainChecked = guideDontShowAgain,
           onToggleDontShowAgain = { viewModel.setGuideDontShowAgain(it) },
           onSelectLanguage = { viewModel.setGuideLanguage(it) },
-          completedChecklistIds = guideCompletedChecklistIds,
-          onToggleChecklistItem = { viewModel.toggleGuideChecklistItem(it) },
           onClose = { viewModel.closeGuide() },
         )
       }
@@ -302,6 +298,7 @@ private fun ArcanaAppRoot(
             viewModel.saveFacebookPublishingSettings(pageId, pageToken, explicitSave)
           },
           onTestInstagram = { viewModel.testInstagramConnection() },
+          onValidateInstagramToken = { viewModel.validateInstagramTokenNow() },
           onRefreshInstagramToken = { viewModel.refreshInstagramTokenNow() },
           onSelectGraphApiVersion = { version -> viewModel.setGraphApiVersion(version) },
           onTestFacebook = { viewModel.testFacebookConnection() },
@@ -341,13 +338,11 @@ private fun ArcanaAppRoot(
           onlineModeEnabled = onlineModeEnabled,
           postToFacebookPage = postToFacebookPage,
           instagramConfigured = instagramSettings.isInstagramConfigured && !instagramSettings.isExpired(),
-          facebookConfigured = instagramSettings.isFacebookConfigured,
+          facebookConfigured = instagramSettings.isFacebookConfigured && !instagramSettings.isFacebookExpired(),
           instagramPublishState = instagramPublishState,
           facebookPublishState = facebookPublishState,
           galleryPhotos = galleryPhotos,
           autoCaptureEnabled = autoCaptureEnabled,
-          detectionMode = detectionMode,
-          onDetectionModeChanged = { mode -> viewModel.setDetectionMode(mode) },
           pinDigits = pinDigits,
           wrongPinShakeTrigger = wrongPinShakeTrigger,
           showWrongPinText = showWrongPinText,
@@ -360,6 +355,9 @@ private fun ArcanaAppRoot(
           onPinBackspace = { viewModel.onPinBackspace() },
           onAfterUnlockBackgroundTap = { viewModel.onAfterUnlockBackgroundTapped() },
           onPublishToInstagram = { photo -> viewModel.triggerManualSocialPublish(photo) },
+          onReconnectSocial = {
+            viewModel.openOptionsForReconnect("Session expired or revoked — paste a fresh token and tap Test")
+          },
           onOpenFacebookPostUrl = { postUrl ->
             openExternalUrl(context, postUrl) { msg -> viewModel.showStatusMessage(msg) }
           },
@@ -428,8 +426,6 @@ private fun PerformanceFlowHost(
   facebookPublishState: FacebookPublishState,
   galleryPhotos: List<GalleryPhoto>,
   autoCaptureEnabled: Boolean,
-  detectionMode: com.example.magic.DetectionMode,
-  onDetectionModeChanged: (com.example.magic.DetectionMode) -> Unit,
   pinDigits: String,
   wrongPinShakeTrigger: Int,
   showWrongPinText: Boolean,
@@ -442,6 +438,7 @@ private fun PerformanceFlowHost(
   onPinBackspace: () -> Unit,
   onAfterUnlockBackgroundTap: () -> Unit,
   onPublishToInstagram: (GalleryPhoto) -> Unit,
+  onReconnectSocial: () -> Unit,
   onOpenFacebookPostUrl: (String) -> Unit,
   onShareToInstagramFeed: (GalleryPhoto) -> Unit,
   onShareToInstagramStory: (GalleryPhoto) -> Unit,
@@ -456,8 +453,6 @@ private fun PerformanceFlowHost(
       is PerformanceStage.Camera -> {
         CameraScreen(
           autoCaptureEnabled = autoCaptureEnabled,
-          detectionMode = detectionMode,
-          onDetectionModeChanged = onDetectionModeChanged,
           onPhotoCaptured = onPhotoCaptured,
           onBack = onBackToHome,
         )
@@ -555,6 +550,7 @@ private fun PerformanceFlowHost(
           facebookPublishState = facebookPublishState,
           onClearStatus = onClearStatusBanner,
           onPublishToInstagram = onPublishToInstagram,
+          onReconnect = onReconnectSocial,
           onOpenFacebookPostUrl = onOpenFacebookPostUrl,
           onShareToInstagramFeed = onShareToInstagramFeed,
           onShareToInstagramStory = onShareToInstagramStory,
