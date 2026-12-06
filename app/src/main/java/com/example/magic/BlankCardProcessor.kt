@@ -1276,7 +1276,7 @@ object BlankCardProcessor {
         val or_ = origBgr[p + 2].toInt() and 0xFF
 
         val oAlpha = if (occluderMask != null) (occluderMask[idx].toInt() and 0xFF) else 0
-        if (oAlpha >= 255) {
+        if (oAlpha >= 64) {
           outBgr[p] = ob.toByte()
           outBgr[p + 1] = og.toByte()
           outBgr[p + 2] = or_.toByte()
@@ -1336,14 +1336,6 @@ object BlankCardProcessor {
               cr = (cr * shadowScale).roundToInt()
             }
           }
-        }
-
-        // Pixel-exact finger overlay strictly in front
-        if (oAlpha > 0) {
-          val invO = 255 - oAlpha
-          cb = (ob * oAlpha + cb * invO + 127) / 255
-          cg = (og * oAlpha + cg * invO + 127) / 255
-          cr = (or_ * oAlpha + cr * invO + 127) / 255
         }
 
         outBgr[p] = cb.toByte()
