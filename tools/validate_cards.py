@@ -221,6 +221,60 @@ def _compute_skin_raw_mask(bgr: np.ndarray) -> np.ndarray:
   return raw
 
 
+def _compute_real_hand_mask(small_bgr: np.ndarray) -> np.ndarray:
+  """
+  Isolates genuine lower-frame hands/thumbs for quad edge detection so warm
+  background tiles/carpets around top/side card edges are never misclassified as skin.
+  Fills small interior fingernail highlights so the thumb boundary does not bisect the card.
+  """
+  sh, sw = small_bgr.shape[:2]
+  ycrcb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2YCrCb)
+  lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB)
+  b_ch, g_ch, r_ch = cv2.split(small_bgr)
+  r16, g16, b16 = r_ch.astype(np.int16), g_ch.astype(np.int16), b_ch.astype(np.int16)
+  luma = ycrcb[:, :, 0]
+  cr = ycrcb[:, :, 1]
+  cb = ycrcb[:, :, 2]
+
+  strict_skin = (
+    (luma >= 45)
+    & ((r16 - b16) >= 16)
+    & ((r16 - g16) >= 3)
+    & (((cr >= 135) & (cr <= 178) & (cb >= 77) & (cb <= 128))
+       | ((lab[:, :, 1] >= 134) & (lab[:, :, 1] <= 170) & (lab[:, :, 2] >= 128) & (lab[:, :, 2] <= 175)))
+  ).astype(np.uint8) * 255
+
+  opened = cv2.morphologyEx(strict_skin, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+  closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+  # Fill small interior holes (e.g. pale fingernail specular highlights)
+  ff = cv2.copyMakeBorder(closed, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+  flood_mask = np.zeros((sh + 4, sw + 4), np.uint8)
+  cv2.floodFill(ff, flood_mask, (0, 0), 128)
+  holes_raw = (ff[1:-1, 1:-1] == 0).astype(np.uint8) * 255
+  h_num, h_labels, h_stats, _ = cv2.connectedComponentsWithStats(holes_raw, connectivity=8)
+  max_hole = int(sw * sh * 0.025)
+  for lbl in range(1, h_num):
+    if 0 < h_stats[lbl, cv2.CC_STAT_AREA] <= max_hole:
+      closed[h_labels == lbl] = 255
+
+  num_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
+  hand = np.zeros_like(closed)
+  min_area = int(sw * sh * 0.008)
+  max_area = int(sw * sh * 0.45)
+  for lbl in range(1, num_lbl):
+    area = int(stats[lbl, cv2.CC_STAT_AREA])
+    if area < min_area or area > max_area:
+      continue
+    y0 = int(stats[lbl, cv2.CC_STAT_TOP])
+    h_box = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+    y_max = y0 + h_box
+    cy = float(centroids[lbl][1])
+    if y_max >= sh - 6 or (cy >= sh * 0.52 and area >= int(sw * sh * 0.015)):
+      hand[labels == lbl] = 255
+  return hand
+
+
 def _score_quad_candidate(
   quad_small: np.ndarray,
   edge_mag: np.ndarray,
@@ -313,9 +367,106 @@ def _fit_line_segment_ridge(
     slope = 0.0
   else:
     slope = float(np.sum(w_i * (ind_i - mx) * (dep_i - my)) / denom)
-  slope = float(np.clip(slope, -0.22, 0.22))
+  slope = float(np.clip(slope, -0.36, 0.36))
   intercept = my - slope * mx
   return slope, intercept, float(np.mean(w_i))
+
+
+def _refine_quad_fullres(photo_bgr: np.ndarray, quad: np.ndarray) -> np.ndarray:
+  """
+  Snaps each of the 4 card sides directly in full-resolution coordinates along its
+  outward normal (+/-12 px) so low-res scaling cannot leave >6 px border slivers.
+  """
+  h, w = photo_bgr.shape[:2]
+  gray = cv2.cvtColor(photo_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+  b_f = photo_bgr[:, :, 0].astype(np.float32)
+  g_f = photo_bgr[:, :, 1].astype(np.float32)
+  r_f = photo_bgr[:, :, 2].astype(np.float32)
+
+  cx = float(np.mean(quad[:, 0]))
+  cy = float(np.mean(quad[:, 1]))
+  lines: List[Tuple[float, float]] = []
+
+  for side in range(4):
+    p0 = quad[side]
+    p1 = quad[(side + 1) % 4]
+    ex, ey = float(p1[0] - p0[0]), float(p1[1] - p0[1])
+    seg_len = math.hypot(ex, ey)
+    if seg_len < 32.0:
+      return quad
+    nx, ny = ey / seg_len, -ex / seg_len
+    mx, my = 0.5 * (float(p0[0]) + float(p1[0])), 0.5 * (float(p0[1]) + float(p1[1]))
+    if (mx - cx) * nx + (my - cy) * ny < 0.0:
+      nx, ny = -nx, -ny
+
+    snaps: List[Tuple[float, float, float]] = []
+    for k in range(36):
+      t = 0.10 + 0.80 * (k / 35.0)
+      bx = float(p0[0]) + ex * t
+      by = float(p0[1]) + ey * t
+      best_score = 0.0
+      best_s = 0
+      skip_skin = False
+      for s in range(-12, 13):
+        x_in = int(round(bx + nx * (s - 2)))
+        y_in = int(round(by + ny * (s - 2)))
+        x_out = int(round(bx + nx * (s + 2)))
+        y_out = int(round(by + ny * (s + 2)))
+        if x_in < 1 or x_in >= w - 1 or y_in < 1 or y_in >= h - 1 or x_out < 1 or x_out >= w - 1 or y_out < 1 or y_out >= h - 1:
+          skip_skin = True
+          break
+        ro = r_f[y_out, x_out]
+        go = g_f[y_out, x_out]
+        bo = b_f[y_out, x_out]
+        if s >= 0 and y_out > h * 0.50 and (ro - bo) >= 20.0 and ro > go:
+          skip_skin = True
+          break
+        diff = gray[y_in, x_in] - gray[y_out, x_out]
+        abs_grad = abs(r_f[y_in, x_in] - ro) + abs(g_f[y_in, x_in] - go) + abs(b_f[y_in, x_in] - bo)
+        score = diff * 3.0 + abs_grad * 0.5 if diff > 3.0 else abs_grad * 0.4
+        if score > best_score:
+          best_score = score
+          best_s = s
+      if not skip_skin and best_score > 10.0:
+        snaps.append((bx + nx * best_s, by + ny * best_s, best_score))
+
+    is_vert = side in (1, 3)
+    fallback = mx if is_vert else my
+    m_s, c_s, _ = _fit_line_segment_ridge(snaps, vertical=is_vert, fallback_coord=fallback)
+    if len(snaps) < 8:
+      # Preserve rough direction from candidate segment if occluded
+      if is_vert:
+        m_s = float(np.clip(ex / ey if abs(ey) > 1e-3 else 0.0, -0.36, 0.36))
+        c_s = mx - m_s * my
+      else:
+        m_s = float(np.clip(ey / ex if abs(ex) > 1e-3 else 0.0, -0.36, 0.36))
+        c_s = my - m_s * mx
+    lines.append((m_s, c_s))
+
+  def intersect_vh(m_v: float, c_v: float, m_h: float, c_h: float) -> Tuple[float, float]:
+    denom = 1.0 - m_v * m_h
+    if abs(denom) < 1e-4:
+      return c_v, c_h
+    yi = (m_h * c_v + c_h) / denom
+    xi = m_v * yi + c_v
+    return float(xi), float(yi)
+
+  tl = intersect_vh(lines[3][0], lines[3][1], lines[0][0], lines[0][1])
+  tr = intersect_vh(lines[1][0], lines[1][1], lines[0][0], lines[0][1])
+  br = intersect_vh(lines[1][0], lines[1][1], lines[2][0], lines[2][1])
+  bl = intersect_vh(lines[3][0], lines[3][1], lines[2][0], lines[2][1])
+  refined = _order_quad_pts(np.array([tl, tr, br, bl], dtype=np.float32))
+
+  if not _quad_corner_angles_ok(refined, min_deg=72.0, max_deg=108.0):
+    return quad
+  rw = 0.5 * (float(np.hypot(*(refined[1] - refined[0]))) + float(np.hypot(*(refined[2] - refined[3]))))
+  rh = 0.5 * (float(np.hypot(*(refined[3] - refined[0]))) + float(np.hypot(*(refined[2] - refined[1]))))
+  ratio = rw / max(1.0, rh)
+  if ratio < 0.60 or ratio > 0.82:
+    return quad
+  if float(np.max(np.abs(refined - quad))) > 22.0:
+    return quad
+  return refined
 
 
 def _locate_card_by_gradient_ridges(
@@ -326,53 +477,65 @@ def _locate_card_by_gradient_ridges(
   non_skin: np.ndarray,
 ) -> Optional[np.ndarray]:
   sh, sw = small.shape[:2]
+  gray_s = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
   gx_clean = gx * (non_skin > 0).astype(np.float32)
   gy_clean = gy * (non_skin > 0).astype(np.float32)
 
-  # Exclude an outer 3% border noise frame
-  mx = max(4, int(sw * 0.03))
-  my = max(4, int(sh * 0.03))
+  # Exclude replicated constant-padding strips on cropped/padded shots
+  col_std = np.std(gray_s, axis=0)
+  row_std = np.std(gray_s, axis=1)
+  gx_clean[:, col_std < 2.0] = 0.0
+  gy_clean[row_std < 2.0, :] = 0.0
 
-  # 1) Vertical card edges in mid-height strip (avoids bottom thumb/palm & top margin clutter)
-  mid_y0, mid_y1 = int(sh * 0.16), int(sh * 0.72)
-  col_profile = np.sum(gx_clean[mid_y0:mid_y1, :], axis=0)
-  col_profile[:mx] = 0.0
-  col_profile[sw - mx :] = 0.0
+  # Exclude an outer 5% border noise frame
+  mx = max(6, int(sw * 0.05))
+  my = max(6, int(sh * 0.05))
 
-  left_end = int(sw * 0.46)
-  right_start = int(sw * 0.54)
-  if left_end <= mx or right_start >= sw - mx:
+  # 1) Vertical card edges across mid-height bands (also check tight center band for far shots)
+  best_lr: Optional[Tuple[int, int]] = None
+  for y0_frac, y1_frac in ((0.16, 0.72), (0.34, 0.62)):
+    mid_y0, mid_y1 = int(sh * y0_frac), int(sh * y1_frac)
+    col_profile = np.sum(gx_clean[mid_y0:mid_y1, :], axis=0)
+    col_profile[:mx] = 0.0
+    col_profile[sw - mx :] = 0.0
+    left_end = int(sw * 0.48)
+    right_start = int(sw * 0.52)
+    if left_end <= mx or right_start >= sw - mx:
+      continue
+    xl = int(mx + np.argmax(col_profile[mx:left_end]))
+    xr = int(right_start + np.argmax(col_profile[right_start : sw - mx]))
+    if xr - xl >= sw * 0.18:
+      best_lr = (xl, xr)
+      break
+  if best_lr is None:
     return None
-  x_l0 = int(mx + np.argmax(col_profile[mx:left_end]))
-  x_r0 = int(right_start + np.argmax(col_profile[right_start : sw - mx]))
-  if x_r0 - x_l0 < sw * 0.22:
-    return None
+  x_l0, x_r0 = best_lr
 
-  # 2) Horizontal top/bottom card edges projected inside [x_l0 + 8 .. x_r0 - 8] (non-skin zeroes thumb)
+  # 2) Horizontal top/bottom card edges projected inside [x_l0 + 6% .. x_r0 - 6%]
   hx0 = min(sw - 8, x_l0 + max(6, int((x_r0 - x_l0) * 0.06)))
   hx1 = max(hx0 + 8, x_r0 - max(6, int((x_r0 - x_l0) * 0.06)))
   row_profile = np.sum(gy_clean[:, hx0:hx1], axis=1)
   row_profile[:my] = 0.0
   row_profile[sh - my :] = 0.0
 
-  top_end = int(sh * 0.45)
+  top_end = int(sh * 0.48)
   if top_end <= my:
     return None
   y_t0 = int(my + np.argmax(row_profile[my:top_end]))
 
   est_h = (x_r0 - x_l0) / TARGET_RATIO
-  bot_start = max(int(sh * 0.50), int(round(y_t0 + est_h * 0.72)))
-  bot_end = min(sh - my, int(round(y_t0 + est_h * 1.30)))
+  bot_start = max(int(sh * 0.48), int(round(y_t0 + est_h * 0.75)))
+  bot_end = min(sh - my, int(round(y_t0 + est_h * 1.25)))
   if bot_end <= bot_start + 4:
-    bot_start = min(sh - my - 8, int(sh * 0.52))
+    bot_start = min(sh - my - 8, int(sh * 0.50))
     bot_end = sh - my
   if bot_end <= bot_start:
     return None
   y_b0 = int(bot_start + np.argmax(row_profile[bot_start:bot_end]))
-  if y_b0 - y_t0 < sh * 0.25:
+  if y_b0 - y_t0 < sh * 0.20:
     return None
 
-  # 3) Refine each of the 4 straight sides via ridge peaks within +/- 6px (handles slight tilt!)
+  # 3) Refine each of the 4 straight sides via ridge peaks within +/- 6px
   search_r = 6
   left_pts, right_pts = [], []
   y_start = max(my, y_t0 + max(4, int((y_b0 - y_t0) * 0.08)))
@@ -427,6 +590,49 @@ def _locate_card_by_gradient_ridges(
   return quad
 
 
+def _locate_card_by_paper_blob(small: np.ndarray, non_skin: np.ndarray) -> Optional[np.ndarray]:
+  """
+  Center-seeded neutral-paper connected component + ConvexHull minAreaRect.
+  Cleanly locates tilted cards, far-shot cards, and cards partially indented by a thumb.
+  """
+  sh, sw = small.shape[:2]
+  cy0, cy1 = int(sh * 0.42), int(sh * 0.54)
+  cx0, cx1 = int(sw * 0.44), int(sw * 0.56)
+  patch = small[cy0:cy1, cx0:cx1]
+  b_p, g_p, r_p = cv2.split(patch)
+  neutral = (r_p.astype(np.int16) - b_p.astype(np.int16)) <= 18
+  if np.count_nonzero(neutral) >= 16:
+    ref_bgr = np.array(
+      [float(np.median(b_p[neutral])), float(np.median(g_p[neutral])), float(np.median(r_p[neutral]))],
+      dtype=np.float32,
+    )
+  else:
+    ref_bgr = np.median(patch.reshape(-1, 3), axis=0).astype(np.float32)
+
+  b_s, g_s, r_s = cv2.split(small)
+  diff = small.astype(np.float32) - ref_bgr[None, None, :]
+  dist = np.sqrt(np.sum(diff * diff, axis=2))
+  paper_mask = ((dist <= 46.0) & ((r_s.astype(np.int16) - b_s.astype(np.int16)) <= 16) & (non_skin > 0)).astype(np.uint8) * 255
+
+  num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(paper_mask, connectivity=4)
+  seed_lbl = int(labels[int(sh * 0.48), sw // 2])
+  if seed_lbl <= 0:
+    return None
+  area = int(stats[seed_lbl, cv2.CC_STAT_AREA])
+  total = sw * sh
+  if area < int(total * 0.035) or area > int(total * 0.65):
+    return None
+
+  comp = (labels == seed_lbl).astype(np.uint8) * 255
+  pts = cv2.findNonZero(comp)
+  if pts is None or len(pts) < 40:
+    return None
+  hull = cv2.convexHull(pts)
+  rect = cv2.minAreaRect(hull)
+  box = cv2.boxPoints(rect).astype(np.float32)
+  return _order_quad_pts(box)
+
+
 def locate_blank_card_quad(photo_bgr: np.ndarray) -> Tuple[np.ndarray, str]:
   h, w = photo_bgr.shape[:2]
   scale = 480.0 / float(max(w, h))
@@ -435,10 +641,10 @@ def locate_blank_card_quad(photo_bgr: np.ndarray) -> Tuple[np.ndarray, str]:
   gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
   blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-  # Lab directional gradient magnitude weighted by non-skin mask
+  # Lab directional gradient magnitude weighted strictly by verified lower-frame hand mask
   lab = cv2.cvtColor(cv2.GaussianBlur(small, (3, 3), 0), cv2.COLOR_BGR2LAB)
-  skin_raw = _compute_skin_raw_mask(small)
-  skin_dil = cv2.dilate(skin_raw, np.ones((7, 7), np.uint8))
+  hand_real = _compute_real_hand_mask(small)
+  skin_dil = cv2.dilate(hand_real, np.ones((7, 7), np.uint8))
   non_skin = (skin_dil == 0).astype(np.uint8) * 255
 
   gx = np.zeros((sh, sw), dtype=np.float32)
@@ -451,11 +657,12 @@ def locate_blank_card_quad(photo_bgr: np.ndarray) -> Tuple[np.ndarray, str]:
 
   candidates: List[Tuple[float, np.ndarray, str]] = []
 
-  # Strategy 1: Multi-threshold contour quad extraction (great for tilted clean cards)
+  # Strategy 1: Multi-threshold Canny contours (including subtle contrast & far-shot sizes)
   edges_hi = cv2.dilate(cv2.Canny(blur, 40, 125), np.ones((3, 3), np.uint8))
   edges_lo = cv2.dilate(cv2.Canny(blur, 12, 40), np.ones((3, 3), np.uint8))
-  min_area = sw * sh * 0.12
-  for label, edge_img in (("canny_hi", edges_hi), ("canny_lo", edges_lo)):
+  edges_sub = cv2.dilate(cv2.Canny(blur, 5, 18), np.ones((3, 3), np.uint8))
+  min_area = sw * sh * 0.035
+  for label, edge_img in (("canny_hi", edges_hi), ("canny_lo", edges_lo), ("canny_subtle", edges_sub)):
     contours, _ = cv2.findContours(edge_img, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     for cnt in contours:
       peri = cv2.arcLength(cnt, True)
@@ -468,13 +675,34 @@ def locate_blank_card_quad(photo_bgr: np.ndarray) -> Tuple[np.ndarray, str]:
             sc = _score_quad_candidate(q_ord, edge_mag, non_skin, gray, sw, sh)
             if sc > -1e5:
               candidates.append((sc, q_ord, f"contour:{label}"))
+      cnt_area = cv2.contourArea(cnt)
+      if cnt_area > min_area:
+        hull = cv2.convexHull(cnt)
+        rect = cv2.minAreaRect(hull)
+        rect_area = max(1.0, float(rect[1][0] * rect[1][1]))
+        if cnt_area / rect_area >= 0.72:
+          box = _order_quad_pts(cv2.boxPoints(rect).astype(np.float32))
+          sc_m = _score_quad_candidate(box, edge_mag, non_skin, gray, sw, sh)
+          if sc_m > -1e5:
+            candidates.append((sc_m, box, f"minrect:{label}"))
 
-  # Strategy 2: Skin-masked gradient ridge projection & 4-line intersection
+  # Strategy 2: Center-seeded neutral paper blob + convexHull minAreaRect
+  blob_quad = _locate_card_by_paper_blob(small, non_skin)
+  if blob_quad is not None:
+    sc_b = _score_quad_candidate(blob_quad, edge_mag, non_skin, gray, sw, sh)
+    if sc_b > -1e5:
+      avg_w = 0.5 * (np.hypot(*(blob_quad[1] - blob_quad[0])) + np.hypot(*(blob_quad[2] - blob_quad[3])))
+      avg_h = 0.5 * (np.hypot(*(blob_quad[3] - blob_quad[0])) + np.hypot(*(blob_quad[2] - blob_quad[1])))
+      ratio_err = abs((avg_w / max(1.0, avg_h)) - TARGET_RATIO)
+      if ratio_err < 0.025:
+        sc_b += 3.0
+      candidates.append((sc_b, blob_quad, "paper_blob_hull"))
+
+  # Strategy 3: Skin-masked gradient ridge projection & 4-line intersection
   ridge_quad = _locate_card_by_gradient_ridges(small, lab, gx, gy, non_skin)
   if ridge_quad is not None:
     sc_r = _score_quad_candidate(ridge_quad, edge_mag, non_skin, gray, sw, sh)
     if sc_r > -1e5:
-      # Small bonus when aspect ratio is tight to true 5:7 card geometry
       avg_w = 0.5 * (np.hypot(*(ridge_quad[1] - ridge_quad[0])) + np.hypot(*(ridge_quad[2] - ridge_quad[3])))
       avg_h = 0.5 * (np.hypot(*(ridge_quad[3] - ridge_quad[0])) + np.hypot(*(ridge_quad[2] - ridge_quad[1])))
       ratio_err = abs((avg_w / max(1.0, avg_h)) - TARGET_RATIO)
@@ -486,7 +714,8 @@ def locate_blank_card_quad(photo_bgr: np.ndarray) -> Tuple[np.ndarray, str]:
     candidates.sort(key=lambda item: item[0], reverse=True)
     _, best_small, method = candidates[0]
     pts = _order_quad_pts(best_small / scale)
-    return pts, method
+    pts_snapped = _refine_quad_fullres(photo_bgr, pts)
+    return pts_snapped, f"{method}+fullres_snap"
 
   # Last-resort centered 5:7 fallback
   cw = w * 0.58
@@ -505,6 +734,7 @@ def locate_blank_card_quad(photo_bgr: np.ndarray) -> Tuple[np.ndarray, str]:
     dtype=np.float32,
   )
   return fallback, "centered_fallback"
+
 
 
 def build_unified_chroma_hand_mask(roi_bgr: np.ndarray, card_mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -568,13 +798,19 @@ def build_unified_chroma_hand_mask(roi_bgr: np.ndarray, card_mask: np.ndarray) -
   kept = np.zeros_like(filled)
   min_comp = int(rw * rh * 0.002)
   card_area = card_mask > 64
+  card_interior = cv2.erode((card_mask > 128).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
   card_total = max(1, int(np.count_nonzero(card_area)))
+  min_interior_overlap = max(12, int(card_total * 0.002))
   for lbl in range(1, num_lbl):
     if stats[lbl, cv2.CC_STAT_AREA] < min_comp:
       continue
+    y_bot = int(stats[lbl, cv2.CC_STAT_TOP]) + int(stats[lbl, cv2.CC_STAT_HEIGHT])
+    if y_bot < int(rh * 0.52):
+      continue
     comp = labels == lbl
     overlap_cnt = int(np.count_nonzero(comp & card_area))
-    if overlap_cnt > 0 and overlap_cnt <= int(card_total * 0.65):
+    interior_overlap_cnt = int(np.count_nonzero(comp & card_interior))
+    if interior_overlap_cnt >= min_interior_overlap and overlap_cnt <= int(card_total * 0.65):
       kept[comp] = 255
 
   if np.count_nonzero(kept) == 0:
@@ -606,18 +842,8 @@ def build_analytical_card_mask(quad_roi: np.ndarray, rw: int, rh: int) -> np.nda
   return cv2.GaussianBlur(warped, (0, 0), 0.65)
 
 
-def render_and_check_card(
-  sample_bgr: np.ndarray,
-  quad: np.ndarray,
-  card_bgr: np.ndarray,
-  card_name: str,
-  save_debug_dir: Optional[Path] = None,
-  log_diagnostics: bool = False,
-  sample_name: str = "",
-) -> dict:
-  t0 = time.perf_counter()
+def _prepare_sample_context(sample_bgr: np.ndarray, quad: np.ndarray) -> dict:
   sh, sw = sample_bgr.shape[:2]
-
   min_xy = quad.min(axis=0)
   max_xy = quad.max(axis=0)
   span = max_xy - min_xy
@@ -650,9 +876,90 @@ def render_and_check_card(
   filled_i[~valid_paper] = np.clip(paper_bgr, 45, 255).astype(np.uint8)
   illum_i = cv2.GaussianBlur(cv2.medianBlur(filled_i, 15), (13, 13), 4.0)
 
-  # Preserve exact asset alignment (paint outer 2.6% border white without cropping/stretching)
   ww, wh = 750, 1050
   illum_work = cv2.resize(illum_i, (ww, wh), interpolation=cv2.INTER_CUBIC).astype(np.float32) / 255.0
+  src_w = np.array([[0, 0], [ww, 0], [ww, wh], [0, wh]], dtype=np.float32)
+  h_w_to_roi = cv2.getPerspectiveTransform(src_w, quad_roi)
+
+  alpha_card = (card_mask.astype(np.float32) / 255.0)[:, :, None]
+  alpha_hand = (hand_mask.astype(np.float32) / 255.0)[:, :, None]
+
+  cm_outer = (card_mask > 20).astype(np.uint8)
+  k_ignore = 2 * PERIMETER_IGNORE_PX + 1
+  k_check = 2 * (PERIMETER_IGNORE_PX + 8) + 1
+  k_bg = 2 * (PERIMETER_IGNORE_PX + 18) + 1
+  dil_ignore = cv2.dilate(cm_outer, np.ones((k_ignore, k_ignore), np.uint8)) > 0
+  dil_check = cv2.dilate(cm_outer, np.ones((k_check, k_check), np.uint8)) > 0
+  dil_bg = cv2.dilate(cm_outer, np.ones((k_bg, k_bg), np.uint8)) > 0
+  inspect_ring = dil_check & (~dil_ignore) & (~(hand_mask > 16))
+  bg_ring = dil_bg & (~dil_check) & (hand_mask < 16)
+  roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+  out_bg_med = float(np.median(roi_gray[bg_ring])) if np.count_nonzero(bg_ring) >= 16 else 120.0
+
+  paper_px = np.clip(np.round(paper_bgr), 0, 255).astype(np.uint8).reshape(1, 1, 3)
+  paper_lab = cv2.cvtColor(paper_px, cv2.COLOR_BGR2LAB)[0, 0].astype(np.float32)
+  paper_luma = float(0.299 * paper_bgr[2] + 0.587 * paper_bgr[1] + 0.114 * paper_bgr[0])
+
+  ew, eh = 250, 350
+  dst_e = np.array([[0, 0], [ew, 0], [ew, eh], [0, eh]], dtype=np.float32)
+  h_p_to_e = cv2.getPerspectiveTransform(quad, dst_e)
+  rect_hand = (
+    cv2.warpPerspective(
+      (hand_mask > 16).astype(np.uint8) * 255,
+      cv2.getPerspectiveTransform(quad_roi, dst_e),
+      (ew, eh),
+      flags=cv2.INTER_NEAREST,
+    )
+    > 32
+  )
+  illum_e = np.maximum(cv2.resize(illum_work, (ew, eh), interpolation=cv2.INTER_LINEAR), 0.20)
+
+  return {
+    "x0": x0, "y0": y0, "x1": x1, "y1": y1, "rw": rw, "rh": rh,
+    "roi_bgr": roi_bgr, "roi_f": roi_bgr.astype(np.float32),
+    "card_mask": card_mask, "hand_mask": hand_mask, "hand_eroded": hand_eroded,
+    "alpha_card": alpha_card, "alpha_hand": alpha_hand,
+    "paper_bgr": paper_bgr, "paper_luma": paper_luma, "paper_lab": paper_lab,
+    "illum_work": illum_work, "h_w_to_roi": h_w_to_roi,
+    "inspect_ring": inspect_ring, "out_bg_med": out_bg_med,
+    "h_p_to_e": h_p_to_e, "rect_hand": rect_hand, "illum_e": illum_e,
+  }
+
+
+def render_and_check_card(
+  sample_bgr: np.ndarray,
+  quad: np.ndarray,
+  card_bgr: np.ndarray,
+  card_name: str,
+  save_debug_dir: Optional[Path] = None,
+  log_diagnostics: bool = False,
+  sample_name: str = "",
+  sample_ctx: Optional[dict] = None,
+) -> dict:
+  t0 = time.perf_counter()
+  ctx = sample_ctx if sample_ctx is not None else _prepare_sample_context(sample_bgr, quad)
+
+  x0, y0, x1, y1 = ctx["x0"], ctx["y0"], ctx["x1"], ctx["y1"]
+  rw, rh = ctx["rw"], ctx["rh"]
+  roi_bgr = ctx["roi_bgr"]
+  roi_f = ctx["roi_f"]
+  card_mask = ctx["card_mask"]
+  hand_mask = ctx["hand_mask"]
+  hand_eroded = ctx["hand_eroded"]
+  alpha_card = ctx["alpha_card"]
+  alpha_hand = ctx["alpha_hand"]
+  illum_work = ctx["illum_work"]
+  h_w_to_roi = ctx["h_w_to_roi"]
+  inspect_ring = ctx["inspect_ring"]
+  out_bg_med = ctx["out_bg_med"]
+  paper_luma = ctx["paper_luma"]
+  paper_lab = ctx["paper_lab"]
+  h_p_to_e = ctx["h_p_to_e"]
+  rect_hand = ctx["rect_hand"]
+  illum_e = ctx["illum_e"]
+
+  # Preserve exact asset alignment (paint outer 2.6% border white without cropping/stretching)
+  ww, wh = 750, 1050
   ink_work = cv2.resize(card_bgr, (ww, wh), interpolation=cv2.INTER_AREA)
   bx = max(3, int(round(ww * 0.026)))
   by = max(3, int(round(wh * 0.026)))
@@ -662,42 +969,45 @@ def render_and_check_card(
   ink_work[:, -bx:] = 255
   printed_work = np.clip(ink_work.astype(np.float32) * illum_work, 0, 255).astype(np.uint8)
 
-  src_w = np.array([[0, 0], [ww, 0], [ww, wh], [0, wh]], dtype=np.float32)
-  h_w_to_roi = cv2.getPerspectiveTransform(src_w, quad_roi)
   warped_card = cv2.warpPerspective(
     printed_work, h_w_to_roi, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
   )
 
   # Strict layer order: out = M * orig + (1 - M) * card_composite
-  alpha_card = (card_mask.astype(np.float32) / 255.0)[:, :, None]
-  card_comp = roi_bgr.astype(np.float32) * (1.0 - alpha_card) + warped_card.astype(np.float32) * alpha_card
-  alpha_hand = (hand_mask.astype(np.float32) / 255.0)[:, :, None]
-  out_roi = np.clip(np.round(roi_bgr.astype(np.float32) * alpha_hand + card_comp * (1.0 - alpha_hand)), 0, 255).astype(np.uint8)
+  card_comp = roi_f * (1.0 - alpha_card) + warped_card.astype(np.float32) * alpha_card
+  out_roi = np.clip(np.round(roi_f * alpha_hand + card_comp * (1.0 - alpha_hand)), 0, 255).astype(np.uint8)
 
   # Force max abs diff = 0 inside eroded hand mask M
   out_roi[hand_eroded] = roi_bgr[hand_eroded]
 
-  # Perimeter sliver check on the real card outline, ignoring the 6 px border band
-  cm_outer = (card_mask > 20).astype(np.uint8)
-  k_ignore = 2 * PERIMETER_IGNORE_PX + 1
-  k_check = 2 * (PERIMETER_IGNORE_PX + 8) + 1
-  k_bg = 2 * (PERIMETER_IGNORE_PX + 18) + 1
-  dil_ignore = cv2.dilate(cm_outer, np.ones((k_ignore, k_ignore), np.uint8)) > 0
-  dil_check = cv2.dilate(cm_outer, np.ones((k_check, k_check), np.uint8)) > 0
-  dil_bg = cv2.dilate(cm_outer, np.ones((k_bg, k_bg), np.uint8)) > 0
-
-  # Outer inspection ring sits 7..14 px outside real card outline (6px border ignored) & outside hand mask
-  inspect_ring = dil_check & (~dil_ignore) & (~(hand_mask > 20))
-  bg_ring = dil_bg & (~dil_check) & (hand_mask < 20)
-  out_bg_med = float(np.median(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)[bg_ring])) if np.count_nonzero(bg_ring) >= 16 else 120.0
+  # Perimeter sliver check on the real card outline, ignoring the 6 px border band:
+  # detects either unintended composite bleed outside card_mask or neutral bright white-card
+  # slivers exposed by an inset/offset quad, without false-positives on warm patterned floor tiles.
   gray_out_roi = cv2.cvtColor(out_roi, cv2.COLOR_BGR2GRAY)
-  leftover_slivers = int(np.count_nonzero(inspect_ring & (gray_out_roi > out_bg_med + 52.0))) if out_bg_med < 175.0 else 0
+  out_lab = cv2.cvtColor(out_roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+  paper_chroma_dist = np.hypot(out_lab[:, :, 1] - paper_lab[1], out_lab[:, :, 2] - paper_lab[2])
+  altered_outside = np.max(np.abs(out_roi.astype(np.int16) - roi_bgr.astype(np.int16)), axis=2) > 16
+  bright_paper_sliver = (
+    (out_bg_med < 175.0)
+    & (gray_out_roi > out_bg_med + 52.0)
+    & (gray_out_roi >= max(110.0, paper_luma - 38.0))
+    & (paper_chroma_dist <= 18.0)
+  )
+  sliver_mask_bool = inspect_ring & (altered_outside | bright_paper_sliver)
+  leftover_slivers = int(np.count_nonzero(sliver_mask_bool))
   if leftover_slivers > 0:
-    sliver_mask = (inspect_ring & (gray_out_roi > out_bg_med + 52.0)).astype(np.uint8) * 255
-    out_roi = cv2.inpaint(out_roi, sliver_mask, 4, cv2.INPAINT_TELEA)
-    leftover_slivers_after = int(
-      np.count_nonzero(inspect_ring & (cv2.cvtColor(out_roi, cv2.COLOR_BGR2GRAY) > out_bg_med + 55.0))
+    out_roi = cv2.inpaint(out_roi, sliver_mask_bool.astype(np.uint8) * 255, 4, cv2.INPAINT_TELEA)
+    gray_after = cv2.cvtColor(out_roi, cv2.COLOR_BGR2GRAY)
+    lab_after = cv2.cvtColor(out_roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+    chroma_after = np.hypot(lab_after[:, :, 1] - paper_lab[1], lab_after[:, :, 2] - paper_lab[2])
+    altered_after = np.max(np.abs(out_roi.astype(np.int16) - roi_bgr.astype(np.int16)), axis=2) > 18
+    paper_after = (
+      (out_bg_med < 175.0)
+      & (gray_after > out_bg_med + 55.0)
+      & (gray_after >= max(110.0, paper_luma - 38.0))
+      & (chroma_after <= 18.0)
     )
+    leftover_slivers_after = int(np.count_nonzero(inspect_ring & (altered_after | paper_after)))
   else:
     leftover_slivers_after = 0
 
@@ -706,18 +1016,7 @@ def render_and_check_card(
 
   # Compute Check 7: rectified SSIM on aligned INNER area of card (ignoring outer >= 10px border + hand mask)
   ew, eh = 250, 350
-  dst_e = np.array([[0, 0], [ew, 0], [ew, eh], [0, eh]], dtype=np.float32)
-  h_p_to_e = cv2.getPerspectiveTransform(quad, dst_e)
   rect_out = cv2.warpPerspective(out_photo, h_p_to_e, (ew, eh), flags=cv2.INTER_AREA)
-  rect_hand = (
-    cv2.warpPerspective(
-      (hand_mask > 64).astype(np.uint8) * 255,
-      cv2.getPerspectiveTransform(quad_roi, dst_e),
-      (ew, eh),
-      flags=cv2.INTER_NEAREST,
-    )
-    > 32
-  )
   rect_ref = cv2.resize(card_bgr, (ew, eh), interpolation=cv2.INTER_AREA)
 
   pad_inner_x = max(10, int(round(ew * 0.04)))
@@ -746,17 +1045,18 @@ def render_and_check_card(
       f"inner_ssim={render_ssim:.4f}"
     )
 
-  # Check 10-12 on rendered face
+  # Check 10-12 on rendered face (white-balanced back by scene illumination map for true halo check)
   top_strip = out_g[0, 12:-12]
   edge_smooth_ok = float(np.mean(np.abs(np.diff(top_strip)))) < 14.0
   halo_free_ok = True
   if card_name.endswith("H.png") or card_name.endswith("D.png"):
     if card_name[0] not in ("J", "Q", "K"):
-      r_r = rect_out[8:-8, 8:-8, 2].astype(np.int16)
-      g_r = rect_out[8:-8, 8:-8, 1].astype(np.int16)
-      l_r = (0.299 * r_r + 0.587 * g_r + 0.114 * rect_out[8:-8, 8:-8, 0]).astype(np.float32)
-      red_dil = cv2.dilate(((r_r - g_r) >= 65).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-      dark_edge = (l_r < 85) & ((r_r - g_r) < 30) & red_dil & (~rect_hand[8:-8, 8:-8])
+      rect_norm = np.clip(rect_out.astype(np.float32) / illum_e, 0.0, 255.0)
+      r_r = rect_norm[8:-8, 8:-8, 2]
+      g_r = rect_norm[8:-8, 8:-8, 1]
+      l_r = (0.299 * r_r + 0.587 * g_r + 0.114 * rect_norm[8:-8, 8:-8, 0]).astype(np.float32)
+      red_dil = cv2.dilate(((r_r - g_r) >= 65.0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+      dark_edge = (l_r < 85.0) & ((r_r - g_r) < 30.0) & red_dil & (~rect_hand[8:-8, 8:-8])
       halo_free_ok = int(np.count_nonzero(dark_edge)) <= 8
 
   max_hand_diff = (
@@ -853,7 +1153,7 @@ def build_before_after_contact_sheet(
 def validate_single_card(
   card_name: str,
   cards_dir: Path,
-  samples: List[Tuple[str, np.ndarray, np.ndarray]],
+  samples: List[Tuple[str, np.ndarray, np.ndarray, Optional[dict]]],
   out_dir: Path,
   allow_fix: bool,
   log_first_sample_diag: bool = False,
@@ -869,7 +1169,7 @@ def validate_single_card(
   max_ms = 0.0
   primary_thumb = None
 
-  for s_idx, (s_name, s_bgr, s_quad) in enumerate(samples):
+  for s_idx, (s_name, s_bgr, s_quad, s_ctx) in enumerate(samples):
     debug_dir = (out_dir / "debug" / Path(s_name).stem) if card_name in ("AS.png", "6H.png", "10S.png", "QC.png") and s_idx < 3 else None
     r_info = render_and_check_card(
       s_bgr,
@@ -879,6 +1179,7 @@ def validate_single_card(
       save_debug_dir=debug_dir,
       log_diagnostics=log_first_sample_diag,
       sample_name=s_name,
+      sample_ctx=s_ctx,
     )
     if s_idx == 0:
       primary_thumb = r_info["rect_thumb"]
@@ -1008,7 +1309,7 @@ def main() -> int:
       f"quad_wh={qw:.1f}x{qh:.1f} ratio={qw / max(1.0, qh):.4f} "
       f"corners={np.round(quad, 1).tolist()}"
     )
-    samples.append((sp.name, sbgr, quad))
+    samples.append((sp.name, sbgr, quad, _prepare_sample_context(sbgr, quad)))
 
   joker_readable = 0
   for jp in joker_subdir_paths:
@@ -1067,12 +1368,12 @@ def main() -> int:
 
   before_after_pairs: List[Tuple[str, np.ndarray, np.ndarray, bool, float]] = []
   showcase_cards = ("AS.png", "4H.png", "10S.png", "KS.png")
-  for idx_p, (s_name, s_bgr, s_quad) in enumerate(samples[:4]):
+  for idx_p, (s_name, s_bgr, s_quad, s_ctx) in enumerate(samples[:4]):
     c_name = showcase_cards[idx_p % len(showcase_cards)]
     c_path = cards_dir / c_name
     c_bgr = cv2.imread(str(c_path), cv2.IMREAD_COLOR)
     if c_bgr is not None:
-      ba_res = render_and_check_card(s_bgr, s_quad, c_bgr, c_name, save_debug_dir=None)
+      ba_res = render_and_check_card(s_bgr, s_quad, c_bgr, c_name, save_debug_dir=None, sample_ctx=s_ctx)
       ok_ba = (
         ba_res["render_ssim"] >= RENDER_SSIM_MIN
         and ba_res["edge_smooth_ok"]
