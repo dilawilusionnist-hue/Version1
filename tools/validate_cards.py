@@ -789,6 +789,8 @@ def render_and_check_card(
   elapsed_ms = (time.perf_counter() - t0) * 1000.0
   return {
     "rect_thumb": rect_out,
+    "roi_before": roi_bgr,
+    "roi_after": out_roi,
     "render_ssim": render_ssim,
     "edge_smooth_ok": edge_smooth_ok,
     "halo_free_ok": halo_free_ok,
@@ -817,6 +819,34 @@ def build_contact_sheet(rows: List[CardValidationRow], thumbs: Dict[str, np.ndar
     color = (34, 197, 94) if row.passed else (239, 68, 68)
     status = "PASS" if row.passed else "FAIL"
     draw.text((x0 + 2, r_idx * ch + 4), f"{row.card.replace('.png', '')} {status} {row.render_ssim:.2f}", fill=color)
+  canvas.save(out_path)
+
+
+def build_before_after_contact_sheet(
+  pairs: List[Tuple[str, np.ndarray, np.ndarray, bool, float]],
+  out_path: Path,
+) -> None:
+  if not pairs:
+    return
+  cols = 2
+  rows_n = max(1, math.ceil(len(pairs) / float(cols)))
+  pair_w, pair_h = 440, 290
+  half_w = 212
+  img_h = 250
+  canvas = Image.new("RGB", (cols * pair_w, rows_n * pair_h), (18, 20, 26))
+  draw = ImageDraw.Draw(canvas)
+  for idx, (label, before_bgr, after_bgr, ok, ssim_v) in enumerate(pairs):
+    r_idx = idx // cols
+    c_idx = idx % cols
+    x0 = c_idx * pair_w + 8
+    y0 = r_idx * pair_h + 26
+    b_rgb = cv2.cvtColor(before_bgr, cv2.COLOR_BGR2RGB)
+    a_rgb = cv2.cvtColor(after_bgr, cv2.COLOR_BGR2RGB)
+    canvas.paste(Image.fromarray(b_rgb).resize((half_w, img_h), Image.Resampling.LANCZOS), (x0, y0))
+    canvas.paste(Image.fromarray(a_rgb).resize((half_w, img_h), Image.Resampling.LANCZOS), (x0 + half_w + 4, y0))
+    status_color = (34, 197, 94) if ok else (239, 68, 68)
+    status_txt = "PASS" if ok else "FAIL"
+    draw.text((x0 + 2, r_idx * pair_h + 6), f"{label} [{status_txt} SSIM={ssim_v:.3f}]  Before | After", fill=status_color)
   canvas.save(out_path)
 
 
@@ -932,19 +962,36 @@ def main() -> int:
     print(f"Deck inventory mismatch! missing={missing}, extra={extra}", file=sys.stderr)
     return 1
 
-  sample_paths = (
-    sorted([p for p in samples_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")])
+  blank_dir = samples_dir / "blank"
+  joker_dir = samples_dir / "joker"
+  blank_subdir_paths = (
+    sorted([p for p in blank_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")])
+    if blank_dir.exists()
+    else []
+  )
+  joker_subdir_paths = (
+    sorted([p for p in joker_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")])
+    if joker_dir.exists()
+    else []
+  )
+  print(f"[DIAG] blank_dir={blank_dir} count={len(blank_subdir_paths)}; joker_dir={joker_dir} count={len(joker_subdir_paths)}")
+  if not blank_subdir_paths:
+    print(f"ERROR: Missing or empty required Blank card samples directory: {blank_dir}", file=sys.stderr)
+    return 1
+  if not joker_subdir_paths:
+    print(f"ERROR: Missing or empty required Joker card samples directory: {joker_dir}", file=sys.stderr)
+    return 1
+
+  root_paths = (
+    sorted([p for p in samples_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")])
     if samples_dir.exists()
     else []
   )
+  sample_paths = root_paths + [p for p in blank_subdir_paths if p.name not in {r.name for r in root_paths}]
   print(f"[DIAG] samples_dir={samples_dir} exists={samples_dir.exists()} files={[p.name for p in sample_paths]}")
   if not sample_paths:
-    fallback = Path("app/src/main/assets/sample_blank_card_photo.jpg")
-    if fallback.exists():
-      sample_paths = [fallback]
-    else:
-      print("No sample blank card photos found in test_samples/", file=sys.stderr)
-      return 1
+    print("No sample blank card photos found in test_samples/ or test_samples/blank/", file=sys.stderr)
+    return 1
 
   samples = []
   for sp in sample_paths:
@@ -963,8 +1010,13 @@ def main() -> int:
     )
     samples.append((sp.name, sbgr, quad))
 
-  if not samples:
-    print("No readable sample images loaded.", file=sys.stderr)
+  joker_readable = 0
+  for jp in joker_subdir_paths:
+    jbgr = cv2.imread(str(jp), cv2.IMREAD_COLOR)
+    if jbgr is not None:
+      joker_readable += 1
+  if not samples or joker_readable == 0:
+    print("No readable blank or joker sample images loaded.", file=sys.stderr)
     return 1
 
   rows: List[CardValidationRow] = []
@@ -1012,6 +1064,26 @@ def main() -> int:
       writer.writerow(asdict(r))
 
   build_contact_sheet(rows, thumbs, out_dir / "contact_sheet.png")
+
+  before_after_pairs: List[Tuple[str, np.ndarray, np.ndarray, bool, float]] = []
+  showcase_cards = ("AS.png", "4H.png", "10S.png", "KS.png")
+  for idx_p, (s_name, s_bgr, s_quad) in enumerate(samples[:4]):
+    c_name = showcase_cards[idx_p % len(showcase_cards)]
+    c_path = cards_dir / c_name
+    c_bgr = cv2.imread(str(c_path), cv2.IMREAD_COLOR)
+    if c_bgr is not None:
+      ba_res = render_and_check_card(s_bgr, s_quad, c_bgr, c_name, save_debug_dir=None)
+      ok_ba = (
+        ba_res["render_ssim"] >= RENDER_SSIM_MIN
+        and ba_res["edge_smooth_ok"]
+        and ba_res["halo_free_ok"]
+        and ba_res["hand_zero_diff_ok"]
+        and ba_res["perimeter_clean_ok"]
+      )
+      before_after_pairs.append(
+        (f"{Path(s_name).stem}->{c_name.replace('.png', '')}", ba_res["roi_before"], ba_res["roi_after"], ok_ba, ba_res["render_ssim"])
+      )
+  build_before_after_contact_sheet(before_after_pairs, out_dir / "before_after_contact_sheet.png")
 
   print(f"\n{'Card':<8} | {'Status':<6} | {'IdxRot':>6} | {'SSIM':>6} | {'Sym':>6} | {'Reason'}")
   print("-" * 68)

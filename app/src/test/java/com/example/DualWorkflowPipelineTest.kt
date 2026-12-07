@@ -166,11 +166,16 @@ class DualWorkflowPipelineTest {
       try {
         repo.savePendingCapture(capturedBmp)
         val blankTarget =
-          BlankCardProcessor.VerifiedBlankCardTarget(
-            quad = guideQuadDefault(),
-            refinedFromContour = true,
-            detectMs = 12L,
-          )
+          BlankCardProcessor.locateAndVerifyDetailed(
+            source = capturedBmp,
+            guideQuad = guideQuadDefault(),
+            mode = DetectionMode.CLASSIC,
+          ).target
+            ?: BlankCardProcessor.VerifiedBlankCardTarget(
+              quad = guideQuadDefault(),
+              refinedFromContour = true,
+              detectMs = 12L,
+            )
         val commit =
           repo.commitPerformanceReveal(
             target = VerifiedCardTarget.WhiteCard(blankTarget),

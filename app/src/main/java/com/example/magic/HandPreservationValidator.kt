@@ -270,7 +270,7 @@ object HandPreservationValidator {
     }
     if (existingCount == 0 && extInsideCount < 8) return existingHandMask
     val closed = MediaPipeHandSegmenter.morphologicalClosePure(unionBin, roiW, roiH, radiusPx = 3)
-    val filled = MediaPipeHandSegmenter.floodFillHolesPure(closed, roiW, roiH)
+    val filled = MediaPipeHandSegmenter.floodFillHolesPure(closed, roiW, roiH, maxHolePixels = (n * 0.06).toInt().coerceAtLeast(120))
     return MediaPipeHandSegmenter.featherOuterContourOnlyPure(filled, roiW, roiH, featherPx = 1.15f)
   }
 

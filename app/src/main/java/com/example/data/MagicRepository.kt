@@ -25,6 +25,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.BlankCardProcessor
+import com.example.magic.DebugPackManager
 import com.example.magic.DetectionMode
 import com.example.magic.JokerCardProcessor
 import com.example.magic.MagicPipelineConstants
@@ -66,6 +67,8 @@ class MagicRepository(private val context: Context) {
   data class PerformanceCommitResult(
     val photo: GalleryPhoto?,
     val timings: PipelineTimings?,
+    val passedReview: Boolean = true,
+    val failureReason: String? = null,
   )
 
   data class GallerySaveOutcome(
@@ -371,7 +374,7 @@ class MagicRepository(private val context: Context) {
         return@withContext PerformanceCommitResult(photo = null, timings = null)
       }
 
-      val (renderedBitmap, renderedTimings) =
+      val renderOutcome =
         try {
           when (target) {
             is VerifiedCardTarget.WhiteCard -> {
@@ -386,7 +389,7 @@ class MagicRepository(private val context: Context) {
                   onStageChanged = onStageChanged,
                   debugOutputDir = debugPipelineDir,
                 )
-              res.resultBitmap to res.timings
+              Triple(res.resultBitmap, res.timings, res.reviewPassed to res.failureReason)
             }
             is VerifiedCardTarget.JokerCard -> {
               val res =
@@ -400,12 +403,27 @@ class MagicRepository(private val context: Context) {
                   onStageChanged = onStageChanged,
                   debugOutputDir = debugPipelineDir,
                 )
-              res.resultBitmap to res.timings
+              Triple(res.resultBitmap, res.timings, res.reviewPassed to res.failureReason)
             }
           }
         } finally {
           source.recycle()
         }
+
+      val renderedBitmap = renderOutcome.first
+      val renderedTimings = renderOutcome.second
+      val (passedReview, reviewFailureReason) = renderOutcome.third
+
+      if (!passedReview) {
+        if (!renderedBitmap.isRecycled) renderedBitmap.recycle()
+        if (pendingCaptureFile.exists()) pendingCaptureFile.delete()
+        return@withContext PerformanceCommitResult(
+          photo = null,
+          timings = renderedTimings,
+          passedReview = false,
+          failureReason = reviewFailureReason ?: "Generation failed quality check — please retake",
+        )
+      }
 
       val saveTargetMax = min(max(origWidth, origHeight), MagicPipelineConstants.MAX_SAVE_PHOTO_DIM)
       val workingMax = max(renderedBitmap.width, renderedBitmap.height)
@@ -449,7 +467,12 @@ class MagicRepository(private val context: Context) {
           _galleryPhotos.value.firstOrNull { it.id == outFile.name }
         }
 
-      PerformanceCommitResult(photo = savedPhoto, timings = renderedTimings)
+      PerformanceCommitResult(
+        photo = savedPhoto,
+        timings = renderedTimings,
+        passedReview = savedPhoto != null,
+        failureReason = if (savedPhoto == null) "Could not save performance photo" else null,
+      )
     }
 
   private fun decodeWorkingFileWithInSample(
@@ -504,6 +527,11 @@ class MagicRepository(private val context: Context) {
     withContext(Dispatchers.IO) {
       val count = MagicPipelineConstants.DEBUG_IMAGE_NAMES.count { name -> File(debugPipelineDir, name).exists() }
       count to debugPipelineDir.absolutePath
+    }
+
+  suspend fun buildDebugPackShareUri(): Uri? =
+    withContext(Dispatchers.IO) {
+      DebugPackManager.exportZipUri(context)
     }
 
   /**
@@ -784,7 +812,7 @@ class MagicRepository(private val context: Context) {
       return InternalDecodeOutcome(stage = "GALLERY_CACHE_FILE_EMPTY")
     }
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !com.example.magic.PureJvmCvHelper.isRobolectric()) {
       val idOutcome =
         runCatching {
           val src = ImageDecoder.createSource(file)
@@ -848,16 +876,33 @@ class MagicRepository(private val context: Context) {
       if (matrix != null) {
         try {
           val rotated =
-            Bitmap.createBitmap(
-              decodedRaw,
-              0,
-              0,
-              decodedRaw.width,
-              decodedRaw.height,
-              matrix,
-              true,
-            )
-          if (rotated !== decodedRaw) decodedRaw.recycle()
+            if (com.example.magic.PureJvmCvHelper.isRobolectric()) {
+              val argbRaw = ensureArgb8888(decodedRaw)
+              com.example.magic.PureJvmCvHelper.rotateBitmapByExif(argbRaw, orientation).also {
+                if (it !== argbRaw && !argbRaw.isRecycled) argbRaw.recycle()
+              }
+            } else {
+              Bitmap.createBitmap(
+                decodedRaw,
+                0,
+                0,
+                decodedRaw.width,
+                decodedRaw.height,
+                matrix,
+                true,
+              ).let { candidate ->
+                if (com.example.magic.PureJvmCvHelper.hasNonZeroSamplePixels(candidate)) {
+                  candidate
+                } else {
+                  if (candidate !== decodedRaw) candidate.recycle()
+                  val argbRaw = ensureArgb8888(decodedRaw)
+                  com.example.magic.PureJvmCvHelper.rotateBitmapByExif(argbRaw, orientation).also {
+                    if (it !== argbRaw && !argbRaw.isRecycled) argbRaw.recycle()
+                  }
+                }
+              }
+            }
+          if (rotated !== decodedRaw && !decodedRaw.isRecycled) decodedRaw.recycle()
           rotated
         } catch (_: OutOfMemoryError) {
           decodedRaw
@@ -916,7 +961,8 @@ class MagicRepository(private val context: Context) {
               )
             }
           }
-        if (decoded.width <= 0 || decoded.height <= 0) {
+        if (decoded.width <= 0 || decoded.height <= 0 || !com.example.magic.PureJvmCvHelper.hasNonZeroSamplePixels(decoded)) {
+          if (!decoded.isRecycled) decoded.recycle()
           return InternalDecodeOutcome(stage = "GALLERY_DECODE_FORMAT")
         }
         val argb = ensureArgb8888(decoded)

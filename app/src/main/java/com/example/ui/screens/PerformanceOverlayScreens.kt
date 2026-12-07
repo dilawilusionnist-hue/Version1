@@ -224,10 +224,13 @@ fun DetectionFailedScreen(
   statusMessage: String? = null,
   onClearStatus: () -> Unit = {},
   onLongPressDebug: () -> Unit = {},
+  onShareDebugPack: () -> Unit = {},
   onRetake: () -> Unit,
   onBackToHome: () -> Unit,
 ) {
   BackHandler { onRetake() }
+
+  var showHiddenDebugShare by remember { mutableStateOf(false) }
 
   LaunchedEffect(statusMessage) {
     if (statusMessage != null) {
@@ -242,7 +245,12 @@ fun DetectionFailedScreen(
         .fillMaxSize()
         .background(ObsidianBg)
         .pointerInput(Unit) {
-          detectTapGestures(onLongPress = { onLongPressDebug() })
+          detectTapGestures(
+            onLongPress = {
+              showHiddenDebugShare = !showHiddenDebugShare
+              onLongPressDebug()
+            },
+          )
         }
         .padding(24.dp)
         .testTag("detection_failed_screen"),
@@ -308,6 +316,28 @@ fun DetectionFailedScreen(
           modifier = Modifier.fillMaxWidth().height(48.dp).testTag("detection_failed_home_button"),
         ) {
           Text(text = "Home", color = MutedText)
+        }
+        if (showHiddenDebugShare) {
+          Spacer(modifier = Modifier.height(8.dp))
+          OutlinedButton(
+            onClick = onShareDebugPack,
+            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("share_debug_pack_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Share,
+              contentDescription = stringResource(R.string.share_debug_pack),
+              tint = ChampagneGold,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = stringResource(R.string.share_debug_pack),
+              color = ChampagneGold,
+              fontSize = 12.sp,
+            )
+          }
         }
       }
     }
@@ -381,6 +411,7 @@ fun ResultScreen(
   onShareToFacebook: (GalleryPhoto) -> Unit = {},
   onSaveAndShare: (GalleryPhoto) -> Unit,
   onExportDebugImages: () -> Unit = {},
+  onShareDebugPack: () -> Unit = {},
   onRetake: () -> Unit,
   onOpenGallery: () -> Unit,
   onBackToHome: () -> Unit,
@@ -397,6 +428,7 @@ fun ResultScreen(
   var scale by remember(photo.id) { mutableFloatStateOf(1f) }
   var offset by remember(photo.id) { mutableStateOf(Offset.Zero) }
   var showControls by remember(photo.id) { mutableStateOf(true) }
+  var showHiddenDebugShare by remember(photo.id) { mutableStateOf(false) }
   val hasOriginal =
     remember(photo.id, photo.originalFilePath) {
       val path = photo.originalFilePath
@@ -429,7 +461,10 @@ fun ResultScreen(
                   scale = 2.4f
                 }
               },
-              onLongPress = { onExportDebugImages() },
+              onLongPress = {
+                showHiddenDebugShare = !showHiddenDebugShare
+                onExportDebugImages()
+              },
             )
           }
           .pointerInput(photo.id) {
@@ -703,8 +738,41 @@ fun ResultScreen(
               color = MutedText.copy(alpha = 0.78f),
               fontSize = 10.sp,
               textAlign = TextAlign.Center,
-              modifier = Modifier.padding(bottom = 6.dp).testTag("result_timings_text"),
+              modifier =
+                Modifier
+                  .pointerInput(photo.id) {
+                    detectTapGestures(
+                      onLongPress = {
+                        showHiddenDebugShare = !showHiddenDebugShare
+                        onExportDebugImages()
+                      },
+                    )
+                  }
+                  .padding(bottom = 6.dp)
+                  .testTag("result_timings_text"),
             )
+          }
+
+          if (showHiddenDebugShare) {
+            OutlinedButton(
+              onClick = onShareDebugPack,
+              border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).height(48.dp).testTag("result_share_debug_pack_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = stringResource(R.string.share_debug_pack),
+                tint = ChampagneGold,
+                modifier = Modifier.size(16.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = stringResource(R.string.share_debug_pack),
+                color = ChampagneGold,
+                fontSize = 12.sp,
+              )
+            }
           }
 
           if (hasOriginal) {

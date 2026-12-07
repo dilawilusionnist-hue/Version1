@@ -158,6 +158,23 @@ object MagicPipelineConstants {
   const val JOKER_MAX_AREA_FRAC = 0.94f
   const val JOKER_READY_HOLD_MS = 200L
   const val JOKER_PREVIEW_MAX_DIM = 640
-  const val JOKER_CAPTURE_MAX_DIM = 1280
+  const val JOKER_CAPTURE_MAX_DIM = 960
   const val JOKER_LEAK_DILATE_PX = 4
+
+  // Shared unified pipeline speed, geometry, hand-clamp, review & debug-pack thresholds
+  const val UNIFIED_MAX_WORK_W = 600
+  const val UNIFIED_QUAD_EXPAND_MAX_PX = 1.5f
+  const val UNIFIED_HAND_QUAD_RADIUS_PX = 40f
+  const val UNIFIED_CARD_MASK_INSET_PX = 0.0f
+  const val UNIFIED_CARD_MASK_FEATHER_PX = 1.0f
+  const val UNIFIED_INK_CHROMA_BOOST = 1.14f
+  const val UNIFIED_INK_BLACK_LIFT_SCALE = 0.16f
+  const val REVIEW_OUTLINE_IOU_MIN = 0.99
+  const val REVIEW_FACE_REAL_AREA_MAX = 1.03
+  const val REVIEW_MARGIN_INTERIOR_MAX_COLOR_DELTA = 14.0
+  const val REVIEW_RESIDUE_MAX_RATIO = 0.008
+  const val REVIEW_MAX_RETRIES = 2
+  const val DEBUG_PACK_MAX_ENTRIES = 20
+  const val HARD_PIPELINE_BUDGET_MS = 2000L
+  const val TARGET_PIPELINE_BUDGET_MS = 1200L
 }

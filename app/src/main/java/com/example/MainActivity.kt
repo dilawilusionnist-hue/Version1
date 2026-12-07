@@ -407,6 +407,23 @@ private fun ArcanaAppRoot(
             }
           },
           onExportDebugImages = { viewModel.exportDebugPipelineImages() },
+          onShareDebugPack = {
+            viewModel.shareDebugPack { zipUri ->
+              val zipIntent =
+                Intent(Intent.ACTION_SEND).apply {
+                  type = "application/zip"
+                  putExtra(Intent.EXTRA_STREAM, zipUri)
+                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+              runCatching {
+                context.startActivity(
+                  Intent.createChooser(zipIntent, context.getString(R.string.debug_pack_share_chooser)),
+                )
+              }.onFailure {
+                viewModel.showStatusMessage(context.getString(R.string.debug_pack_no_app))
+              }
+            }
+          },
           onOpenGallery = { viewModel.openGalleryFromResult() },
           onBackToHome = { viewModel.navigateHome() },
         )
@@ -458,7 +475,8 @@ private fun PerformanceFlowHost(
   onShareToInstagramStory: (GalleryPhoto) -> Unit,
   onShareToFacebook: (GalleryPhoto) -> Unit,
   onSaveAndShare: (GalleryPhoto) -> Unit,
-  onExportDebugImages: () -> Unit,
+  onExportDebugImages: () -> Unit = {},
+  onShareDebugPack: () -> Unit = {},
   onOpenGallery: () -> Unit,
   onBackToHome: () -> Unit,
 ) {
@@ -497,6 +515,7 @@ private fun PerformanceFlowHost(
           statusMessage = statusBanner,
           onClearStatus = onClearStatusBanner,
           onLongPressDebug = onExportDebugImages,
+          onShareDebugPack = onShareDebugPack,
           onRetake = onRetake,
           onBackToHome = onBackToHome,
         )
@@ -583,6 +602,7 @@ private fun PerformanceFlowHost(
           onShareToFacebook = onShareToFacebook,
           onSaveAndShare = onSaveAndShare,
           onExportDebugImages = onExportDebugImages,
+          onShareDebugPack = onShareDebugPack,
           onRetake = onRetake,
           onOpenGallery = onOpenGallery,
           onBackToHome = onBackToHome,

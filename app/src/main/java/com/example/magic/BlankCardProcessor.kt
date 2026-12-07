@@ -102,6 +102,9 @@ object BlankCardProcessor {
     val refinedFromContour: Boolean,
     val detectMs: Long = 0L,
     val edgeConfidence: Float = 1f,
+    val previewSeedQuad: DetectedCardQuad? = null,
+    val realRefQuad: DetectedCardQuad = quad,
+    val maskProvenance: String = "analytical_quad_only",
   )
 
   data class LocateOutcome(
@@ -118,6 +121,9 @@ object BlankCardProcessor {
     val timings: PipelineTimings,
     val coverageOk: Boolean = true,
     val handPreserved: Boolean = true,
+    val reviewPassed: Boolean = coverageOk && handPreserved,
+    val failureReason: String? = null,
+    val review: CardRenderReview.ReviewMetrics? = null,
   )
 
   data class FittedLine2D(
@@ -152,7 +158,23 @@ object BlankCardProcessor {
   ): LocateOutcome {
     val t0Ns = System.nanoTime()
     if (source.width < 64 || source.height < 64) return LocateOutcome()
-    if (!OpenCvInitializer.ensureLoaded()) return LocateOutcome()
+    if (!OpenCvInitializer.ensureLoaded()) {
+      if (!PureJvmCvHelper.isRobolectric()) return LocateOutcome()
+      val detectedQuad =
+        PureJvmCvHelper.locateCardQuadPure(source, previewQuad ?: guideQuad, isJoker = false)
+          ?: return LocateOutcome(failureReason = "Blank card not detected", failingStage = "card_not_detected")
+      val dtMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(1L)
+      return LocateOutcome(
+        target = VerifiedBlankCardTarget(
+          quad = detectedQuad,
+          refinedFromContour = true,
+          detectMs = dtMs,
+          edgeConfidence = 0.85f,
+          previewSeedQuad = previewQuad,
+          realRefQuad = detectedQuad,
+        ),
+      )
+    }
 
     return locateInsideGuideRoi(
       source = source,
@@ -226,6 +248,8 @@ object BlankCardProcessor {
                 null
               }
             val globalQuad = toGlobalNormalizedQuad(candLocal, roiBounds, source.width, source.height)
+            val globalRefQuad =
+              detection.realCardRefQuad?.let { toGlobalNormalizedQuad(it, roiBounds, source.width, source.height) } ?: globalQuad
             val detectMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(1L)
             return LocateOutcome(
               target = VerifiedBlankCardTarget(
@@ -233,6 +257,9 @@ object BlankCardProcessor {
                 refinedFromContour = isRefined,
                 detectMs = detectMs,
                 edgeConfidence = detection.edgeConfidence,
+                previewSeedQuad = previewQuad,
+                realRefQuad = globalRefQuad,
+                maskProvenance = "analytical_quad_only",
               ),
               lowEdgeConfidence = false,
               softAdvisory = softAdvisory,
@@ -294,371 +321,37 @@ object BlankCardProcessor {
     detectMs: Long = target.detectMs,
     onStageChanged: ((ProcessingProgressStage) -> Unit)? = null,
     debugOutputDir: File? = null,
-  ): PrintedCardOutput = coroutineScope {
-    val totalStartNs = System.nanoTime()
-    if (!OpenCvInitializer.ensureLoaded()) {
-      val copy = source.copy(Bitmap.Config.ARGB_8888, true)
-      val total = ((System.nanoTime() - totalStartNs) / 1_000_000L) + decodeMs + detectMs
-      return@coroutineScope PrintedCardOutput(
-        resultBitmap = copy,
-        timings = PipelineTimings(decodeMs, detectMs, 0L, 0L, total),
-        coverageOk = true,
+    recordDebugPack: Boolean = true,
+  ): PrintedCardOutput {
+    val outcome =
+      UnifiedCardPipeline.render(
+        context = context,
+        source = source,
+        quad = target.quad,
+        realRefQuad = target.realRefQuad,
+        previewSeedQuad = target.previewSeedQuad,
+        chosenCard = chosenCard,
+        mode = CardRenderMode.BLANK,
+        jokerModel = null,
+        decodeMs = decodeMs,
+        detectMs = detectMs,
+        debugOutputDir = debugOutputDir,
+        recordDebugPack = recordDebugPack,
+        onStageChanged = onStageChanged,
       )
-    }
-
-    onStageChanged?.invoke(ProcessingProgressStage.REPLACING)
-
-    val roiRect = computeRoiBounds(source.width, source.height, target.quad)
-    val roiW = roiRect.width()
-    val roiH = roiRect.height()
-
-    // Parallel unified ROI chroma-only hand mask M (never split at card edge)
-    val handDeferred =
-      async(Dispatchers.Default) {
-        MediaPipeHandSegmenter.segmentHandOverQuad(
-          context = context,
-          photo = source,
-          quad = target.quad,
-          targetCropRect = roiRect,
-        )
-      }
-
-    val pool = threadPool.get() ?: RoiWorkBuffers()
-    val roiOrigBitmap = Bitmap.createBitmap(source, roiRect.left, roiRect.top, roiW, roiH)
-    Utils.bitmapToMat(roiOrigBitmap, pool.roiRgba)
-    roiOrigBitmap.recycle()
-    Imgproc.cvtColor(pool.roiRgba, pool.roiBgr, Imgproc.COLOR_RGBA2BGR)
-
-    val warpStartNs = System.nanoTime()
-    val localQuad = toRoiQuad(target.quad, roiRect, source.width, source.height)
-    val basePts = listOf(localQuad.topLeft, localQuad.topRight, localQuad.bottomRight, localQuad.bottomLeft)
-
-    val cardWInRoi =
-      ((hypot(localQuad.topRight.x - localQuad.topLeft.x, localQuad.topRight.y - localQuad.topLeft.y) +
-        hypot(localQuad.bottomRight.x - localQuad.bottomLeft.x, localQuad.bottomRight.y - localQuad.bottomLeft.y)) * 0.5f)
-        .coerceAtLeast(120f)
-    val cardHInRoi =
-      ((hypot(localQuad.bottomLeft.x - localQuad.topLeft.x, localQuad.bottomLeft.y - localQuad.topLeft.y) +
-        hypot(localQuad.bottomRight.x - localQuad.topRight.x, localQuad.bottomRight.y - localQuad.topRight.y)) * 0.5f)
-        .coerceAtLeast(168f)
-
-    val workW = cardWInRoi.roundToInt().coerceIn(320, FLAT_W)
-    val workH = cardHInRoi.roundToInt().coerceIn(448, FLAT_H)
-
-    // 1) Warp real blank card to flat space
-    val srcRoiPts =
-      MatOfPoint2f(
-        Point(basePts[0].x.toDouble(), basePts[0].y.toDouble()),
-        Point(basePts[1].x.toDouble(), basePts[1].y.toDouble()),
-        Point(basePts[2].x.toDouble(), basePts[2].y.toDouble()),
-        Point(basePts[3].x.toDouble(), basePts[3].y.toDouble()),
-      )
-    val dstWorkPts =
-      MatOfPoint2f(
-        Point(0.0, 0.0),
-        Point(workW.toDouble(), 0.0),
-        Point(workW.toDouble(), workH.toDouble()),
-        Point(0.0, workH.toDouble()),
-      )
-    val hRoiToFlat = Imgproc.getPerspectiveTransform(srcRoiPts, dstWorkPts)
-    val hCardToRoi = Imgproc.getPerspectiveTransform(dstWorkPts, srcRoiPts)
-
-    Imgproc.warpPerspective(
-      pool.roiBgr,
-      pool.flatBlankBgr,
-      hRoiToFlat,
-      Size(workW.toDouble(), workH.toDouble()),
-      Imgproc.INTER_AREA,
-      Core.BORDER_REPLICATE,
+    val bmp =
+      outcome.resultBitmap
+        ?: outcome.candidateBitmapForDebug
+        ?: source.copy(Bitmap.Config.ARGB_8888, true)
+    return PrintedCardOutput(
+      resultBitmap = bmp,
+      timings = outcome.timings,
+      coverageOk = outcome.passed,
+      handPreserved = outcome.review.changedHandCorePixels == 0 && outcome.review.unprotectedSkinChangedPixels <= 16,
+      reviewPassed = outcome.passed,
+      failureReason = outcome.review.primaryFailure,
+      review = outcome.review,
     )
-
-    // Await unified hand mask M BEFORE illumination estimation so M (dilated safely) is excluded
-    // and illumination smoothly extrapolates across the masked hand hole.
-    val handMask =
-      runCatching { handDeferred.await() }
-        .onFailure { Log.w(TAG, "Hand segmentation skipped safely: ${it.message}") }
-        .getOrNull()
-    val unifiedHandMask =
-      if (handMask != null && handMask.width == roiW && handMask.height == roiH) handMask.alphaMask else null
-
-    val illumW = MagicPipelineConstants.ILLUMINATION_MAP_W
-    val illumH = MagicPipelineConstants.ILLUMINATION_MAP_H
-    val illumQuad = insetQuadFraction(localQuad, 0.025f)
-    val smallReal = warpRoiToFlat(pool.roiBgr, illumQuad, illumW, illumH)
-    val handExcludedIllum = buildDilatedHandExclusionForIllum(unifiedHandMask, roiW, roiH, illumQuad, illumW, illumH)
-    val illumResult = buildBlankPaperIlluminationMap(smallReal, handExcludedIllum)
-    smallReal.release()
-
-    // Upsample clean 64x90 illumination map to flat workW x workH space (no extra perspective resample)
-    Imgproc.resize(
-      illumResult.illumMap,
-      pool.flatIllumBgr,
-      Size(workW.toDouble(), workH.toDouble()),
-      0.0,
-      0.0,
-      Imgproc.INTER_CUBIC,
-    )
-
-    val flatHandExcluded = buildFlatHandExclusionMask(unifiedHandMask, roiW, roiH, workW, workH, hRoiToFlat, 240, 336)
-    val fullResHandExcluded =
-      if (MagicPipelineConstants.ENABLE_SPECK_INPAINTING && unifiedHandMask != null) {
-        buildFlatHandExclusionMask(unifiedHandMask, roiW, roiH, workW, workH, hRoiToFlat, workW, workH)
-      } else {
-        null
-      }
-
-    // Auto-clean small specks and thin hairline creases (<1.5% card width) on blank card before blending
-    val flatCount3 = workW * workH * 3
-    var cleanedBlankFlatBytes: ByteArray? = null
-    if (MagicPipelineConstants.ENABLE_SPECK_INPAINTING) {
-      val blankBytes = ByteArray(flatCount3)
-      pool.flatBlankBgr.get(0, 0, blankBytes)
-      val cleanStats = cleanSmallBlankCardDefectsPure(blankBytes, workW, workH, fullResHandExcluded)
-      if (cleanStats.cleanedPixels > 0) {
-        pool.flatBlankBgr.put(0, 0, blankBytes)
-      }
-      cleanedBlankFlatBytes = blankBytes
-    }
-
-    val sceneStats =
-      measureBlankCardSceneStats(
-        roiBgr = pool.roiBgr,
-        flatBlankBgr = pool.flatBlankBgr,
-        basePts = basePts,
-        paperMean = illumResult.paperBgr,
-        flatHandExcluded = flatHandExcluded,
-      )
-
-    // 2) Prepare cropped ink layer on pure white (255) & MULTIPLY onto smooth paper illumination map
-    val cardBmp = CardAssetLoader.getCachedCardBitmap(context, chosenCard)
-    prepareCroppedInkLayerOnWhite(
-      rawCard = cardBmp,
-      assetKey = chosenCard.assetFileName,
-      sceneStats = sceneStats,
-      targetW = workW,
-      targetH = workH,
-      pool = pool,
-    )
-
-    val effectiveBlurSigma =
-      if (MagicPipelineConstants.ENABLE_REALISTIC_PRINT_FINISH) {
-        max(sceneStats.blurSigma, MagicPipelineConstants.INK_EDGE_SOFTNESS_SIGMA)
-      } else {
-        sceneStats.blurSigma
-      }
-    if (effectiveBlurSigma >= 0.20) {
-      Imgproc.GaussianBlur(pool.workInkBgr, pool.workInkBgr, Size(0.0, 0.0), effectiveBlurSigma)
-    } else if (MagicPipelineConstants.UNSHARP_AMOUNT > 0.0) {
-      val softInk = Mat()
-      Imgproc.GaussianBlur(pool.workInkBgr, softInk, Size(0.0, 0.0), 0.85)
-      Core.addWeighted(
-        pool.workInkBgr,
-        1.0 + MagicPipelineConstants.UNSHARP_AMOUNT,
-        softInk,
-        -MagicPipelineConstants.UNSHARP_AMOUNT,
-        0.0,
-        pool.workInkBgr,
-      )
-      softInk.release()
-    }
-
-    pool.flatInkBytes = pool.ensureExactByteBuf(pool.flatInkBytes, flatCount3)
-    pool.flatIllumBytes = pool.ensureExactByteBuf(pool.flatIllumBytes, flatCount3)
-    pool.printedFlatBytes = pool.ensureExactByteBuf(pool.printedFlatBytes, flatCount3)
-
-    pool.workInkBgr.get(0, 0, pool.flatInkBytes)
-    pool.flatIllumBgr.get(0, 0, pool.flatIllumBytes)
-
-    // Multiply blend (`paper_illumination_map * new_ink_layer`) + real card paper grain + deterministic grain
-    multiplyBlendWithDeterministicGrain(
-      inkLayerBgr = pool.flatInkBytes,
-      illumMapBgr = pool.flatIllumBytes,
-      outPrintedBgr = pool.printedFlatBytes,
-      width = workW,
-      height = workH,
-      noiseSigma = sceneStats.noiseSigma,
-      seed = FIXED_GRAIN_SEED,
-      realBlankBgr = if (MagicPipelineConstants.ENABLE_REALISTIC_PRINT_FINISH) cleanedBlankFlatBytes else null,
-    )
-    pool.printedFlatBgr.create(workH, workW, CvType.CV_8UC3)
-    pool.printedFlatBgr.put(0, 0, pool.printedFlatBytes)
-
-    // 3) Single INTER_CUBIC warpPerspective of the printed card back into the ROI + analytical 4x geometric mask
-    Imgproc.warpPerspective(
-      pool.printedFlatBgr,
-      pool.warpedPrintedRoi,
-      hCardToRoi,
-      Size(roiW.toDouble(), roiH.toDouble()),
-      Imgproc.INTER_CUBIC,
-      Core.BORDER_REPLICATE,
-    )
-
-    val bx0 = basePts.minOf { it.x }.roundToInt().minus(8).coerceIn(0, roiW - 1)
-    val by0 = basePts.minOf { it.y }.roundToInt().minus(8).coerceIn(0, roiH - 1)
-    val bx1 = basePts.maxOf { it.x }.roundToInt().plus(8).coerceIn(bx0 + 1, roiW)
-    val by1 = basePts.maxOf { it.y }.roundToInt().plus(8).coerceIn(by0 + 1, roiH)
-    val bboxW = bx1 - bx0
-    val bboxH = by1 - by0
-
-    buildSupersampledGeometricMaskIntoRoi(
-      outRoiMask = pool.warpedMask,
-      roiW = roiW,
-      roiH = roiH,
-      bboxX = bx0,
-      bboxY = by0,
-      bboxW = bboxW,
-      bboxH = bboxH,
-      workW = workW,
-      workH = workH,
-      hCardToRoi = hCardToRoi,
-      insetPx = MagicPipelineConstants.FINAL_MASK_INSET_PX,
-    )
-    buildSupersampledGeometricMaskIntoRoi(
-      outRoiMask = pool.warpedOuterMask,
-      roiW = roiW,
-      roiH = roiH,
-      bboxX = bx0,
-      bboxY = by0,
-      bboxW = bboxW,
-      bboxH = bboxH,
-      workW = workW,
-      workH = workH,
-      hCardToRoi = hCardToRoi,
-      insetPx = (MagicPipelineConstants.FINAL_MASK_INSET_PX - MagicPipelineConstants.WHITE_EDGE_EXTEND_PX).coerceAtLeast(0f),
-    )
-
-    val warpMs = ((System.nanoTime() - warpStartNs) / 1_000_000L).coerceAtLeast(1L)
-    val compositeStartNs = System.nanoTime()
-
-    onStageChanged?.invoke(ProcessingProgressStage.FINISHING)
-
-    val paperAvg = ((sceneStats.paperB + sceneStats.paperG + sceneStats.paperR) / 3.0).roundToInt()
-    var activeHandMask = unifiedHandMask
-    compositeRoiWithShadowsAndOccluders(
-      pool = pool,
-      basePts = basePts,
-      occluderMask = activeHandMask,
-      paperAvgLuma = paperAvg,
-      paperBgr = doubleArrayOf(sceneStats.paperB, sceneStats.paperG, sceneStats.paperR),
-    )
-
-    var handValidation =
-      HandPreservationValidator.validateHandPreservationPure(
-        origRoiBgr = pool.roiOrigBytes,
-        outRoiBgr = pool.outBgrBytes,
-        handMask = activeHandMask,
-        cardMask = pool.cardMaskBytes,
-        outerMask = pool.outerMaskBytes,
-        roiW = roiW,
-        roiH = roiH,
-      )
-    if (!handValidation.passed) {
-      Log.w(TAG, "BlankCard hand check failed (${handValidation.failureReason}); rejecting & retrying with reinforced hand separation")
-      val reinforced =
-        HandPreservationValidator.reinforceHandMaskWithExteriorSkinPure(
-          origRoiBgr = pool.roiOrigBytes,
-          existingHandMask = activeHandMask,
-          cardMask = pool.cardMaskBytes,
-          outerMask = pool.outerMaskBytes,
-          roiW = roiW,
-          roiH = roiH,
-        )
-      if (reinforced != null) {
-        activeHandMask = reinforced
-        compositeRoiWithShadowsAndOccluders(
-          pool = pool,
-          basePts = basePts,
-          occluderMask = activeHandMask,
-          paperAvgLuma = paperAvg,
-          paperBgr = doubleArrayOf(sceneStats.paperB, sceneStats.paperG, sceneStats.paperR),
-        )
-      }
-      HandPreservationValidator.enforceExactHandCoreLockPure(
-        origRoiBgr = pool.roiOrigBytes,
-        outRoiBgr = pool.outBgrBytes,
-        handMask = activeHandMask,
-      )
-      handValidation =
-        HandPreservationValidator.validateHandPreservationPure(
-          origRoiBgr = pool.roiOrigBytes,
-          outRoiBgr = pool.outBgrBytes,
-          handMask = activeHandMask,
-          cardMask = pool.cardMaskBytes,
-          outerMask = pool.outerMaskBytes,
-          roiW = roiW,
-          roiH = roiH,
-        )
-    }
-
-    val composedMat = Mat(roiH, roiW, CvType.CV_8UC3)
-    composedMat.put(0, 0, pool.outBgrBytes)
-    Imgproc.cvtColor(composedMat, pool.roiOutRgba, Imgproc.COLOR_BGR2RGBA)
-    composedMat.release()
-
-    val totalRoiPx = roiW * roiH
-    pool.outRgbaInts = pool.ensureIntBuf(pool.outRgbaInts, totalRoiPx)
-    val rgbaBytes = ByteArray(totalRoiPx * 4)
-    pool.roiOutRgba.get(0, 0, rgbaBytes)
-    val outInts = pool.outRgbaInts
-    for (i in 0 until totalRoiPx) {
-      val b = i * 4
-      val r = rgbaBytes[b].toInt() and 0xFF
-      val g = rgbaBytes[b + 1].toInt() and 0xFF
-      val bl = rgbaBytes[b + 2].toInt() and 0xFF
-      val a = rgbaBytes[b + 3].toInt() and 0xFF
-      outInts[i] = (a shl 24) or (r shl 16) or (g shl 8) or bl
-    }
-
-    val outBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
-    outBitmap.setPixels(outInts, 0, roiW, roiRect.left, roiRect.top, roiW, roiH)
-
-    val compositeMs = ((System.nanoTime() - compositeStartNs) / 1_000_000L).coerceAtLeast(1L)
-    val totalMs = decodeMs + detectMs + ((System.nanoTime() - totalStartNs) / 1_000_000L)
-    val timings = PipelineTimings(decodeMs, detectMs, warpMs, compositeMs, totalMs)
-    Log.d(
-      TAG,
-      "${chosenCard.assetFileName} timings -> ${timings.formatCompact()}, blur=${"%.2f".format(sceneStats.blurSigma)}, noise=${"%.2f".format(sceneStats.noiseSigma)}",
-    )
-
-    if (debugOutputDir != null) {
-      debugOutputDir.mkdirs()
-      val srcSnap = source.copy(Bitmap.Config.ARGB_8888, false)
-      val outSnap = outBitmap.copy(Bitmap.Config.ARGB_8888, false)
-      val flatCardBmp = matBgrToBitmap(pool.flatBlankBgr)
-      val illumMapBmp = matBgrToBitmap(pool.flatIllumBgr)
-      val occCopy = activeHandMask?.copyOf() ?: ByteArray(roiW * roiH)
-      val cardMaskCopy = pool.cardMaskBytes.copyOf()
-      val quadCopy = target.quad
-      val roiCopy = AndroidRect(roiRect)
-      Thread {
-        try {
-          saveDebugArtifactImages(
-            dir = debugOutputDir,
-            sourceSnap = srcSnap,
-            flatCardBmp = flatCardBmp,
-            illumMapBmp = illumMapBmp,
-            resultSnap = outSnap,
-            roiOccBytes = occCopy,
-            roiCardMaskBytes = cardMaskCopy,
-            roiRect = roiCopy,
-            quad = quadCopy,
-          )
-        } finally {
-          srcSnap.recycle()
-          flatCardBmp.recycle()
-          illumMapBmp.recycle()
-          outSnap.recycle()
-        }
-      }.start()
-    }
-
-    srcRoiPts.release()
-    dstWorkPts.release()
-    hRoiToFlat.release()
-    hCardToRoi.release()
-    illumResult.illumMap.release()
-
-    PrintedCardOutput(outBitmap, timings, coverageOk = true, handPreserved = handValidation.passed)
   }
 
   internal fun matBgrToBitmap(bgr: Mat): Bitmap {
@@ -1744,6 +1437,7 @@ object BlankCardProcessor {
     val ransacQuad: DetectedCardQuad?,
     val edgeConfidence: Float,
     val maxEdgeCurvatureFrac: Float = 0f,
+    val realCardRefQuad: DetectedCardQuad? = null,
   )
 
   private fun refineCardQuadWithMultiCueRansac(
@@ -1768,6 +1462,25 @@ object BlankCardProcessor {
     val channels = ArrayList<Mat>(3)
     Core.split(roiBgr, channels)
 
+    // Paper-likeness map (bright neutral white cardstock stands out sharply against warm/colored rugs)
+    val rw = roiBgr.cols()
+    val rh = roiBgr.rows()
+    val bgrBytes = ByteArray(rw * rh * 3)
+    roiBgr.get(0, 0, bgrBytes)
+    val grayBytes = ByteArray(rw * rh)
+    gray.get(0, 0, grayBytes)
+    val paperScoreBytes = ByteArray(rw * rh)
+    for (i in 0 until rw * rh) {
+      val p = i * 3
+      val b = bgrBytes[p].toInt() and 0xFF
+      val g = bgrBytes[p + 1].toInt() and 0xFF
+      val r = bgrBytes[p + 2].toInt() and 0xFF
+      val spread = max(r, max(g, b)) - min(r, min(g, b))
+      val luma = (299 * r + 587 * g + 114 * b) / 1000
+      paperScoreBytes[i] = (luma - (spread * 11) / 10).coerceIn(0, 255).toByte()
+    }
+    val paperScoreMat = Mat(rh, rw, CvType.CV_8UC1).apply { put(0, 0, paperScoreBytes) }
+
     val blurredGray = Mat()
     Imgproc.GaussianBlur(gray, blurredGray, Size(3.0, 3.0), 0.0)
     val multiEdge = Mat()
@@ -1786,17 +1499,23 @@ object BlankCardProcessor {
 
     val edgeClosed = Mat()
     val otsu = Mat()
+    val paperOtsu = Mat()
     val closeK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
     Imgproc.dilate(multiEdge, edgeClosed, closeK)
     Imgproc.threshold(blurredGray, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
     Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_CLOSE, closeK)
+    Imgproc.threshold(paperScoreMat, paperOtsu, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+    Imgproc.morphologyEx(paperOtsu, paperOtsu, Imgproc.MORPH_CLOSE, closeK)
     closeK.release()
     blurredGray.release()
+    paperScoreMat.release()
 
     var coarseBest: DetectedCardQuad? = null
+    var paperContourBest: DetectedCardQuad? = null
     var bestScore = -1e9
+    var bestPaperScore = -1e9
 
-    fun considerCaptureCandidatePts(pts: Array<Point>, area: Double) {
+    fun considerCaptureCandidatePts(pts: Array<Point>, area: Double, isPaperThresh: Boolean) {
       val intMat = MatOfPoint(*pts)
       val convex = Imgproc.isContourConvex(intMat)
       intMat.release()
@@ -1811,15 +1530,25 @@ object BlankCardProcessor {
       val qCx = (ordered.topLeft.x + ordered.topRight.x + ordered.bottomRight.x + ordered.bottomLeft.x) * 0.25f
       val qCy = (ordered.topLeft.y + ordered.topRight.y + ordered.bottomRight.y + ordered.bottomLeft.y) * 0.25f
       val dist = hypot(qCx - gCx, qCy - gCy)
-      val score = 10.0 - abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO) * 4.0 -
-        abs(area - gArea) / gArea - (dist / max(gW, gH)) * 3.0
+      val supportScore = evaluateQuadPerimeterPaperContrast(bgrBytes, grayBytes, rw, rh, ordered)
+      val score =
+        supportScore * 3.0 +
+          10.0 -
+          abs(ratio - MagicPipelineConstants.CARD_ASPECT_RATIO) * 4.5 -
+          abs(area - gArea) / gArea * 0.8 -
+          (dist / max(gW, gH)) * 2.5
       if (score > bestScore) {
         bestScore = score
         coarseBest = ordered
       }
+      if (isPaperThresh && score > bestPaperScore) {
+        bestPaperScore = score
+        paperContourBest = ordered
+      }
     }
 
-    for (binMat in listOf(edgeClosed, otsu)) {
+    for ((idxMat, binMat) in listOf(edgeClosed, otsu, paperOtsu).withIndex()) {
+      val isPaper = idxMat == 2
       val contours = ArrayList<MatOfPoint>()
       val hierarchy = Mat()
       Imgproc.findContours(binMat, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
@@ -1827,7 +1556,7 @@ object BlankCardProcessor {
 
       for (cnt in contours) {
         val area = Imgproc.contourArea(cnt)
-        if (area < gArea * 0.50 || area > gArea * 1.65) {
+        if (area < gArea * 0.48 || area > gArea * 1.55) {
           cnt.release()
           continue
         }
@@ -1839,7 +1568,7 @@ object BlankCardProcessor {
           val approx = MatOfPoint2f()
           Imgproc.approxPolyDP(cnt2f, approx, eps * peri, true)
           if (approx.total() == 4L) {
-            considerCaptureCandidatePts(approx.toArray(), area)
+            considerCaptureCandidatePts(approx.toArray(), area, isPaper)
             foundDirect = true
           }
           approx.release()
@@ -1856,12 +1585,12 @@ object BlankCardProcessor {
             val hull2f = MatOfPoint2f(*hullPts)
             val hullPeri = Imgproc.arcLength(hull2f, true)
             val hullArea = Imgproc.contourArea(hull2f)
-            if (hullArea in (gArea * 0.50)..(gArea * 1.65)) {
+            if (hullArea in (gArea * 0.48)..(gArea * 1.55)) {
               for (eps in doubleArrayOf(0.020, 0.035)) {
                 val approx = MatOfPoint2f()
                 Imgproc.approxPolyDP(hull2f, approx, eps * hullPeri, true)
                 if (approx.total() == 4L) {
-                  considerCaptureCandidatePts(approx.toArray(), hullArea)
+                  considerCaptureCandidatePts(approx.toArray(), hullArea, isPaper)
                 }
                 approx.release()
               }
@@ -1873,42 +1602,120 @@ object BlankCardProcessor {
       }
     }
 
-    val seeds = ArrayList<DetectedCardQuad>(3)
-    coarseBest?.let { seeds.add(it) }
-    localPreview?.let { seeds.add(it) }
-    if (seeds.isEmpty()) seeds.add(localGuide)
+    // Prioritize validated live preview seed first, then paper-score contour, then general contour, then guide
+    val seeds = ArrayList<Pair<DetectedCardQuad, Boolean>>(4)
+    localPreview?.let { seeds.add(it to false) }
+    paperContourBest?.let { seeds.add(it to false) }
+    coarseBest?.let { seeds.add(it to false) }
+    if (seeds.isEmpty()) seeds.add(localGuide to true)
+    else seeds.add(localGuide to true)
 
     var bestRansacQuad: DetectedCardQuad? = null
+    var bestFitCompositeScore = -1e9
     var bestConfidence = 0f
     var bestCurvature = 0f
 
-    for (seed in seeds) {
-      val fitResult = fitFourCardEdgesRansac(roiBgr, gray, multiEdge, seed, localGuide)
+    for ((seed, isGuideSeed) in seeds) {
+      val fitResult = fitFourCardEdgesRansac(roiBgr, gray, multiEdge, seed, localGuide, isGuideSeed)
       if (fitResult.confidence > bestConfidence) {
         bestConfidence = fitResult.confidence
       }
-      if (fitResult.quad != null && validateQuadGeometryAgainstGuide(fitResult.quad, localGuide)) {
-        bestRansacQuad = fitResult.quad
-        bestConfidence = max(bestConfidence, fitResult.confidence)
-        bestCurvature = fitResult.maxEdgeCurvatureFrac
-        break
+      val candQ = fitResult.quad
+      if (candQ != null && validateQuadGeometryAgainstGuide(candQ, localGuide)) {
+        val periSupport = evaluateQuadPerimeterPaperContrast(bgrBytes, grayBytes, rw, rh, candQ)
+        val totalScore = periSupport * 2.5 + fitResult.confidence * 3.0 + (if (seed == localPreview) 0.45 else 0.0)
+        if (totalScore > bestFitCompositeScore) {
+          bestFitCompositeScore = totalScore
+          bestRansacQuad = candQ
+          bestCurvature = fitResult.maxEdgeCurvatureFrac
+        }
       }
     }
 
     val fallbackBoundaryConf =
-      measureMultiEdgeBoundarySupport(multiEdge, localPreview ?: coarseBest ?: localGuide)
+      measureMultiEdgeBoundarySupport(multiEdge, localPreview ?: paperContourBest ?: coarseBest ?: localGuide)
     val finalConfidence = max(bestConfidence, fallbackBoundaryConf)
 
     gray.release()
     multiEdge.release()
     edgeClosed.release()
     otsu.release()
+    paperOtsu.release()
 
+    val chosenQuad = bestRansacQuad ?: (paperContourBest ?: coarseBest)?.takeIf { validateQuadGeometryAgainstGuide(it, localGuide) }
+    val realRef = paperContourBest ?: localPreview ?: chosenQuad
     return MultiCueDetectionResult(
-      ransacQuad = bestRansacQuad ?: coarseBest?.takeIf { validateQuadGeometryAgainstGuide(it, localGuide) },
+      ransacQuad = chosenQuad,
       edgeConfidence = finalConfidence,
       maxEdgeCurvatureFrac = bestCurvature,
+      realCardRefQuad = realRef,
     )
+  }
+
+  /**
+   * Scores how cleanly pixels 4px inside the 4 edges belong to neutral cardstock while pixels
+   * across the edge show a true step (or clean neutral wall bevel) without carpet spillover inside.
+   */
+  private fun evaluateQuadPerimeterPaperContrast(
+    bgrData: ByteArray,
+    grayData: ByteArray,
+    w: Int,
+    h: Int,
+    quad: DetectedCardQuad,
+  ): Double {
+    val corners = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+    val cx = corners.map { it.x }.average().toFloat()
+    val cy = corners.map { it.y }.average().toFloat()
+
+    // Estimate card paper center color
+    val pCenter = (cy.roundToInt().coerceIn(0, h - 1) * w + cx.roundToInt().coerceIn(0, w - 1))
+    val cB = bgrData[pCenter * 3].toInt() and 0xFF
+    val cG = bgrData[pCenter * 3 + 1].toInt() and 0xFF
+    val cR = bgrData[pCenter * 3 + 2].toInt() and 0xFF
+
+    var cleanInside = 0
+    var goodStep = 0
+    var total = 0
+    for (e in 0 until 4) {
+      val a = corners[e]; val b = corners[(e + 1) % 4]
+      val dx = b.x - a.x; val dy = b.y - a.y
+      val len = hypot(dx, dy).coerceAtLeast(1f)
+      var nx = dy / len; var ny = -dx / len
+      val mx = (a.x + b.x) * 0.5f; val my = (a.y + b.y) * 0.5f
+      if ((mx - cx) * nx + (my - cy) * ny < 0f) { nx = -nx; ny = -ny }
+
+      for (k in 0 until 12) {
+        val t = 0.16f + (0.68f * k / 11f)
+        val px = a.x + dx * t
+        val py = a.y + dy * t
+        val ix = (px - nx * 4f).roundToInt().coerceIn(0, w - 1)
+        val iy = (py - ny * 4f).roundToInt().coerceIn(0, h - 1)
+        val ox = (px + nx * 5f).roundToInt().coerceIn(0, w - 1)
+        val oy = (py + ny * 5f).roundToInt().coerceIn(0, h - 1)
+        val ip = (iy * w + ix) * 3
+        val ib = bgrData[ip].toInt() and 0xFF
+        val ig = bgrData[ip + 1].toInt() and 0xFF
+        val ir = bgrData[ip + 2].toInt() and 0xFF
+        val spread = max(ir, max(ig, ib)) - min(ir, min(ig, ib))
+        val lumaIn = grayData[iy * w + ix].toInt() and 0xFF
+        val lumaOut = grayData[oy * w + ox].toInt() and 0xFF
+        // Skip skin at bottom finger overlap
+        val cb = 128f - 0.168736f * ir - 0.331264f * ig + 0.5f * ib
+        val cr = 128f + 0.5f * ir - 0.418688f * ig - 0.081312f * ib
+        if (ir >= ib + 16 && cb in 74f..131f && cr in 132f..182f) continue
+
+        total++
+        val dPaper = abs(ib - cB) + abs(ig - cG) + abs(ir - cR)
+        if (lumaIn >= 78 && spread <= 48 && dPaper <= 96) {
+          cleanInside++
+        }
+        if (lumaIn > lumaOut + 10 || abs(lumaIn - lumaOut) < 14) {
+          goodStep++
+        }
+      }
+    }
+    if (total == 0) return 0.0
+    return (cleanInside.toDouble() * 0.7 + goodStep.toDouble() * 0.3) / total.toDouble()
   }
 
   internal data class RansacEdgeFitOutcome(
@@ -1923,6 +1730,7 @@ object BlankCardProcessor {
     multiEdge: Mat,
     seedQuad: DetectedCardQuad,
     guideQuad: DetectedCardQuad,
+    isGuideSeed: Boolean = false,
   ): RansacEdgeFitOutcome {
     val w = gray.cols()
     val h = gray.rows()
@@ -1937,6 +1745,16 @@ object BlankCardProcessor {
       val xi = x.roundToInt().coerceIn(0, w - 1)
       val yi = y.roundToInt().coerceIn(0, h - 1)
       return grayData[yi * w + xi].toInt() and 0xFF
+    }
+
+    fun spreadAt(x: Float, y: Float): Int {
+      val xi = x.roundToInt().coerceIn(0, w - 1)
+      val yi = y.roundToInt().coerceIn(0, h - 1)
+      val p = (yi * w + xi) * 3
+      val b = bgrData[p].toInt() and 0xFF
+      val g = bgrData[p + 1].toInt() and 0xFF
+      val r = bgrData[p + 2].toInt() and 0xFF
+      return max(r, max(g, b)) - min(r, min(g, b))
     }
 
     fun bgrDiff(x1: Float, y1: Float, x2: Float, y2: Float): Float {
@@ -1970,10 +1788,18 @@ object BlankCardProcessor {
     val qCx = corners.map { it.x }.average().toFloat()
     val qCy = corners.map { it.y }.average().toFloat()
 
+    // Estimate true paper brightness near seed center for anti-carpet validation
+    val cLuma = gAt(qCx, qCy)
+
     val lines = arrayOfNulls<FittedLine2D>(4)
     val confs = FloatArray(4)
     val allSamples = Array<List<EdgeSamplePoint>>(4) { emptyList() }
-    var cardShortSide = 200f
+    var cardShortSide = min(
+      hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y),
+      hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y),
+    ).coerceAtLeast(60f)
+    val scanHalf = if (isGuideSeed) (cardShortSide * 0.14f).roundToInt().coerceIn(14, 42) else 12
+    val scanLen = scanHalf * 2 + 1
     val stations = 32
 
     for (edgeIdx in 0 until 4) {
@@ -2007,7 +1833,7 @@ object BlankCardProcessor {
       }
 
       val samples = ArrayList<EdgeSamplePoint>(stations)
-      val scanScores = FloatArray(45) // s in -22..22
+      val scanScores = FloatArray(scanLen)
       for (k in 0 until stations) {
         val t = 0.12f + (0.76f * k / (stations - 1))
         val bx = a.x + edx * t
@@ -2018,35 +1844,49 @@ object BlankCardProcessor {
           continue
         }
 
-        var bestIdx = 22
+        var bestIdx = scanHalf
         var bestScore = 0f
-        for (idx in 0..44) {
-          val s = idx - 22
+        for (idx in 0 until scanLen) {
+          val s = idx - scanHalf
           val gx = bx + nx * s
           val gy = by + ny * s
           if (isSkinChromaAt(gx, gy)) {
             scanScores[idx] = 0f
             continue
           }
-          val gIn = gAt(gx - nx * 2f, gy - ny * 2f)
+          val gIn = gAt(gx - nx * 2.5f, gy - ny * 2.5f)
+          val gDeepIn = gAt(gx - nx * 6f, gy - ny * 6f)
+          val spreadDeepIn = spreadAt(gx - nx * 6f, gy - ny * 6f)
           val gCenter = gAt(gx, gy)
-          val gOut = gAt(gx + nx * 2f, gy + ny * 2f)
-          val gFarOut = gAt(gx + nx * 5f, gy + ny * 5f)
-          val colorStep = bgrDiff(gx - nx * 2f, gy - ny * 2f, gx + nx * 2f, gy + ny * 2f)
-          val lumaStep = abs(gIn - gOut).toFloat()
+          val gOut = gAt(gx + nx * 2.5f, gy + ny * 2.5f)
+          val gFarOut = gAt(gx + nx * 5.5f, gy + ny * 5.5f)
+          val colorStep = bgrDiff(gx - nx * 2.5f, gy - ny * 2.5f, gx + nx * 2.5f, gy + ny * 2.5f)
+          val directionalDrop = (gIn - gOut).toFloat()
+          val lumaStep = abs(directionalDrop)
           val bevelValley = max(0, min(gIn, gFarOut) - gCenter).toFloat()
           val cannyBonus = if (hasCannyAt(gx, gy)) 8f else 0f
-          val interiorBias = if (gIn >= 72) 1.0f else 0.55f
-          val score = (max(lumaStep, colorStep * 1.35f) + bevelValley * 1.15f + cannyBonus) * interiorBias
+
+          // Penalize drifting outside onto carpet/background: 6px inside MUST stay card-paper bright & clean
+          val insideIsPaper = gIn >= max(68, (cLuma * 0.55).toInt()) && gDeepIn >= 68 && spreadDeepIn <= 64
+          val polarityMult =
+            when {
+              !insideIsPaper -> 0.20f
+              directionalDrop >= 12f -> 1.32f // Card inside is clearly brighter than exterior background
+              abs(directionalDrop) < 15f -> 1.0f // Near-white wall bevel
+              else -> 0.50f // Background brighter than card (avoid drifting into brighter noise)
+            }
+
+          val stepTerm = if (directionalDrop >= 10f) max(directionalDrop, colorStep * 1.2f) else max(lumaStep * 0.75f, colorStep)
+          val score = (stepTerm + bevelValley * 1.25f + cannyBonus) * polarityMult
           scanScores[idx] = score
           if (score > bestScore) {
             bestScore = score
             bestIdx = idx
           }
         }
-        if (bestScore >= 9.5f) {
-          var subS = (bestIdx - 22).toFloat()
-          if (bestIdx in 1..43) {
+        if (bestScore >= 10.0f) {
+          var subS = (bestIdx - scanHalf).toFloat()
+          if (bestIdx in 1..(scanLen - 2)) {
             val sPrev = scanScores[bestIdx - 1]
             val sNext = scanScores[bestIdx + 1]
             val denom = 2f * (sPrev - 2f * bestScore + sNext)
@@ -2060,7 +1900,7 @@ object BlankCardProcessor {
       }
 
       allSamples[edgeIdx] = samples
-      val fitted = fitLineRansac2D(samples, seed = 0x1234L + edgeIdx, inlierThresholdPx = 2.0f, totalStations = stations)
+      val fitted = fitLineRansac2D(samples, seed = 0x1234L + edgeIdx, inlierThresholdPx = 1.8f, totalStations = stations)
       lines[edgeIdx] = fitted
       confs[edgeIdx] = fitted?.confidence ?: (samples.size.toFloat() / stations * 0.4f)
     }

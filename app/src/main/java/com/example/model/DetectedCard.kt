@@ -102,9 +102,14 @@ data class PipelineTimings(
   val warpMs: Long,
   val compositeMs: Long,
   val totalMs: Long,
+  val reviewMs: Long = 0L,
 ) {
   fun formatCompact(): String =
-    "decode ${decodeMs}ms · detect ${detectMs}ms · warp ${warpMs}ms · comp ${compositeMs}ms · total ${totalMs}ms"
+    if (reviewMs > 0L) {
+      "decode ${decodeMs}ms · detect ${detectMs}ms · warp ${warpMs}ms · comp ${compositeMs}ms · rev ${reviewMs}ms · total ${totalMs}ms"
+    } else {
+      "decode ${decodeMs}ms · detect ${detectMs}ms · warp ${warpMs}ms · comp ${compositeMs}ms · total ${totalMs}ms"
+    }
 }
 
 

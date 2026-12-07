@@ -348,10 +348,14 @@ class JokerReferenceDetector {
         return null
       }
 
+      val trainDesc = model.descriptors ?: run {
+        sceneDesc.release()
+        return null
+      }
       // Match query=scene descriptors against train=reference descriptors using Hamming distance
       val matcher = BFMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING, false)
       val knnMatches = ArrayList<MatOfDMatch>()
-      matcher.knnMatch(sceneDesc, model.descriptors, knnMatches, 2)
+      matcher.knnMatch(sceneDesc, trainDesc, knnMatches, 2)
       sceneDesc.release()
 
       val goodRefPts = ArrayList<Point>(knnMatches.size)
@@ -548,12 +552,14 @@ class JokerReferenceDetector {
       val gData = ByteArray(w * h)
       gray.get(0, 0, gData)
       gray.release()
+      val bgrData = ByteArray(w * h * 3)
+      fullBgr.get(0, 0, bgrData)
 
       val cardLong = max(
         hypot(coarsePtsPx[3].x - coarsePtsPx[0].x, coarsePtsPx[3].y - coarsePtsPx[0].y),
         hypot(coarsePtsPx[2].x - coarsePtsPx[1].x, coarsePtsPx[2].y - coarsePtsPx[1].y),
       )
-      val searchHalf = (cardLong * 0.016).roundToInt().coerceIn(5, 18)
+      val searchHalf = (cardLong * 0.012).roundToInt().coerceIn(4, 12)
       val minContrastStep = 14.0
 
       val cx = coarsePtsPx.sumOf { it.x } * 0.25
@@ -565,6 +571,19 @@ class JokerReferenceDetector {
         val xi = x.roundToInt().coerceIn(0, w - 1)
         val yi = y.roundToInt().coerceIn(0, h - 1)
         return (gData[yi * w + xi].toInt() and 0xFF).toDouble()
+      }
+
+      fun isSkinAt(x: Double, y: Double): Boolean {
+        val xi = x.roundToInt().coerceIn(0, w - 1)
+        val yi = y.roundToInt().coerceIn(0, h - 1)
+        val p = (yi * w + xi) * 3
+        val b = bgrData[p].toInt() and 0xFF
+        val g = bgrData[p + 1].toInt() and 0xFF
+        val r = bgrData[p + 2].toInt() and 0xFF
+        val yLuma = 0.299f * r + 0.587f * g + 0.114f * b
+        val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+        val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+        return yLuma >= 24f && cb in 74f..128f && cr in 131f..182f && r >= b + 9 && r >= g - 3
       }
 
       val fittedLines = arrayOfNulls<EdgeLine>(4)
@@ -587,24 +606,29 @@ class JokerReferenceDetector {
         }
 
         val samples = ArrayList<Point>(24)
-        val nSteps = 22
+        val nSteps = 24
         for (i in 0 until nSteps) {
-          val t = 0.14 + 0.72 * (i.toDouble() / (nSteps - 1))
+          val t = 0.12 + 0.76 * (i.toDouble() / (nSteps - 1))
           val sx = a.x + dx * t
           val sy = a.y + dy * t
           if (sx < 4 || sx >= w - 4 || sy < 4 || sy >= h - 4) continue
+          if (isSkinAt(sx, sy) || isSkinAt(sx - nx * 4.0, sy - ny * 4.0) || isSkinAt(sx + nx * 4.0, sy + ny * 4.0)) {
+            continue
+          }
 
           var bestOff = 0
           var bestScore = 0.0
           for (off in -searchHalf..searchHalf) {
             val px = sx + nx * off
             val py = sy + ny * off
-            // Inside (-2 px) should be brighter or cleanly different from outside (+2 px)
+            if (isSkinAt(px, py)) continue
+            // Inside (-2.5 px) must stay white paper side while outside (+2.5 px) contrasts
             val gIn = gAt(px - nx * 2.5, py - ny * 2.5)
             val gOut = gAt(px + nx * 2.5, py + ny * 2.5)
             val step = gIn - gOut
-            // Prefer transition with bright paper side inside OR strong border contrast
-            val mag = if (gIn >= 115.0 && step > 0.0) step else abs(step) * 0.85
+            val mag =
+              if (gIn >= 105.0 && step > 0.0) step * 1.15
+              else abs(step) * 0.72
             if (mag > bestScore) {
               bestScore = mag
               bestOff = off
@@ -616,11 +640,11 @@ class JokerReferenceDetector {
         }
 
         if (samples.size >= 11) {
-          // Median outlier rejection relative to coarse normal projection
+          // Strict 2.0px median outlier rejection relative to coarse normal projection
           val projs = samples.map { p -> (p.x - a.x) * nx + (p.y - a.y) * ny }.sorted()
           val medProj = projs[projs.size / 2]
-          val filtered = samples.filter { p -> abs((p.x - a.x) * nx + (p.y - a.y) * ny - medProj) <= 3.5 }
-          if (filtered.size >= 10) {
+          val filtered = samples.filter { p -> abs((p.x - a.x) * nx + (p.y - a.y) * ny - medProj) <= 2.0 }
+          if (filtered.size >= 11) {
             val mx = filtered.sumOf { it.x } / filtered.size
             val my = filtered.sumOf { it.y } / filtered.size
             var sxx = 0.0; var sxy = 0.0; var syy = 0.0
@@ -675,7 +699,7 @@ class JokerReferenceDetector {
       val bl = intersect(lBot, lLeft) ?: return Pair(null, crispEdges)
       val refined = arrayOf(tl, tr, br, bl)
 
-      val maxShiftAllowed = (cardLong * 0.025).coerceIn(6.0, 22.0)
+      val maxShiftAllowed = (cardLong * 0.022).coerceIn(5.0, 20.0)
       for (i in 0 until 4) {
         if (hypot(refined[i].x - coarsePtsPx[i].x, refined[i].y - coarsePtsPx[i].y) > maxShiftAllowed) {
           return Pair(null, crispEdges)

@@ -1133,11 +1133,22 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             )
 
           val finalPhoto = commitResult.photo
-          if (finalPhoto != null && autoSaveToGallery.value) {
+          if (finalPhoto == null || !commitResult.passedReview) {
+            _pinDigits.value = ""
+            val failMsg =
+              commitResult.failureReason?.takeIf { it.isNotBlank() }
+                ?: getApplication<Application>().getString(R.string.generation_review_failed)
+            _destination.value =
+              AppDestination.Performance(PerformanceStage.DetectionFailed(failMsg, cardType = lockedType))
+            isProcessingReveal = false
+            return@launch
+          }
+
+          if (autoSaveToGallery.value) {
             launchAutoSaveToGallery(finalPhoto)
           }
 
-          if (finalPhoto != null && (onlineModeEnabled.value || postToFacebookPage.value)) {
+          if (onlineModeEnabled.value || postToFacebookPage.value) {
             enqueueSocialPublish(
               photo = finalPhoto,
               publishInstagram = onlineModeEnabled.value,
@@ -1147,23 +1158,18 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
           _destination.value =
             AppDestination.Performance(
-              PerformanceStage.Unlocking(commitResult.photo, commitResult.timings, lockedType),
+              PerformanceStage.Unlocking(finalPhoto, commitResult.timings, lockedType),
             )
           delay(270)
           _pinDigits.value = ""
-          if (commitResult.photo == null) {
-            _destination.value =
-              AppDestination.Gallery(fromPerformance = true, selectedPhotoId = null)
-          } else {
-            _destination.value =
-              AppDestination.Performance(
-                PerformanceStage.AfterUnlockBackground(
-                  commitResult.photo,
-                  commitResult.timings,
-                  lockedType,
-                ),
-              )
-          }
+          _destination.value =
+            AppDestination.Performance(
+              PerformanceStage.AfterUnlockBackground(
+                finalPhoto,
+                commitResult.timings,
+                lockedType,
+              ),
+            )
           isProcessingReveal = false
         }
       }
@@ -1480,6 +1486,17 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       _statusBanner.value =
         if (count > 0) "$count debug files stored in app private folder ($path)"
         else "No debug pipeline images available"
+    }
+  }
+
+  fun shareDebugPack(onShareUri: (Uri) -> Unit) {
+    viewModelScope.launch {
+      val uri = repository.buildDebugPackShareUri()
+      if (uri != null) {
+        onShareUri(uri)
+      } else {
+        _statusBanner.value = getApplication<Application>().getString(R.string.debug_pack_empty)
+      }
     }
   }
 

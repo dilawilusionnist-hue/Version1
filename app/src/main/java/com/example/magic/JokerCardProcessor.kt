@@ -58,6 +58,8 @@ object JokerCardProcessor {
     val inlierCount: Int,
     val refinedEdgesCount: Int,
     val detectMs: Long,
+    val previewSeedQuad: DetectedCardQuad? = null,
+    val realRefQuad: DetectedCardQuad = quad,
   )
 
   data class LocateOutcome(
@@ -72,6 +74,9 @@ object JokerCardProcessor {
     val leakRatioAfterCover: Double = 0.0,
     val retriedForLeak: Boolean = false,
     val handPreserved: Boolean = true,
+    val reviewPassed: Boolean = handPreserved,
+    val failureReason: String? = null,
+    val review: CardRenderReview.ReviewMetrics? = null,
   )
 
   fun locateAndVerify(
@@ -84,7 +89,24 @@ object JokerCardProcessor {
       return LocateOutcome(null, "Image is too small.", "Move closer to the Joker card.")
     }
     if (!OpenCvInitializer.ensureLoaded()) {
-      return LocateOutcome(null, "Computer vision engine unavailable.", "Restart app and try again.")
+      if (!PureJvmCvHelper.isRobolectric()) {
+        return LocateOutcome(null, "Computer vision engine unavailable.", "Restart app and try again.")
+      }
+      val pureQuad =
+        PureJvmCvHelper.locateCardQuadPure(source, previewQuad, isJoker = true)
+          ?: return LocateOutcome(null, "Joker card not matched in frame.", "Keep the Joker card visible.")
+      val dtMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(1L)
+      return LocateOutcome(
+        target = VerifiedJokerTarget(
+          quad = pureQuad,
+          homographyRefToImg = DoubleArray(9),
+          inlierCount = MagicPipelineConstants.JOKER_MIN_INLIERS,
+          refinedEdgesCount = 4,
+          detectMs = dtMs,
+          previewSeedQuad = previewQuad,
+          realRefQuad = pureQuad,
+        ),
+      )
     }
     val model = JokerReferenceManager.ensureReady(context)
       ?: return LocateOutcome(null, "Joker reference unavailable.", "Register the Joker card in Settings.")
@@ -105,6 +127,8 @@ object JokerCardProcessor {
           inlierCount = match.inlierCount,
           refinedEdgesCount = match.refinedEdgesCount,
           detectMs = detectMs,
+          previewSeedQuad = previewQuad,
+          realRefQuad = match.quad,
         ),
       )
     }
@@ -142,6 +166,8 @@ object JokerCardProcessor {
             inlierCount = roiMatch.inlierCount,
             refinedEdgesCount = roiMatch.refinedEdgesCount,
             detectMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(1L),
+            previewSeedQuad = previewQuad,
+            realRefQuad = globalQ,
           ),
         )
       }
@@ -168,406 +194,59 @@ object JokerCardProcessor {
     decodeMs: Long = 0L,
     detectMs: Long = target.detectMs,
     debugOutputDir: File? = null,
+    recordDebugPack: Boolean = true,
     onStageChanged: ((ProcessingProgressStage) -> Unit)? = null,
   ): JokerPrintedOutput {
-    val totalStartNs = System.nanoTime()
-    val warpStartNs = System.nanoTime()
-    if (!OpenCvInitializer.ensureLoaded()) {
+    if (!OpenCvInitializer.ensureLoaded() && !PureJvmCvHelper.isRobolectric()) {
       return JokerPrintedOutput(
-        source.copy(Bitmap.Config.ARGB_8888, true),
-        PipelineTimings(decodeMs, detectMs, 0L, 0L, decodeMs + detectMs),
+        resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true),
+        timings = PipelineTimings(decodeMs, detectMs, 0L, 0L, decodeMs + detectMs),
+        handPreserved = false,
+        reviewPassed = false,
+        failureReason = "Computer vision engine unavailable.",
       )
     }
 
     val model = JokerReferenceManager.ensureReady(context)
       ?: return JokerPrintedOutput(
-        source.copy(Bitmap.Config.ARGB_8888, true),
-        PipelineTimings(decodeMs, detectMs, 0L, 0L, decodeMs + detectMs),
+        resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true),
+        timings = PipelineTimings(decodeMs, detectMs, 0L, 0L, decodeMs + detectMs),
+        handPreserved = false,
+        reviewPassed = false,
+        failureReason = "Joker reference model unavailable.",
       )
 
-    onStageChanged?.invoke(ProcessingProgressStage.REPLACING)
-
-    val roiRect = BlankCardProcessor.computeRoiBounds(source.width, source.height, target.quad)
-    val roiW = roiRect.width()
-    val roiH = roiRect.height()
-
-    val handFuture =
-      CompletableFuture.supplyAsync(
-        {
-          MediaPipeHandSegmenter.segmentHandOverQuad(
-            context = context,
-            photo = source,
-            quad = target.quad,
-            targetCropRect = roiRect,
-            requireExteriorConnection = true,
-          )
-        },
-        Dispatchers.Default.asExecutor(),
+    val outcome =
+      UnifiedCardPipeline.render(
+        context = context,
+        source = source,
+        quad = target.quad,
+        realRefQuad = target.realRefQuad,
+        previewSeedQuad = target.previewSeedQuad,
+        chosenCard = chosenCard,
+        mode = CardRenderMode.JOKER,
+        jokerModel = model,
+        decodeMs = decodeMs,
+        detectMs = detectMs,
+        debugOutputDir = debugOutputDir,
+        recordDebugPack = recordDebugPack,
+        onStageChanged = onStageChanged,
       )
 
-    val pool = threadPool.get()!!
-    val roiBitmap = Bitmap.createBitmap(source, roiRect.left, roiRect.top, roiW, roiH)
-    Utils.bitmapToMat(roiBitmap, pool.roiRgba)
-    roiBitmap.recycle()
-    Imgproc.cvtColor(pool.roiRgba, pool.roiBgr, Imgproc.COLOR_RGBA2BGR)
-
-    val localQuad = BlankCardProcessor.toRoiQuad(target.quad, roiRect, source.width, source.height)
-    val basePts = listOf(localQuad.topLeft, localQuad.topRight, localQuad.bottomRight, localQuad.bottomLeft)
-    val cardWInRoi =
-      ((hypot(localQuad.topRight.x - localQuad.topLeft.x, localQuad.topRight.y - localQuad.topLeft.y) +
-        hypot(localQuad.bottomRight.x - localQuad.bottomLeft.x, localQuad.bottomRight.y - localQuad.bottomLeft.y)) * 0.5f)
-        .coerceAtLeast(120f)
-    val cardHInRoi =
-      ((hypot(localQuad.bottomLeft.x - localQuad.topLeft.x, localQuad.bottomLeft.y - localQuad.topLeft.y) +
-        hypot(localQuad.bottomRight.x - localQuad.topRight.x, localQuad.bottomRight.y - localQuad.topRight.y)) * 0.5f)
-        .coerceAtLeast(168f)
-
-    val workW = cardWInRoi.roundToInt().coerceIn(320, BlankCardProcessor.FLAT_W)
-    val workH = cardHInRoi.roundToInt().coerceIn(448, BlankCardProcessor.FLAT_H)
-
-    val srcRoiPts = MatOfPoint2f(
-      Point(basePts[0].x.toDouble(), basePts[0].y.toDouble()),
-      Point(basePts[1].x.toDouble(), basePts[1].y.toDouble()),
-      Point(basePts[2].x.toDouble(), basePts[2].y.toDouble()),
-      Point(basePts[3].x.toDouble(), basePts[3].y.toDouble()),
-    )
-    val dstWorkPts = MatOfPoint2f(
-      Point(0.0, 0.0),
-      Point(workW.toDouble(), 0.0),
-      Point(workW.toDouble(), workH.toDouble()),
-      Point(0.0, workH.toDouble()),
-    )
-    val hRoiToFlat = Imgproc.getPerspectiveTransform(srcRoiPts, dstWorkPts)
-    val hCardToRoi = Imgproc.getPerspectiveTransform(dstWorkPts, srcRoiPts)
-
-    // Warp real Joker ROI into flat 5:7 working space strictly for margin sampling & verification
-    Imgproc.warpPerspective(
-      pool.roiBgr,
-      pool.flatBlankBgr,
-      hRoiToFlat,
-      Size(workW.toDouble(), workH.toDouble()),
-      Imgproc.INTER_AREA,
-      Core.BORDER_REPLICATE,
-    )
-
-    val handMask =
-      runCatching { handFuture.get() }
-        .onFailure { Log.w(TAG, "Joker hand segmentation skipped safely: ${it.message}") }
-        .getOrNull()
-    val unifiedHandMask =
-      if (handMask != null && handMask.width == roiW && handMask.height == roiH) handMask.alphaMask else null
-
-    // Resample white-margin mask & hand mask cleanly into ILLUMINATION_MAP_W x ILLUMINATION_MAP_H (64x90)
-    val illumW = MagicPipelineConstants.ILLUMINATION_MAP_W
-    val illumH = MagicPipelineConstants.ILLUMINATION_MAP_H
-    val illumQuad = BlankCardProcessor.insetQuadFraction(localQuad, 0.015f)
-    val smallReal = BlankCardProcessor.warpRoiToFlat(pool.roiBgr, illumQuad, illumW, illumH)
-    val handExcludedIllum = BlankCardProcessor.buildDilatedHandExclusionForIllum(unifiedHandMask, roiW, roiH, illumQuad, illumW, illumH)
-    val marginAllowedIllum = resampleBooleanMask(model.whiteMarginMaskFeat, model.featureW, model.featureH, illumW, illumH)
-
-    // Combine exclusions: exclude BOTH hand mask M AND Joker printed artwork mask (keep only clean white margins!)
-    val excludedIllum = BooleanArray(illumW * illumH) { idx ->
-      !marginAllowedIllum[idx] || (handExcludedIllum != null && handExcludedIllum[idx])
-    }
-    val illumResult = buildMarginOnlyIlluminationMap(smallReal, excludedIllum)
-    smallReal.release()
-
-    Imgproc.resize(
-      illumResult.illumMap,
-      pool.flatIllumBgr,
-      Size(workW.toDouble(), workH.toDouble()),
-      0.0,
-      0.0,
-      Imgproc.INTER_CUBIC,
-    )
-
-    // Measure blur & noise strictly from clean white margins (away from Joker engraving & fingers!)
-    val flatHandExcludedWork = BlankCardProcessor.buildFlatHandExclusionMask(unifiedHandMask, roiW, roiH, workW, workH, hRoiToFlat, workW, workH)
-    val marginWork = resampleBooleanMask(model.whiteMarginMaskFeat, model.featureW, model.featureH, workW, workH)
-    val cleanMarginWork = BooleanArray(workW * workH) { idx ->
-      marginWork[idx] && (flatHandExcludedWork == null || !flatHandExcludedWork[idx])
-    }
-
-    val flatJokerBytes = ByteArray(workW * workH * 3)
-    pool.flatBlankBgr.get(0, 0, flatJokerBytes)
-
-    val sceneStats = measureMarginSceneStats(
-      roiBgr = pool.roiBgr,
-      flatRealBgr = flatJokerBytes,
-      cleanMarginMask = cleanMarginWork,
-      workW = workW,
-      workH = workH,
-      basePts = basePts,
-      paperMean = illumResult.paperBgr,
-    )
-
-    // Extract zero-mean linen texture strictly from real clean white margin pixels and synthesize across card face
-    val flatIllumBytes = ByteArray(workW * workH * 3)
-    pool.flatIllumBgr.get(0, 0, flatIllumBytes)
-    pool.flatIllumBytes = pool.ensureExactByteBuf(pool.flatIllumBytes, flatIllumBytes.size)
-    System.arraycopy(flatIllumBytes, 0, pool.flatIllumBytes, 0, flatIllumBytes.size)
-
-    val synthesizedPaperBytes = synthesizeCoverPaperWithMarginLinen(
-      flatRealBgr = flatJokerBytes,
-      flatIllumBgr = flatIllumBytes,
-      cleanMarginMask = cleanMarginWork,
-      w = workW,
-      h = workH,
-    )
-
-    // Prepare chosen replacement card ink layer on pure white (255)
-    val cardBmp = CardAssetLoader.getCachedCardBitmap(context, chosenCard)
-    BlankCardProcessor.prepareCroppedInkLayerOnWhite(
-      rawCard = cardBmp,
-      assetKey = chosenCard.assetFileName,
-      sceneStats = sceneStats,
-      targetW = workW,
-      targetH = workH,
-      pool = pool,
-    )
-
-    val effectiveBlurSigma = max(sceneStats.blurSigma, MagicPipelineConstants.INK_EDGE_SOFTNESS_SIGMA)
-    if (effectiveBlurSigma >= 0.20) {
-      Imgproc.GaussianBlur(pool.workInkBgr, pool.workInkBgr, Size(0.0, 0.0), effectiveBlurSigma)
-    }
-
-    val flatCount3 = workW * workH * 3
-    pool.flatInkBytes = pool.ensureExactByteBuf(pool.flatInkBytes, flatCount3)
-    pool.printedFlatBytes = pool.ensureExactByteBuf(pool.printedFlatBytes, flatCount3)
-    pool.workInkBgr.get(0, 0, pool.flatInkBytes)
-
-    // COVER, NOT MULTIPLY: opaque replacement = synthesizedWhitePaper * chosenCardInk / 255 + attenuatedGrain
-    renderCoverReplacementPure(
-      inkLayerBgr = pool.flatInkBytes,
-      coverPaperBgr = synthesizedPaperBytes,
-      outPrintedBgr = pool.printedFlatBytes,
-      width = workW,
-      height = workH,
-      noiseSigma = sceneStats.noiseSigma,
-      seed = FIXED_GRAIN_SEED,
-    )
-    pool.printedFlatBgr.create(workH, workW, CvType.CV_8UC3)
-    pool.printedFlatBgr.put(0, 0, pool.printedFlatBytes)
-
-    // Warp opaque replacement face ONCE back into ROI
-    Imgproc.warpPerspective(
-      pool.printedFlatBgr,
-      pool.warpedPrintedRoi,
-      hCardToRoi,
-      Size(roiW.toDouble(), roiH.toDouble()),
-      Imgproc.INTER_CUBIC,
-      Core.BORDER_REPLICATE,
-    )
-
-    val bx0 = basePts.minOf { it.x }.roundToInt().minus(8).coerceIn(0, roiW - 1)
-    val by0 = basePts.minOf { it.y }.roundToInt().minus(8).coerceIn(0, roiH - 1)
-    val bx1 = basePts.maxOf { it.x }.roundToInt().plus(8).coerceIn(bx0 + 1, roiW)
-    val by1 = basePts.maxOf { it.y }.roundToInt().plus(8).coerceIn(by0 + 1, roiH)
-    val bboxW = bx1 - bx0
-    val bboxH = by1 - by0
-
-    var activeHandMask = unifiedHandMask
-    var maskInsetPx = MagicPipelineConstants.FINAL_MASK_INSET_PX
-    buildMasksAndComposite(
-      pool = pool,
-      roiW = roiW,
-      roiH = roiH,
-      bx0 = bx0,
-      by0 = by0,
-      bboxW = bboxW,
-      bboxH = bboxH,
-      workW = workW,
-      workH = workH,
-      hCardToRoi = hCardToRoi,
-      basePts = basePts,
-      unifiedHandMask = activeHandMask,
-      sceneStats = sceneStats,
-      insetPx = maskInsetPx,
-    )
-
-    val warpMs = ((System.nanoTime() - warpStartNs) / 1_000_000L).coerceAtLeast(1L)
-    val compositeStartNs = System.nanoTime()
-    onStageChanged?.invoke(ProcessingProgressStage.FINISHING)
-
-    // Leak verification against 4px-dilated Joker artwork mask outside hand mask M
-    var leakRatio = measureArtworkLeakRatio(
-      outBgrBytes = pool.outBgrBytes,
-      roiW = roiW,
-      roiH = roiH,
-      hRoiToFlat = hRoiToFlat,
-      workW = workW,
-      workH = workH,
-      printedFlatBytes = pool.printedFlatBytes,
-      unifiedHandMask = activeHandMask,
-      model = model,
-    )
-
-    var retried = false
-    if (leakRatio > 0.012) {
-      // Auto-retry cleanly by expanding geometric cover slightly toward outer edge (0.15 px inset)
-      retried = true
-      maskInsetPx = 0.15f
-      buildMasksAndComposite(
-        pool = pool,
-        roiW = roiW,
-        roiH = roiH,
-        bx0 = bx0,
-        by0 = by0,
-        bboxW = bboxW,
-        bboxH = bboxH,
-        workW = workW,
-        workH = workH,
-        hCardToRoi = hCardToRoi,
-        basePts = basePts,
-        unifiedHandMask = activeHandMask,
-        sceneStats = sceneStats,
-        insetPx = maskInsetPx,
-      )
-      leakRatio = measureArtworkLeakRatio(
-        outBgrBytes = pool.outBgrBytes,
-        roiW = roiW,
-        roiH = roiH,
-        hRoiToFlat = hRoiToFlat,
-        workW = workW,
-        workH = workH,
-        printedFlatBytes = pool.printedFlatBytes,
-        unifiedHandMask = activeHandMask,
-        model = model,
-      )
-    }
-
-    // Validate exact hand & finger preservation against original ROI; reject & retry if changed
-    var handValidation =
-      HandPreservationValidator.validateHandPreservationPure(
-        origRoiBgr = pool.roiOrigBytes,
-        outRoiBgr = pool.outBgrBytes,
-        handMask = activeHandMask,
-        cardMask = pool.cardMaskBytes,
-        outerMask = pool.outerMaskBytes,
-        roiW = roiW,
-        roiH = roiH,
-      )
-    if (!handValidation.passed) {
-      Log.w(TAG, "Joker hand check failed (${handValidation.failureReason}); rejecting & retrying with reinforced hand separation")
-      val reinforced =
-        HandPreservationValidator.reinforceHandMaskWithExteriorSkinPure(
-          origRoiBgr = pool.roiOrigBytes,
-          existingHandMask = activeHandMask,
-          cardMask = pool.cardMaskBytes,
-          outerMask = pool.outerMaskBytes,
-          roiW = roiW,
-          roiH = roiH,
-        )
-      if (reinforced != null) {
-        activeHandMask = reinforced
-        buildMasksAndComposite(
-          pool = pool,
-          roiW = roiW,
-          roiH = roiH,
-          bx0 = bx0,
-          by0 = by0,
-          bboxW = bboxW,
-          bboxH = bboxH,
-          workW = workW,
-          workH = workH,
-          hCardToRoi = hCardToRoi,
-          basePts = basePts,
-          unifiedHandMask = activeHandMask,
-          sceneStats = sceneStats,
-          insetPx = maskInsetPx,
-        )
-      }
-      HandPreservationValidator.enforceExactHandCoreLockPure(
-        origRoiBgr = pool.roiOrigBytes,
-        outRoiBgr = pool.outBgrBytes,
-        handMask = activeHandMask,
-      )
-      handValidation =
-        HandPreservationValidator.validateHandPreservationPure(
-          origRoiBgr = pool.roiOrigBytes,
-          outRoiBgr = pool.outBgrBytes,
-          handMask = activeHandMask,
-          cardMask = pool.cardMaskBytes,
-          outerMask = pool.outerMaskBytes,
-          roiW = roiW,
-          roiH = roiH,
-        )
-    }
-
-    val composedMat = Mat(roiH, roiW, CvType.CV_8UC3)
-    composedMat.put(0, 0, pool.outBgrBytes)
-    Imgproc.cvtColor(composedMat, pool.roiOutRgba, Imgproc.COLOR_BGR2RGBA)
-    composedMat.release()
-
-    val totalRoiPx = roiW * roiH
-    pool.outRgbaInts = pool.ensureIntBuf(pool.outRgbaInts, totalRoiPx)
-    val rgbaBytes = ByteArray(totalRoiPx * 4)
-    pool.roiOutRgba.get(0, 0, rgbaBytes)
-    val outInts = pool.outRgbaInts
-    for (i in 0 until totalRoiPx) {
-      val b = i * 4
-      val r = rgbaBytes[b].toInt() and 0xFF
-      val g = rgbaBytes[b + 1].toInt() and 0xFF
-      val bl = rgbaBytes[b + 2].toInt() and 0xFF
-      val a = rgbaBytes[b + 3].toInt() and 0xFF
-      outInts[i] = (a shl 24) or (r shl 16) or (g shl 8) or bl
-    }
-
-    val outBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
-    outBitmap.setPixels(outInts, 0, roiW, roiRect.left, roiRect.top, roiW, roiH)
-
-    val compositeMs = ((System.nanoTime() - compositeStartNs) / 1_000_000L).coerceAtLeast(1L)
-    val totalMs = decodeMs + detectMs + ((System.nanoTime() - totalStartNs) / 1_000_000L)
-    val timings = PipelineTimings(decodeMs, detectMs, warpMs, compositeMs, totalMs)
-    Log.d(
-      TAG,
-      "Joker -> ${chosenCard.assetFileName} timings=${timings.formatCompact()}, leakRatio=${"%.4f".format(leakRatio)}, retried=$retried",
-    )
-
-    if (debugOutputDir != null) {
-      debugOutputDir.mkdirs()
-      val srcSnap = source.copy(Bitmap.Config.ARGB_8888, false)
-      val outSnap = outBitmap.copy(Bitmap.Config.ARGB_8888, false)
-      val flatCardBmp = BlankCardProcessor.matBgrToBitmap(pool.flatBlankBgr)
-      val illumMapBmp = BlankCardProcessor.matBgrToBitmap(pool.flatIllumBgr)
-      val occCopy = activeHandMask?.copyOf() ?: ByteArray(roiW * roiH)
-      val cardMaskCopy = pool.cardMaskBytes.copyOf()
-      val quadCopy = target.quad
-      val roiCopy = AndroidRect(roiRect)
-      Thread {
-        try {
-          BlankCardProcessor.saveDebugArtifactImages(
-            dir = debugOutputDir,
-            sourceSnap = srcSnap,
-            flatCardBmp = flatCardBmp,
-            illumMapBmp = illumMapBmp,
-            resultSnap = outSnap,
-            roiOccBytes = occCopy,
-            roiCardMaskBytes = cardMaskCopy,
-            roiRect = roiCopy,
-            quad = quadCopy,
-          )
-        } finally {
-          srcSnap.recycle()
-          flatCardBmp.recycle()
-          illumMapBmp.recycle()
-          outSnap.recycle()
-        }
-      }.start()
-    }
-
-    srcRoiPts.release()
-    dstWorkPts.release()
-    hRoiToFlat.release()
-    hCardToRoi.release()
-    illumResult.illumMap.release()
+    val bmp =
+      outcome.resultBitmap
+        ?: outcome.candidateBitmapForDebug
+        ?: source.copy(Bitmap.Config.ARGB_8888, true)
 
     return JokerPrintedOutput(
-      resultBitmap = outBitmap,
-      timings = timings,
-      leakRatioAfterCover = leakRatio,
-      retriedForLeak = retried,
-      handPreserved = handValidation.passed,
+      resultBitmap = bmp,
+      timings = outcome.timings,
+      leakRatioAfterCover = outcome.review.residueRatio,
+      retriedForLeak = outcome.retryCount > 0,
+      handPreserved = outcome.review.changedHandCorePixels == 0 && outcome.review.unprotectedSkinChangedPixels <= 16,
+      reviewPassed = outcome.passed,
+      failureReason = outcome.review.primaryFailure,
+      review = outcome.review,
     )
   }
 

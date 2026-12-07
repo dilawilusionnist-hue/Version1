@@ -99,4 +99,9 @@
     <string name="action_open_camera">Open Camera</string>
     <string name="action_view_original">Original</string>
     <string name="action_view_generated">Generated</string>
+    <string name="share_debug_pack">Share debug pack</string>
+    <string name="generation_review_failed">Generation failed quality check — please retake</string>
+    <string name="debug_pack_empty">No debug shots recorded yet.</string>
+    <string name="debug_pack_share_chooser">Share debug pack</string>
+    <string name="debug_pack_no_app">No app available to share debug pack</string>
 </resources>

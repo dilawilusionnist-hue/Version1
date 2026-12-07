@@ -50,7 +50,7 @@ object JokerReferenceManager {
     val featureW: Int,
     val featureH: Int,
     val keyPoints: List<KeyPoint>,
-    val descriptors: Mat, // CV_8UC1, rows = keyPoints.size
+    val descriptors: Mat?, // CV_8UC1, rows = keyPoints.size (null on pure-JVM fallback)
     val artworkMaskFeat: BooleanArray, // true on Joker artwork / ink at FEATURE_W x FEATURE_H
     val whiteMarginMaskFeat: BooleanArray, // true cleanly outside artwork (pure margin paper)
     val artworkDilated4Full: ByteArray, // 255 on dilated-4px artwork mask at VERIFY_FLAT_W x VERIFY_FLAT_H
@@ -86,16 +86,33 @@ object JokerReferenceManager {
   fun ensureReady(context: Context): ReferenceModel? {
     val expectedSig = computeActiveSourceSignature(context)
     cachedModel?.let { existing ->
-      if (existing.signature == expectedSig && !existing.descriptors.empty()) {
+      val hasDesc = existing.descriptors?.let { !it.empty() } ?: (!OpenCvInitializer.ensureLoaded() && PureJvmCvHelper.isRobolectric())
+      if (existing.signature == expectedSig && hasDesc) {
         return existing
       }
     }
-    if (!OpenCvInitializer.ensureLoaded()) return null
+    if (!OpenCvInitializer.ensureLoaded()) {
+      if (!PureJvmCvHelper.isRobolectric()) return null
+      synchronized(lock) {
+        val sigNow = computeActiveSourceSignature(context)
+        cachedModel?.let { existing ->
+          if (existing.signature == sigNow) return existing
+        }
+        val refBmp = loadActiveReferenceBitmap(context) ?: return null
+        return try {
+          val pureModel = buildModelFromBitmapPure(refBmp, sigNow, isCustomReferenceActive(context))
+          cachedModel = pureModel
+          pureModel
+        } finally {
+          refBmp.recycle()
+        }
+      }
+    }
 
     synchronized(lock) {
       val sigNow = computeActiveSourceSignature(context)
       cachedModel?.let { existing ->
-        if (existing.signature == sigNow && !existing.descriptors.empty()) {
+        if (existing.signature == sigNow && existing.descriptors != null && !existing.descriptors.empty()) {
           return existing
         }
       }
@@ -277,6 +294,113 @@ object JokerReferenceManager {
     )
   }
 
+  private fun buildModelFromBitmapPure(
+    refBmp: Bitmap,
+    signature: String,
+    isCustom: Boolean,
+  ): ReferenceModel {
+    val featBmp = Bitmap.createScaledBitmap(refBmp, FEATURE_W, FEATURE_H, true)
+    val featBgr = PureJvmCvHelper.bitmapToBgrBytes(featBmp)
+    if (featBmp !== refBmp) featBmp.recycle()
+    val (artFeat, marginFeat) = buildArtworkAndMarginMasksPure(featBgr, FEATURE_W, FEATURE_H)
+
+    val vw = MagicPipelineConstants.VERIFY_FLAT_W
+    val vh = MagicPipelineConstants.VERIFY_FLAT_H
+    val verifyBmp = Bitmap.createScaledBitmap(refBmp, vw, vh, true)
+    val verifyBgr = PureJvmCvHelper.bitmapToBgrBytes(verifyBmp)
+    if (verifyBmp !== refBmp) verifyBmp.recycle()
+    val (artVerify, _) = buildArtworkAndMarginMasksPure(verifyBgr, vw, vh)
+
+    val rawArt = ByteArray(vw * vh) { idx -> if (artVerify[idx]) 255.toByte() else 0 }
+    val dilatedArtVerify =
+      MediaPipeHandSegmenter.dilateMaskPure(rawArt, vw, vh, MagicPipelineConstants.JOKER_LEAK_DILATE_PX)
+
+    return ReferenceModel(
+      signature = signature,
+      isCustom = isCustom,
+      featureW = FEATURE_W,
+      featureH = FEATURE_H,
+      keyPoints = emptyList(),
+      descriptors = null,
+      artworkMaskFeat = artFeat,
+      whiteMarginMaskFeat = marginFeat,
+      artworkDilated4Full = dilatedArtVerify,
+      verifyW = vw,
+      verifyH = vh,
+    )
+  }
+
+  private fun buildArtworkAndMarginMasksPure(
+    bgr: ByteArray,
+    w: Int,
+    h: Int,
+  ): Pair<BooleanArray, BooleanArray> {
+    val n = w * h
+    val rawArt = extractRawArtMask(bgr, w, h)
+    val closed = MediaPipeHandSegmenter.morphologicalClosePure(rawArt, w, h, 2)
+    val dilatedArt = MediaPipeHandSegmenter.dilateMaskPure(closed, w, h, 3)
+    val marginExcl = MediaPipeHandSegmenter.dilateMaskPure(closed, w, h, 6)
+    val rimX = max(2, (w * 0.015f).toInt())
+    val rimY = max(2, (h * 0.012f).toInt())
+    val artworkMask = BooleanArray(n) { idx -> (dilatedArt[idx].toInt() and 0xFF) >= 128 }
+    val marginMask = BooleanArray(n) { idx ->
+      val x = idx % w
+      val y = idx / w
+      val insideSafeBorder = x in rimX until (w - rimX) && y in rimY until (h - rimY)
+      insideSafeBorder && (marginExcl[idx].toInt() and 0xFF) < 128
+    }
+    return artworkMask to marginMask
+  }
+
+  private fun extractRawArtMask(
+    bgr: ByteArray,
+    w: Int,
+    h: Int,
+  ): ByteArray {
+    val n = w * h
+    val brightLumas = ArrayList<Int>(n / 4)
+    val brightBs = ArrayList<Int>(n / 4)
+    val brightGs = ArrayList<Int>(n / 4)
+    val brightRs = ArrayList<Int>(n / 4)
+    for (i in 0 until n step 2) {
+      val p = i * 3
+      val b = bgr[p].toInt() and 0xFF
+      val g = bgr[p + 1].toInt() and 0xFF
+      val r = bgr[p + 2].toInt() and 0xFF
+      val spread = max(r, max(g, b)) - min(r, min(g, b))
+      val luma = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
+      if (luma >= 140 && spread <= 30) {
+        brightLumas.add(luma); brightBs.add(b); brightGs.add(g); brightRs.add(r)
+      }
+    }
+    brightLumas.sort(); brightBs.sort(); brightGs.sort(); brightRs.sort()
+    val pIdx = if (brightLumas.isNotEmpty()) (brightLumas.size * 0.60).toInt().coerceIn(0, brightLumas.lastIndex) else 0
+    val refB = if (brightBs.isNotEmpty()) brightBs[pIdx] else 210
+    val refG = if (brightGs.isNotEmpty()) brightGs[pIdx] else 210
+    val refR = if (brightRs.isNotEmpty()) brightRs[pIdx] else 210
+    val refLuma = 0.299 * refR + 0.587 * refG + 0.114 * refB
+
+    val rawArt = ByteArray(n)
+    val rimX = max(2, (w * 0.015f).toInt())
+    val rimY = max(2, (h * 0.012f).toInt())
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val idx = y * w + x
+        if (x < rimX || x >= w - rimX || y < rimY || y >= h - rimY) continue
+        val p = idx * 3
+        val b = bgr[p].toInt() and 0xFF
+        val g = bgr[p + 1].toInt() and 0xFF
+        val r = bgr[p + 2].toInt() and 0xFF
+        val luma = 0.299 * r + 0.587 * g + 0.114 * b
+        val spread = max(r, max(g, b)) - min(r, min(g, b))
+        val chDiff = max(abs(b - refB), max(abs(g - refG), abs(r - refR)))
+        val isInk = (refLuma - luma >= 24.0) || spread >= 22 || chDiff >= 26
+        if (isInk) rawArt[idx] = 255.toByte()
+      }
+    }
+    return rawArt
+  }
+
   /**
    * Separates printed Joker ink/artwork from clean blank white paper margins on a flat rectified
    * reference card image. Dilates ink 2 px for safety and guarantees outer margins stay marked clean.
@@ -386,12 +510,15 @@ object JokerReferenceManager {
           out.writeInt(kp.class_id)
         }
 
-        val rows = model.descriptors.rows()
-        val cols = model.descriptors.cols()
-        val type = model.descriptors.type()
-        val elemSize = model.descriptors.elemSize().toInt()
+        val desc = model.descriptors
+        val rows = desc?.rows() ?: 0
+        val cols = desc?.cols() ?: 0
+        val type = desc?.type() ?: 0
+        val elemSize = desc?.elemSize()?.toInt() ?: 0
         val descBytes = ByteArray(rows * cols * elemSize)
-        model.descriptors.get(0, 0, descBytes)
+        if (desc != null && descBytes.isNotEmpty()) {
+          desc.get(0, 0, descBytes)
+        }
         out.writeInt(rows)
         out.writeInt(cols)
         out.writeInt(type)

@@ -3,4 +3,7 @@
     <files-path
         name="gallery_photos"
         path="gallery/" />
+    <cache-path
+        name="debug_pack_share"
+        path="debug_pack_share/" />
 </paths>
