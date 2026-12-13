@@ -183,6 +183,8 @@ object CardAssetLoader {
       val scaledBmp =
         if (rawCard.width == targetW && rawCard.height == targetH) {
           rawCard
+        } else if (PureJvmCvHelper.isRobolectric()) {
+          PureJvmCvHelper.resizeBitmapBilinear(rawCard, targetW, targetH)
         } else {
           Bitmap.createScaledBitmap(rawCard, targetW, targetH, true)
         }
@@ -249,11 +251,16 @@ object CardAssetLoader {
         val nr = (r * sR).coerceIn(0f, 255f)
         val nMin = kotlin.math.min(nb, kotlin.math.min(ng, nr))
         val nSpread = kotlin.math.max(nb, kotlin.math.max(ng, nr)) - nMin
-        if (nMin >= 235f && nSpread <= 18f) {
+        if (nMin >= 245f && nSpread <= 14f) {
           bytes[p] = 255.toByte(); bytes[p + 1] = 255.toByte(); bytes[p + 2] = 255.toByte()
         } else {
           val weaveFade =
-            if (nMin in 220f..235f && nSpread <= 16f) ((nMin - 220f) / 15f).coerceIn(0f, 1f) else 0f
+            if (nMin in 230f..245f && nSpread <= 12f) {
+              val t = ((nMin - 230f) / 15f).coerceIn(0f, 1f)
+              t * t * 0.90f
+            } else {
+              0f
+            }
           bytes[p] = (nb + (255f - nb) * weaveFade).toInt().coerceIn(0, 255).toByte()
           bytes[p + 1] = (ng + (255f - ng) * weaveFade).toInt().coerceIn(0, 255).toByte()
           bytes[p + 2] = (nr + (255f - nr) * weaveFade).toInt().coerceIn(0, 255).toByte()

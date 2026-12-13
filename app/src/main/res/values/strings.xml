@@ -104,4 +104,20 @@
     <string name="debug_pack_empty">No debug shots recorded yet.</string>
     <string name="debug_pack_share_chooser">Share debug pack</string>
     <string name="debug_pack_no_app">No app available to share debug pack</string>
+    <string name="option_realism_cue_title">Realism cue</string>
+    <string name="option_realism_cue_desc">Discreet haptic pulses on Realism Check (1 = Green, 2 = Orange, 3 = Red)</string>
+    <string name="option_realism_min_score_title">Minimum score</string>
+    <string name="option_realism_min_score_desc">Minimum Realism score required to save and auto-publish (85–100)</string>
+    <string name="realism_details">Details</string>
+    <string name="realism_inspect">Inspect</string>
+    <string name="realism_flicker">Flicker</string>
+    <string name="realism_heatmap">Heatmap</string>
+    <string name="realism_checks_title">Realism Check (A–J)</string>
+    <string name="manual_corners_title">Adjust Card Corners</string>
+    <string name="manual_corners_subtitle">Drag the 4 corners onto the card edges</string>
+    <string name="manual_corners_use_button">Use Corners</string>
+    <string name="manual_corners_reset">Reset</string>
+    <string name="manual_corners_adjust_action">Adjust Corners</string>
+    <string name="manual_corners_invalid_quad">Corners must form a valid card rectangle</string>
+    <string name="manual_corners_default_reason">Detection unclear — drag the 4 corners to fit the card</string>
 </resources>

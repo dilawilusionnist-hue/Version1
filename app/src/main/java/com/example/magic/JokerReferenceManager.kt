@@ -299,14 +299,18 @@ object JokerReferenceManager {
     signature: String,
     isCustom: Boolean,
   ): ReferenceModel {
-    val featBmp = Bitmap.createScaledBitmap(refBmp, FEATURE_W, FEATURE_H, true)
+    val featBmp =
+      if (PureJvmCvHelper.isRobolectric()) PureJvmCvHelper.resizeBitmapBilinear(refBmp, FEATURE_W, FEATURE_H)
+      else Bitmap.createScaledBitmap(refBmp, FEATURE_W, FEATURE_H, true)
     val featBgr = PureJvmCvHelper.bitmapToBgrBytes(featBmp)
     if (featBmp !== refBmp) featBmp.recycle()
     val (artFeat, marginFeat) = buildArtworkAndMarginMasksPure(featBgr, FEATURE_W, FEATURE_H)
 
     val vw = MagicPipelineConstants.VERIFY_FLAT_W
     val vh = MagicPipelineConstants.VERIFY_FLAT_H
-    val verifyBmp = Bitmap.createScaledBitmap(refBmp, vw, vh, true)
+    val verifyBmp =
+      if (PureJvmCvHelper.isRobolectric()) PureJvmCvHelper.resizeBitmapBilinear(refBmp, vw, vh)
+      else Bitmap.createScaledBitmap(refBmp, vw, vh, true)
     val verifyBgr = PureJvmCvHelper.bitmapToBgrBytes(verifyBmp)
     if (verifyBmp !== refBmp) verifyBmp.recycle()
     val (artVerify, _) = buildArtworkAndMarginMasksPure(verifyBgr, vw, vh)

@@ -46,6 +46,8 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wallpaper
@@ -61,6 +63,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -68,6 +72,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -149,6 +154,10 @@ fun OptionsScreen(
   onToggleAutoSaveToGallery: (Boolean) -> Unit,
   onToggleOnlineMode: (Boolean) -> Unit = {},
   onTogglePostToFacebookPage: (Boolean) -> Unit = {},
+  realismCueEnabled: Boolean = false,
+  realismMinScore: Int = 95,
+  onToggleRealismCue: (Boolean) -> Unit = {},
+  onChangeRealismMinScore: (Int) -> Unit = {},
   onSaveInstagramSettings: (
     instagramUserId: String,
     instagramAccessToken: String,
@@ -802,6 +811,118 @@ fun OptionsScreen(
                   modifier = Modifier.testTag("options_auto_save_switch"),
                 )
               }
+
+              Spacer(modifier = Modifier.height(14.dp))
+              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.6f))
+              Spacer(modifier = Modifier.height(14.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Vibration,
+                    contentDescription = null,
+                    tint = ChampagneGold,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Column {
+                    Text(
+                      text = stringResource(R.string.option_realism_cue_title),
+                      style = MaterialTheme.typography.titleMedium,
+                      color = SilverText,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = stringResource(R.string.option_realism_cue_desc),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MutedText,
+                    )
+                  }
+                }
+                Switch(
+                  checked = realismCueEnabled,
+                  onCheckedChange = onToggleRealismCue,
+                  colors =
+                    SwitchDefaults.colors(
+                      checkedThumbColor = ObsidianBg,
+                      checkedTrackColor = ChampagneGold,
+                      uncheckedThumbColor = SilverText,
+                      uncheckedTrackColor = ObsidianCardElevated,
+                      uncheckedBorderColor = ObsidianBorder,
+                    ),
+                  modifier = Modifier.testTag("options_realism_cue_switch"),
+                )
+              }
+
+              Spacer(modifier = Modifier.height(14.dp))
+              HorizontalDivider(color = ObsidianBorder.copy(alpha = 0.6f))
+              Spacer(modifier = Modifier.height(14.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f).padding(end = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = null,
+                    tint = ChampagneGold,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Column {
+                    Text(
+                      text = stringResource(R.string.option_realism_min_score_title),
+                      style = MaterialTheme.typography.titleMedium,
+                      color = SilverText,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = stringResource(R.string.option_realism_min_score_desc),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MutedText,
+                    )
+                  }
+                }
+                Surface(
+                  shape = RoundedCornerShape(50),
+                  color = ObsidianCardElevated,
+                  border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+                ) {
+                  Text(
+                    text = "$realismMinScore",
+                    color = ChampagneGold,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                  )
+                }
+              }
+
+              Slider(
+                value = realismMinScore.coerceIn(85, 100).toFloat(),
+                onValueChange = { value -> onChangeRealismMinScore(value.roundToInt().coerceIn(85, 100)) },
+                valueRange = 85f..100f,
+                steps = 14,
+                colors =
+                  SliderDefaults.colors(
+                    thumbColor = ChampagneGold,
+                    activeTrackColor = ChampagneGold,
+                    inactiveTrackColor = ObsidianCardElevated,
+                  ),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp).testTag("options_realism_min_score_slider"),
+              )
             }
           }
 

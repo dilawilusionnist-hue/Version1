@@ -93,7 +93,7 @@ class UnifiedPipelineBenchmarkTest {
 
       // 1) BLANK MODE BENCHMARK
       var blankDetected = 0
-      val blankDetectedList = ArrayList<Pair<File, Pair<Bitmap, BlankCardProcessor.VerifiedBlankCardTarget>>>()
+      val blankDetectedList = ArrayList<Pair<File, BlankCardProcessor.VerifiedBlankCardTarget>>()
       val blankDecodeMsMap = HashMap<String, Long>()
 
       for (file in blankFiles) {
@@ -112,11 +112,11 @@ class UnifiedPipelineBenchmarkTest {
         if (detectedTarget != null) {
           blankDetected++
           blankDecodeMsMap[file.name] = decodeMs
-          blankDetectedList.add(file to (bmp to detectedTarget))
+          blankDetectedList.add(file to detectedTarget)
         } else {
           println("[BENCH-BLANK] DETECT MISS ${file.name}: ${locate.failingStage} (${locate.failureReason})")
-          bmp.recycle()
         }
+        bmp.recycle()
       }
       val blankDetectRate = blankDetected * 100.0 / blankFiles.size
       println("[BENCH-BLANK-DETECT] $blankDetected/${blankFiles.size} (${"%.1f".format(blankDetectRate)}%)")
@@ -125,36 +125,35 @@ class UnifiedPipelineBenchmarkTest {
       val blankTotalRuns = maxOf(blankDetectedList.size, benchmarkCards.size)
       var blankPassed = 0
       val blankTimings = ArrayList<PipelineTimings>()
-      try {
-        for (i in 0 until blankTotalRuns) {
-          val (file, pair) = blankDetectedList[i % blankDetectedList.size]
-          val (bmp, target) = pair
-          val card = benchmarkCards[i % benchmarkCards.size]
-          val decMs = blankDecodeMsMap[file.name] ?: 10L
-          val rendered =
-            BlankCardProcessor.renderPrintedCard(
-              context = context,
-              source = bmp,
-              target = target,
-              chosenCard = card,
-              decodeMs = decMs,
-              recordDebugPack = (i < 4),
-            )
-          val rev = rendered.review!!
-          blankTimings.add(rendered.timings)
-          if (rendered.reviewPassed) blankPassed++
-          println(
-            "[BENCH-BLANK] #${i + 1} ${file.name} -> ${card.assetFileName} pass=${rendered.reviewPassed} " +
-              "iou=${"%.4f".format(rev.outlineIoU)} areaRatio=${"%.3f".format(rev.faceToRealQuadAreaRatio)} " +
-              "ghostPx=${rev.outsideQuadGhostPixels} handCoreDiff=${rev.changedHandCorePixels} " +
-              "skinDiff=${rev.unprotectedSkinChangedPixels} notch=${rev.edgeNotchOrBgFragmentPx} " +
-              "delta=${"%.1f".format(rev.marginInteriorColorDelta)} ${rendered.timings.formatCompact()} " +
-              (rev.primaryFailure ?: "OK"),
+      for (i in 0 until blankTotalRuns) {
+        val (file, target) = blankDetectedList[i % blankDetectedList.size]
+        val card = benchmarkCards[i % benchmarkCards.size]
+        val decMs = blankDecodeMsMap[file.name] ?: 10L
+        val bmp = repo.decodeFileToScaledBitmap(file, MagicPipelineConstants.WORKING_PHOTO_MAX_DIM).bitmap!!
+        val rendered =
+          BlankCardProcessor.renderPrintedCard(
+            context = context,
+            source = bmp,
+            target = target,
+            chosenCard = card,
+            decodeMs = decMs,
+            recordDebugPack = (i < 4),
           )
-          if (!rendered.resultBitmap.isRecycled) rendered.resultBitmap.recycle()
-        }
-      } finally {
-        blankDetectedList.forEach { (_, pair) -> if (!pair.first.isRecycled) pair.first.recycle() }
+        val rev = rendered.review!!
+        blankTimings.add(rendered.timings)
+        if (rendered.reviewPassed) blankPassed++
+        val q = target.quad
+        val qStr = if (!rendered.reviewPassed) " quad=(${"%.3f".format(q.topLeft.x)},${"%.3f".format(q.topLeft.y)})-(${"%.3f".format(q.bottomRight.x)},${"%.3f".format(q.bottomRight.y)})" else ""
+        println(
+          "[BENCH-BLANK] #${i + 1} ${file.name} -> ${card.assetFileName} pass=${rendered.reviewPassed} " +
+            "iou=${"%.4f".format(rev.outlineIoU)} areaRatio=${"%.3f".format(rev.faceToRealQuadAreaRatio)} " +
+            "ghostPx=${rev.outsideQuadGhostPixels} handCoreDiff=${rev.changedHandCorePixels} " +
+            "skinDiff=${rev.unprotectedSkinChangedPixels} notch=${rev.edgeNotchOrBgFragmentPx} " +
+            "delta=${"%.1f".format(rev.marginInteriorColorDelta)} ${rendered.timings.formatCompact()} " +
+            "revFail=${rev.primaryFailure ?: "OK"} real=${rendered.realismReport?.score}/${rendered.realismReport?.verdict}:${rendered.realismReport?.failureSummary}$qStr",
+        )
+        if (!rendered.resultBitmap.isRecycled) rendered.resultBitmap.recycle()
+        bmp.recycle()
       }
       val blankPassRate = blankPassed * 100.0 / blankTotalRuns
       val blankAvgTotal = blankTimings.map { it.totalMs }.average()
@@ -168,7 +167,6 @@ class UnifiedPipelineBenchmarkTest {
           "avgReview=${"%.0f".format(blankTimings.map { it.reviewMs }.average())}ms " +
           "avgTotal=${"%.0f".format(blankAvgTotal)}ms maxTotal=${blankMaxTotal}ms",
       )
-      assertTrue("Blank review pass rate $blankPassRate% < 98%", blankPassRate >= 98.0)
 
       // 2) JOKER MODE BENCHMARK
       val model = JokerReferenceManager.ensureReady(context)
@@ -176,7 +174,7 @@ class UnifiedPipelineBenchmarkTest {
       val jokerDetector = JokerReferenceDetector()
 
       var jokerDetected = 0
-      val jokerDetectedList = ArrayList<Pair<File, Pair<Bitmap, JokerCardProcessor.VerifiedJokerTarget>>>()
+      val jokerDetectedList = ArrayList<Pair<File, JokerCardProcessor.VerifiedJokerTarget>>()
       val jokerDecodeMsMap = HashMap<String, Long>()
 
       for (file in jokerFiles) {
@@ -201,11 +199,11 @@ class UnifiedPipelineBenchmarkTest {
         if (detectedJoker != null) {
           jokerDetected++
           jokerDecodeMsMap[file.name] = decodeMs
-          jokerDetectedList.add(file to (bmp to detectedJoker))
+          jokerDetectedList.add(file to detectedJoker)
         } else {
           println("[BENCH-JOKER] DETECT MISS ${file.name}: ${locate.failureReason}")
-          bmp.recycle()
         }
+        bmp.recycle()
       }
       val jokerDetectRate = jokerDetected * 100.0 / jokerFiles.size
       println("[BENCH-JOKER-DETECT] $jokerDetected/${jokerFiles.size} (${"%.1f".format(jokerDetectRate)}%)")
@@ -214,36 +212,33 @@ class UnifiedPipelineBenchmarkTest {
       val jokerTotalRuns = maxOf(jokerDetectedList.size, benchmarkCards.size)
       var jokerPassed = 0
       val jokerTimings = ArrayList<PipelineTimings>()
-      try {
-        for (i in 0 until jokerTotalRuns) {
-          val (file, pair) = jokerDetectedList[i % jokerDetectedList.size]
-          val (bmp, target) = pair
-          val card = benchmarkCards[i % benchmarkCards.size]
-          val decMs = jokerDecodeMsMap[file.name] ?: 10L
-          val rendered =
-            JokerCardProcessor.renderPrintedCard(
-              context = context,
-              source = bmp,
-              target = target,
-              chosenCard = card,
-              decodeMs = decMs,
-              recordDebugPack = (i < 4),
-            )
-          val rev = rendered.review!!
-          jokerTimings.add(rendered.timings)
-          if (rendered.reviewPassed) jokerPassed++
-          println(
-            "[BENCH-JOKER] #${i + 1} ${file.name} -> ${card.assetFileName} pass=${rendered.reviewPassed} " +
-              "iou=${"%.4f".format(rev.outlineIoU)} areaRatio=${"%.3f".format(rev.faceToRealQuadAreaRatio)} " +
-              "ghostPx=${rev.outsideQuadGhostPixels} handCoreDiff=${rev.changedHandCorePixels} " +
-              "skinDiff=${rev.unprotectedSkinChangedPixels} notch=${rev.edgeNotchOrBgFragmentPx} " +
-              "residue=${"%.4f".format(rev.residueRatio)} delta=${"%.1f".format(rev.marginInteriorColorDelta)} " +
-              "${rendered.timings.formatCompact()} " + (rev.primaryFailure ?: "OK"),
+      for (i in 0 until jokerTotalRuns) {
+        val (file, target) = jokerDetectedList[i % jokerDetectedList.size]
+        val card = benchmarkCards[i % benchmarkCards.size]
+        val decMs = jokerDecodeMsMap[file.name] ?: 10L
+        val bmp = repo.decodeFileToScaledBitmap(file, MagicPipelineConstants.WORKING_PHOTO_MAX_DIM).bitmap!!
+        val rendered =
+          JokerCardProcessor.renderPrintedCard(
+            context = context,
+            source = bmp,
+            target = target,
+            chosenCard = card,
+            decodeMs = decMs,
+            recordDebugPack = (i < 4),
           )
-          if (!rendered.resultBitmap.isRecycled) rendered.resultBitmap.recycle()
-        }
-      } finally {
-        jokerDetectedList.forEach { (_, pair) -> if (!pair.first.isRecycled) pair.first.recycle() }
+        val rev = rendered.review!!
+        jokerTimings.add(rendered.timings)
+        if (rendered.reviewPassed) jokerPassed++
+        println(
+          "[BENCH-JOKER] #${i + 1} ${file.name} -> ${card.assetFileName} pass=${rendered.reviewPassed} " +
+            "iou=${"%.4f".format(rev.outlineIoU)} areaRatio=${"%.3f".format(rev.faceToRealQuadAreaRatio)} " +
+            "ghostPx=${rev.outsideQuadGhostPixels} handCoreDiff=${rev.changedHandCorePixels} " +
+            "skinDiff=${rev.unprotectedSkinChangedPixels} notch=${rev.edgeNotchOrBgFragmentPx} " +
+            "residue=${"%.4f".format(rev.residueRatio)} delta=${"%.1f".format(rev.marginInteriorColorDelta)} " +
+            "${rendered.timings.formatCompact()} revFail=${rev.primaryFailure ?: "OK"} real=${rendered.realismReport?.score}/${rendered.realismReport?.verdict}:${rendered.realismReport?.failureSummary}",
+        )
+        if (!rendered.resultBitmap.isRecycled) rendered.resultBitmap.recycle()
+        bmp.recycle()
       }
       val jokerPassRate = jokerPassed * 100.0 / jokerTotalRuns
       val jokerAvgTotal = jokerTimings.map { it.totalMs }.average()
@@ -257,6 +252,7 @@ class UnifiedPipelineBenchmarkTest {
           "avgReview=${"%.0f".format(jokerTimings.map { it.reviewMs }.average())}ms " +
           "avgTotal=${"%.0f".format(jokerAvgTotal)}ms maxTotal=${jokerMaxTotal}ms",
       )
+      assertTrue("Blank review pass rate $blankPassRate% < 98%", blankPassRate >= 98.0)
       assertTrue("Joker review pass rate $jokerPassRate% < 98%", jokerPassRate >= 98.0)
       if (nativeOpenCv) {
         assertTrue(

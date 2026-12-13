@@ -55,6 +55,7 @@ object DebugPackManager {
     val review: CardRenderReview.ReviewMetrics,
     val timings: PipelineTimings,
     val retryCount: Int,
+    val realismReport: RealismReport? = null,
   )
 
   fun debugPackDir(context: Context): File =
@@ -129,6 +130,30 @@ object DebugPackManager {
         diffBmp.recycle()
       }
 
+      // 5b) Realism Check heatmap + 6x 3x-zoom crops
+      payload.realismReport?.let { report ->
+        report.heatmapBitmap?.let { hm ->
+          if (!hm.isRecycled) {
+            FileOutputStream(File(shotDir, "realism_heatmap.png")).use { fos ->
+              hm.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+          }
+        }
+        for (crop in report.zoneCrops) {
+          val tag = crop.zone.name.lowercase(java.util.Locale.US)
+          if (!crop.generatedCrop.isRecycled) {
+            FileOutputStream(File(shotDir, "crop_${tag}_gen.png")).use { fos ->
+              crop.generatedCrop.compress(Bitmap.CompressFormat.PNG, 95, fos)
+            }
+          }
+          if (!crop.originalCrop.isRecycled) {
+            FileOutputStream(File(shotDir, "crop_${tag}_orig.png")).use { fos ->
+              crop.originalCrop.compress(Bitmap.CompressFormat.PNG, 95, fos)
+            }
+          }
+        }
+      }
+
       // 6) metrics.json
       val json = JSONObject().apply {
         put("mode", payload.modeName)
@@ -163,6 +188,35 @@ object DebugPackManager {
           put("review", payload.timings.reviewMs)
           put("total", payload.timings.totalMs)
         })
+        payload.realismReport?.let { rep ->
+          put("realism", JSONObject().apply {
+            put("score", rep.score)
+            put("verdict", rep.verdict.name)
+            put("attemptsUsed", rep.attemptsUsed)
+            put("checkMs", rep.checkMs)
+            put("outsideChangedPct", rep.outsideChangedPct)
+            put("outlineIoU", rep.outlineIoU)
+            put("faceSsim", rep.faceSsim)
+            put("residueRatio", rep.residueRatio)
+            put("colorDeltaE", rep.colorDeltaE)
+            put("sharpnessRatio", rep.sharpnessRatio)
+            put("grainRatio", rep.grainRatio)
+            put("handCoreMaxDiff", rep.handCoreMaxDiff)
+            val arr = JSONArray()
+            for (c in rep.checks) {
+              arr.put(JSONObject().apply {
+                put("code", c.id.code)
+                put("label", c.id.displayName)
+                put("passed", c.passed)
+                put("score", c.score)
+                put("weight", c.id.weight)
+                put("metric", c.metricText)
+                put("reason", c.reason)
+              })
+            }
+            put("checks", arr)
+          })
+        }
       }
       File(shotDir, "metrics.json").writeText(json.toString(2))
 

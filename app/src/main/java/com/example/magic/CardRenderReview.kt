@@ -63,6 +63,7 @@ object CardRenderReview {
     handValidationOverride: HandPreservationValidator.HandValidationResult? = null,
     inkPresenceRatioInFlat: Double = 1.0,
     cleanInkFlatBgr: ByteArray? = null,
+    allowWideReconstructedRatio: Boolean = false,
   ): ReviewMetrics {
     val t0Ns = System.nanoTime()
     val n = roiW * roiH
@@ -109,12 +110,14 @@ object CardRenderReview {
       reasons.add("Outline IoU ${"%.4f".format(iou)} < ${MagicPipelineConstants.REVIEW_OUTLINE_IOU_MIN}")
     }
 
-    // 3) Face area vs real detected quad area <= 1.03
+    // 3) Face area vs real detected quad area (wider tolerance only when card edges were extrapolated)
     val faceAreaPx = quadAreaPx(localQuad)
     val realQuadAreaPx = quadAreaPx(realRefQuad).coerceAtLeast(1.0)
     val areaRatio = faceAreaPx / realQuadAreaPx
-    if (areaRatio > MagicPipelineConstants.REVIEW_FACE_REAL_AREA_MAX || areaRatio < 0.90) {
-      reasons.add("Face/real quad area ratio ${"%.3f".format(areaRatio)} out of [0.90..${MagicPipelineConstants.REVIEW_FACE_REAL_AREA_MAX}]")
+    val minRatio = if (allowWideReconstructedRatio) 0.55 else 0.90
+    val maxRatio = if (allowWideReconstructedRatio) 1.10 else MagicPipelineConstants.REVIEW_FACE_REAL_AREA_MAX
+    if (areaRatio > maxRatio || areaRatio < minRatio) {
+      reasons.add("Face/real quad area ratio ${"%.3f".format(areaRatio)} out of [${"%.2f".format(minRatio)}..${"%.2f".format(maxRatio)}]")
     }
 
     // 4) Hand & finger preservation check

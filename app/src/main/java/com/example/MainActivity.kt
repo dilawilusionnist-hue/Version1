@@ -38,6 +38,7 @@ import com.example.data.MagicRepository
 import com.example.instagram.FacebookPublishState
 import com.example.instagram.InstagramPublishState
 import com.example.magic.DetectionMode
+import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PerformanceCardType
 import com.example.ui.screens.AfterUnlockBackgroundScreen
@@ -54,6 +55,7 @@ import com.example.ui.screens.GalleryScreen
 import com.example.ui.screens.GuidePasscodeDialog
 import com.example.ui.screens.GuideScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.ManualCornerAdjustScreen
 import com.example.ui.screens.OptionsScreen
 import com.example.ui.screens.ResultScreen
 import com.example.ui.theme.ArcanaTheme
@@ -158,6 +160,8 @@ private fun ArcanaAppRoot(
   val assetValidationSummary by viewModel.assetValidationSummary.collectAsStateWithLifecycle()
   val all52State by viewModel.all52TestState.collectAsStateWithLifecycle()
   val detectionMode by viewModel.detectionMode.collectAsStateWithLifecycle()
+  val realismCueEnabled by viewModel.realismCueEnabled.collectAsStateWithLifecycle()
+  val realismMinScore by viewModel.realismMinScore.collectAsStateWithLifecycle()
 
   val cameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -295,6 +299,10 @@ private fun ArcanaAppRoot(
             viewModel.setPostToFacebookPage(enabled)
             if (enabled) requestPostNotificationsIfNeeded()
           },
+          realismCueEnabled = realismCueEnabled,
+          realismMinScore = realismMinScore,
+          onToggleRealismCue = { enabled -> viewModel.setRealismCueEnabled(enabled) },
+          onChangeRealismMinScore = { score -> viewModel.setRealismMinScore(score) },
           onSaveInstagramSettings = { userId, token, cloud, preset, caption, explicitSave ->
             viewModel.saveInstagramPublishingSettings(userId, token, cloud, preset, caption, explicitSave)
           },
@@ -348,6 +356,7 @@ private fun ArcanaAppRoot(
           galleryPhotos = galleryPhotos,
           autoCaptureEnabled = autoCaptureEnabled,
           detectionMode = detectionMode,
+          realismMinScore = realismMinScore,
           pinDigits = pinDigits,
           wrongPinShakeTrigger = wrongPinShakeTrigger,
           showWrongPinText = showWrongPinText,
@@ -358,6 +367,8 @@ private fun ArcanaAppRoot(
           onReturnToCardSelection = { viewModel.returnToCardSelection() },
           onDetectionModeChanged = { mode -> viewModel.setDetectionMode(mode) },
           onPhotoCaptured = { payload -> viewModel.onPhotoCaptured(payload) },
+          onConfirmManualCorners = { quad -> viewModel.confirmManualCorners(quad) },
+          onAdjustCornersFromFailure = { viewModel.openManualAdjustFromFailure() },
           onRetake = { viewModel.retakePhoto() },
           onBlackScreenTap = { viewModel.onBlackScreenTapped() },
           onPinDigitPress = { digit -> viewModel.onPinDigitPressed(digit) },
@@ -453,6 +464,7 @@ private fun PerformanceFlowHost(
   galleryPhotos: List<GalleryPhoto>,
   autoCaptureEnabled: Boolean,
   detectionMode: DetectionMode,
+  realismMinScore: Int = 95,
   pinDigits: String,
   wrongPinShakeTrigger: Int,
   showWrongPinText: Boolean,
@@ -463,6 +475,8 @@ private fun PerformanceFlowHost(
   onReturnToCardSelection: () -> Unit,
   onDetectionModeChanged: (DetectionMode) -> Unit,
   onPhotoCaptured: (CapturedCameraPayload) -> Unit,
+  onConfirmManualCorners: (DetectedCardQuad) -> Unit = {},
+  onAdjustCornersFromFailure: () -> Unit = {},
   onRetake: () -> Unit,
   onBlackScreenTap: () -> Unit,
   onPinDigitPress: (Char) -> Unit,
@@ -509,6 +523,17 @@ private fun PerformanceFlowHost(
         )
       }
 
+      is PerformanceStage.ManualCornerAdjust -> {
+        ManualCornerAdjustScreen(
+          captureBitmap = stage.captureBitmap,
+          initialQuad = stage.initialQuad,
+          reason = stage.reason,
+          onConfirm = onConfirmManualCorners,
+          onRetake = onRetake,
+          onBackToHome = onBackToHome,
+        )
+      }
+
       is PerformanceStage.DetectionFailed -> {
         DetectionFailedScreen(
           message = stage.message,
@@ -516,6 +541,7 @@ private fun PerformanceFlowHost(
           onClearStatus = onClearStatusBanner,
           onLongPressDebug = onExportDebugImages,
           onShareDebugPack = onShareDebugPack,
+          onAdjustCorners = if (stage.canAdjustCorners) onAdjustCornersFromFailure else null,
           onRetake = onRetake,
           onBackToHome = onBackToHome,
         )
@@ -587,6 +613,9 @@ private fun PerformanceFlowHost(
           photo = stage.photo,
           timings = stage.timings,
           statusMessage = statusBanner,
+          realismReport = stage.realismReport,
+          minimumScore = realismMinScore,
+          savedByGate = stage.savedByGate,
           onlineModeEnabled = onlineModeEnabled,
           postToFacebookPage = postToFacebookPage,
           instagramConfigured = instagramConfigured,

@@ -21,15 +21,20 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.magic.BlankCardProcessor
+import com.example.magic.CardRenderMode
 import com.example.magic.DebugPackManager
 import com.example.magic.DetectionMode
 import com.example.magic.JokerCardProcessor
 import com.example.magic.MagicPipelineConstants
 import com.example.magic.PipelineVerifier
+import com.example.magic.RealismEvaluator
+import com.example.magic.RealismReport
+import com.example.magic.RealismVerdict
 import com.example.model.GalleryPhoto
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
@@ -69,6 +74,8 @@ class MagicRepository(private val context: Context) {
     val timings: PipelineTimings?,
     val passedReview: Boolean = true,
     val failureReason: String? = null,
+    val realismReport: RealismReport? = null,
+    val savedToGallery: Boolean = true,
   )
 
   data class GallerySaveOutcome(
@@ -152,6 +159,12 @@ class MagicRepository(private val context: Context) {
   val detectionMode: Flow<DetectionMode> =
     context.dataStore.data.map { prefs -> DetectionMode.fromStorage(prefs[KEY_DETECTION_MODE]) }
 
+  val realismCueEnabled: Flow<Boolean> =
+    context.dataStore.data.map { prefs -> prefs[KEY_REALISM_CUE_ENABLED] ?: false }
+
+  val realismMinScore: Flow<Int> =
+    context.dataStore.data.map { prefs -> (prefs[KEY_REALISM_MIN_SCORE] ?: 95).coerceIn(85, 100) }
+
   init {
     refreshGallerySync()
   }
@@ -220,6 +233,14 @@ class MagicRepository(private val context: Context) {
 
   suspend fun setDetectionMode(mode: DetectionMode) {
     context.dataStore.edit { prefs -> prefs[KEY_DETECTION_MODE] = mode.name }
+  }
+
+  suspend fun setRealismCueEnabled(enabled: Boolean) {
+    context.dataStore.edit { prefs -> prefs[KEY_REALISM_CUE_ENABLED] = enabled }
+  }
+
+  suspend fun setRealismMinScore(score: Int) {
+    context.dataStore.edit { prefs -> prefs[KEY_REALISM_MIN_SCORE] = score.coerceIn(85, 100) }
   }
 
   suspend fun refreshGallery() = withContext(Dispatchers.IO) { refreshGallerySync() }
@@ -341,6 +362,7 @@ class MagicRepository(private val context: Context) {
     origHeight: Int,
     decodeMs: Long,
     onStageChanged: (ProcessingProgressStage) -> Unit,
+    minimumScore: Int = 95,
   ): PerformanceCommitResult =
     commitPerformanceReveal(
       target = VerifiedCardTarget.WhiteCard(target),
@@ -349,6 +371,7 @@ class MagicRepository(private val context: Context) {
       origHeight = origHeight,
       decodeMs = decodeMs,
       onStageChanged = onStageChanged,
+      minimumScore = minimumScore,
     )
 
   suspend fun commitPerformanceReveal(
@@ -358,6 +381,7 @@ class MagicRepository(private val context: Context) {
     origHeight: Int,
     decodeMs: Long,
     onStageChanged: (ProcessingProgressStage) -> Unit,
+    minimumScore: Int = 95,
   ): PerformanceCommitResult =
     withContext(Dispatchers.Default) {
       val (source, actualDecodeMs) =
@@ -374,105 +398,210 @@ class MagicRepository(private val context: Context) {
         return@withContext PerformanceCommitResult(photo = null, timings = null)
       }
 
-      val renderOutcome =
-        try {
+      var renderedBitmap: Bitmap? = null
+      var renderedTimings: PipelineTimings? = null
+      var passedReview = false
+      var reviewFailureReason: String? = null
+      var initialRealism: RealismReport? = null
+      var renderMode = CardRenderMode.BLANK
+
+      try {
+        when (target) {
+          is VerifiedCardTarget.WhiteCard -> {
+            renderMode = CardRenderMode.BLANK
+            val res =
+              BlankCardProcessor.renderPrintedCard(
+                context = context,
+                source = source,
+                target = target.target,
+                chosenCard = card,
+                decodeMs = actualDecodeMs,
+                detectMs = target.detectMs,
+                onStageChanged = onStageChanged,
+                debugOutputDir = debugPipelineDir,
+              )
+            renderedBitmap = res.resultBitmap
+            renderedTimings = res.timings
+            passedReview = res.reviewPassed
+            reviewFailureReason = res.failureReason
+            initialRealism = res.realismReport
+          }
+          is VerifiedCardTarget.JokerCard -> {
+            renderMode = CardRenderMode.JOKER
+            val res =
+              JokerCardProcessor.renderPrintedCard(
+                context = context,
+                source = source,
+                target = target.target,
+                chosenCard = card,
+                decodeMs = actualDecodeMs,
+                detectMs = target.detectMs,
+                onStageChanged = onStageChanged,
+                debugOutputDir = debugPipelineDir,
+              )
+            renderedBitmap = res.resultBitmap
+            renderedTimings = res.timings
+            passedReview = res.reviewPassed
+            reviewFailureReason = res.failureReason
+            initialRealism = res.realismReport
+          }
+        }
+
+        val baseBitmap = renderedBitmap!!
+        if (!passedReview || initialRealism?.verdict == RealismVerdict.RED) {
+          if (!baseBitmap.isRecycled) baseBitmap.recycle()
+          if (pendingCaptureFile.exists()) pendingCaptureFile.delete()
+          return@withContext PerformanceCommitResult(
+            photo = null,
+            timings = renderedTimings,
+            passedReview = false,
+            failureReason = reviewFailureReason ?: initialRealism?.failureSummary ?: "Generation failed quality check — please retake",
+            realismReport = initialRealism,
+            savedToGallery = false,
+          )
+        }
+
+        val saveTargetMax = min(max(origWidth, origHeight), MagicPipelineConstants.MAX_SAVE_PHOTO_DIM)
+        val workingMax = max(baseBitmap.width, baseBitmap.height)
+        val saveBitmap =
+          if (saveTargetMax > workingMax + 120) {
+            val scale = saveTargetMax.toFloat() / workingMax.toFloat()
+            val sw = (baseBitmap.width * scale).roundToInt().coerceAtLeast(1)
+            val sh = (baseBitmap.height * scale).roundToInt().coerceAtLeast(1)
+            try {
+              baseBitmap.scale(sw, sh).also { scaled ->
+                if (scaled !== baseBitmap) baseBitmap.recycle()
+              }
+            } catch (_: OutOfMemoryError) {
+              baseBitmap
+            }
+          } else {
+            baseBitmap
+          }
+
+        val (targetQuad, targetRefQuad) =
           when (target) {
-            is VerifiedCardTarget.WhiteCard -> {
-              val res =
-                BlankCardProcessor.renderPrintedCard(
-                  context = context,
-                  source = source,
-                  target = target.target,
-                  chosenCard = card,
-                  decodeMs = actualDecodeMs,
-                  detectMs = target.detectMs,
-                  onStageChanged = onStageChanged,
-                  debugOutputDir = debugPipelineDir,
-                )
-              Triple(res.resultBitmap, res.timings, res.reviewPassed to res.failureReason)
-            }
-            is VerifiedCardTarget.JokerCard -> {
-              val res =
-                JokerCardProcessor.renderPrintedCard(
-                  context = context,
-                  source = source,
-                  target = target.target,
-                  chosenCard = card,
-                  decodeMs = actualDecodeMs,
-                  detectMs = target.detectMs,
-                  onStageChanged = onStageChanged,
-                  debugOutputDir = debugPipelineDir,
-                )
-              Triple(res.resultBitmap, res.timings, res.reviewPassed to res.failureReason)
-            }
+            is VerifiedCardTarget.WhiteCard -> target.target.quad to target.target.realRefQuad
+            is VerifiedCardTarget.JokerCard -> target.target.quad to target.target.realRefQuad
           }
-        } finally {
-          source.recycle()
+        val finalReport =
+          if (saveBitmap.width != source.width || saveBitmap.height != source.height) {
+            val scaledOrig =
+              runCatching { source.scale(saveBitmap.width, saveBitmap.height) }.getOrNull()
+            if (scaledOrig != null) {
+              try {
+                RealismEvaluator.evaluateFullRes(
+                  context = context,
+                  original = scaledOrig,
+                  generated = saveBitmap,
+                  quad = targetQuad,
+                  realRefQuad = targetRefQuad,
+                  chosenCard = card,
+                  mode = renderMode,
+                  extractVisuals = true,
+                  attemptsUsed = initialRealism?.attemptsUsed ?: 1,
+                )
+              } finally {
+                if (scaledOrig !== source && !scaledOrig.isRecycled) scaledOrig.recycle()
+              }
+            } else {
+              initialRealism
+            }
+          } else {
+            initialRealism
+          }
+
+        if (finalReport?.verdict == RealismVerdict.RED) {
+          if (!saveBitmap.isRecycled) saveBitmap.recycle()
+          if (pendingCaptureFile.exists()) pendingCaptureFile.delete()
+          return@withContext PerformanceCommitResult(
+            photo = null,
+            timings = renderedTimings,
+            passedReview = false,
+            failureReason = finalReport.failureSummary,
+            realismReport = finalReport,
+            savedToGallery = false,
+          )
         }
 
-      val renderedBitmap = renderOutcome.first
-      val renderedTimings = renderOutcome.second
-      val (passedReview, reviewFailureReason) = renderOutcome.third
+        val effectiveMin = minimumScore.coerceIn(85, 100)
+        val shouldPersistAndPublish = finalReport == null || finalReport.score >= effectiveMin
 
-      if (!passedReview) {
-        if (!renderedBitmap.isRecycled) renderedBitmap.recycle()
-        if (pendingCaptureFile.exists()) pendingCaptureFile.delete()
-        return@withContext PerformanceCommitResult(
-          photo = null,
+        if (!shouldPersistAndPublish) {
+          val previewPhoto =
+            withContext(Dispatchers.IO) {
+              val now = System.currentTimeMillis()
+              val shortId = UUID.randomUUID().toString().take(6)
+              val previewFile = File(context.cacheDir, "perf_preview_${now}_$shortId.jpg")
+              val origPreviewFile = File(context.cacheDir, "orig_preview_${now}_$shortId.jpg")
+              try {
+                FileOutputStream(previewFile).use { out ->
+                  saveBitmap.compress(Bitmap.CompressFormat.JPEG, GALLERY_JPEG_QUALITY, out)
+                }
+              } finally {
+                if (!saveBitmap.isRecycled) saveBitmap.recycle()
+              }
+              val hasOrig =
+                if (pendingCaptureFile.exists()) {
+                  runCatching {
+                    pendingCaptureFile.copyTo(origPreviewFile, overwrite = true)
+                    true
+                  }.getOrDefault(false)
+                } else false
+              if (pendingCaptureFile.exists()) pendingCaptureFile.delete()
+              GalleryPhoto(
+                id = previewFile.name,
+                filePath = previewFile.absolutePath,
+                timestampMillis = now,
+                isPerformancePhoto = true,
+                originalFilePath = if (hasOrig) origPreviewFile.absolutePath else null,
+              )
+            }
+          return@withContext PerformanceCommitResult(
+            photo = previewPhoto,
+            timings = renderedTimings,
+            passedReview = true,
+            failureReason = null,
+            realismReport = finalReport,
+            savedToGallery = false,
+          )
+        }
+
+        val savedPhoto =
+          withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val shortId = UUID.randomUUID().toString().take(6)
+            val outFile = File(galleryDir, "perf_${now}_$shortId.jpg")
+            val originalArchiveFile = File(originalsDir, "orig_${outFile.name}")
+            try {
+              FileOutputStream(outFile).use { out ->
+                saveBitmap.compress(Bitmap.CompressFormat.JPEG, GALLERY_JPEG_QUALITY, out)
+              }
+            } finally {
+              if (!saveBitmap.isRecycled) saveBitmap.recycle()
+            }
+            if (pendingCaptureFile.exists()) {
+              runCatching {
+                pendingCaptureFile.copyTo(originalArchiveFile, overwrite = true)
+              }
+              pendingCaptureFile.delete()
+            }
+            context.dataStore.edit { prefs -> prefs[KEY_LAST_PERF_ID] = outFile.name }
+            refreshGallerySync()
+            _galleryPhotos.value.firstOrNull { it.id == outFile.name }
+          }
+
+        PerformanceCommitResult(
+          photo = savedPhoto,
           timings = renderedTimings,
-          passedReview = false,
-          failureReason = reviewFailureReason ?: "Generation failed quality check — please retake",
+          passedReview = savedPhoto != null,
+          failureReason = if (savedPhoto == null) "Could not save performance photo" else null,
+          realismReport = finalReport,
+          savedToGallery = savedPhoto != null,
         )
+      } finally {
+        if (!source.isRecycled) source.recycle()
       }
-
-      val saveTargetMax = min(max(origWidth, origHeight), MagicPipelineConstants.MAX_SAVE_PHOTO_DIM)
-      val workingMax = max(renderedBitmap.width, renderedBitmap.height)
-      val saveBitmap =
-        if (saveTargetMax > workingMax + 120) {
-          val scale = saveTargetMax.toFloat() / workingMax.toFloat()
-          val sw = (renderedBitmap.width * scale).roundToInt().coerceAtLeast(1)
-          val sh = (renderedBitmap.height * scale).roundToInt().coerceAtLeast(1)
-          try {
-            renderedBitmap.scale(sw, sh).also { scaled ->
-              if (scaled !== renderedBitmap) renderedBitmap.recycle()
-            }
-          } catch (_: OutOfMemoryError) {
-            renderedBitmap
-          }
-        } else {
-          renderedBitmap
-        }
-
-      val savedPhoto =
-        withContext(Dispatchers.IO) {
-          val now = System.currentTimeMillis()
-          val shortId = UUID.randomUUID().toString().take(6)
-          val outFile = File(galleryDir, "perf_${now}_$shortId.jpg")
-          val originalArchiveFile = File(originalsDir, "orig_${outFile.name}")
-          try {
-            FileOutputStream(outFile).use { out ->
-              saveBitmap.compress(Bitmap.CompressFormat.JPEG, GALLERY_JPEG_QUALITY, out)
-            }
-          } finally {
-            saveBitmap.recycle()
-          }
-          if (pendingCaptureFile.exists()) {
-            runCatching {
-              pendingCaptureFile.copyTo(originalArchiveFile, overwrite = true)
-            }
-            pendingCaptureFile.delete()
-          }
-          context.dataStore.edit { prefs -> prefs[KEY_LAST_PERF_ID] = outFile.name }
-          refreshGallerySync()
-          _galleryPhotos.value.firstOrNull { it.id == outFile.name }
-        }
-
-      PerformanceCommitResult(
-        photo = savedPhoto,
-        timings = renderedTimings,
-        passedReview = savedPhoto != null,
-        failureReason = if (savedPhoto == null) "Could not save performance photo" else null,
-      )
     }
 
   private fun decodeWorkingFileWithInSample(
@@ -511,7 +640,9 @@ class MagicRepository(private val context: Context) {
           (f.name.startsWith("ig_upload_") ||
             f.name.startsWith("cloudinary_ping_") ||
             f.name.startsWith("publish_checkpoint_") ||
-            f.name.startsWith("gallery_pick_")) &&
+            f.name.startsWith("gallery_pick_") ||
+            f.name.startsWith("perf_preview_") ||
+            f.name.startsWith("orig_preview_")) &&
           f.lastModified() < cutoffMs
         ) {
           runCatching { f.delete() }
@@ -832,8 +963,10 @@ class MagicRepository(private val context: Context) {
     val origH = bounds.outHeight
 
     var sampleSize = 1
-    while (max(origW, origH) / sampleSize > maxDim * 2) {
-      sampleSize *= 2
+    if (!com.example.magic.PureJvmCvHelper.isRobolectric()) {
+      while (max(origW, origH) / sampleSize > maxDim * 2) {
+        sampleSize *= 2
+      }
     }
 
     var raw: Bitmap? = null
@@ -1001,7 +1134,13 @@ class MagicRepository(private val context: Context) {
     val w = (bmp.width * scale).roundToInt().coerceAtLeast(1)
     val h = (bmp.height * scale).roundToInt().coerceAtLeast(1)
     return try {
-      bmp.scale(w, h).also { if (it !== bmp) bmp.recycle() }
+      val resized =
+        if (com.example.magic.PureJvmCvHelper.isRobolectric()) {
+          com.example.magic.PureJvmCvHelper.resizeBitmapBilinear(bmp, w, h)
+        } else {
+          bmp.scale(w, h)
+        }
+      resized.also { if (it !== bmp) bmp.recycle() }
     } catch (_: OutOfMemoryError) {
       bmp
     }
@@ -1028,6 +1167,8 @@ class MagicRepository(private val context: Context) {
     private val KEY_GUIDE_LANGUAGE = stringPreferencesKey("guide_language_code")
     private val KEY_GUIDE_CHECKLIST_IDS = stringSetPreferencesKey("guide_completed_checklist_ids")
     private val KEY_DETECTION_MODE = stringPreferencesKey("detection_mode")
+    private val KEY_REALISM_CUE_ENABLED = booleanPreferencesKey("realism_cue_enabled")
+    private val KEY_REALISM_MIN_SCORE = intPreferencesKey("realism_min_score")
 
     internal fun buildExifOrientationMatrix(orientation: Int): Matrix? =
       when (orientation) {

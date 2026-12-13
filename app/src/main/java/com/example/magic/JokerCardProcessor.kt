@@ -66,6 +66,7 @@ object JokerCardProcessor {
     val target: VerifiedJokerTarget? = null,
     val failureReason: String? = null,
     val failureTip: String? = null,
+    val fallbackQuad: DetectedCardQuad? = null,
   )
 
   data class JokerPrintedOutput(
@@ -77,6 +78,7 @@ object JokerCardProcessor {
     val reviewPassed: Boolean = handPreserved,
     val failureReason: String? = null,
     val review: CardRenderReview.ReviewMetrics? = null,
+    val realismReport: RealismReport? = null,
   )
 
   fun locateAndVerify(
@@ -183,7 +185,12 @@ object JokerCardProcessor {
         else -> "Joker geometry unclear in photo."
       }
     val tip = "Keep the Joker card mostly visible (at least 80%) in good light."
-    return LocateOutcome(null, reason, tip)
+    return LocateOutcome(
+      target = null,
+      failureReason = reason,
+      failureTip = tip,
+      fallbackQuad = match?.quad?.takeIf { it.isValidConvexQuad() } ?: previewQuad,
+    )
   }
 
   fun renderPrintedCard(
@@ -245,8 +252,9 @@ object JokerCardProcessor {
       retriedForLeak = outcome.retryCount > 0,
       handPreserved = outcome.review.changedHandCorePixels == 0 && outcome.review.unprotectedSkinChangedPixels <= 16,
       reviewPassed = outcome.passed,
-      failureReason = outcome.review.primaryFailure,
+      failureReason = outcome.review.primaryFailure ?: outcome.realismReport?.failureSummary,
       review = outcome.review,
+      realismReport = outcome.realismReport,
     )
   }
 

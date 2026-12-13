@@ -491,7 +491,7 @@ class JokerReferenceDetector {
       ) {
         val edgeRefine = refineCornersAtFullResIfAll4Visible(fullBgr, ptsPx)
         refinedEdges = edgeRefine.second
-        if (edgeRefine.first != null && refinedEdges == 4) {
+        if (edgeRefine.first != null && refinedEdges >= 3) {
           val rPts = edgeRefine.first!!
           val rNorm = DetectedCardQuad(
             topLeft = PointF2D((rPts[0].x / imgW).toFloat(), (rPts[0].y / imgH).toFloat()),
@@ -622,13 +622,21 @@ class JokerReferenceDetector {
             val px = sx + nx * off
             val py = sy + ny * off
             if (isSkinAt(px, py)) continue
-            // Inside (-2.5 px) must stay white paper side while outside (+2.5 px) contrasts
+            // Inside (-2.5 px) must stay clean card paper side while outside (+2.5 px) contrasts
             val gIn = gAt(px - nx * 2.5, py - ny * 2.5)
+            val gCenter = gAt(px, py)
             val gOut = gAt(px + nx * 2.5, py + ny * 2.5)
+            val gFarOut = gAt(px + nx * 5.5, py + ny * 5.5)
             val step = gIn - gOut
+            val bevelValley = max(0.0, min(gIn, gFarOut) - gCenter)
+            val stillWhiteOutside = gOut >= 150.0 && gFarOut >= 150.0 && abs(gIn - gFarOut) < 16.0 && bevelValley < 5.0
             val mag =
-              if (gIn >= 105.0 && step > 0.0) step * 1.15
-              else abs(step) * 0.72
+              when {
+                gIn < 90.0 -> abs(step) * 0.30 // Avoid slipping outside onto dark background
+                stillWhiteOutside -> abs(step) * 0.35 // Avoid snapping inward onto inner Joker frame
+                step >= 8.0 -> step * 1.25 + bevelValley * 1.2
+                else -> abs(step) * 0.72 + bevelValley * 1.4
+              }
             if (mag > bestScore) {
               bestScore = mag
               bestOff = off
@@ -678,13 +686,6 @@ class JokerReferenceDetector {
         }
       }
 
-      if (crispEdges < 4) return Pair(null, crispEdges)
-
-      val lTop = fittedLines[0]!!
-      val lRight = fittedLines[1]!!
-      val lBot = fittedLines[2]!!
-      val lLeft = fittedLines[3]!!
-
       fun intersect(l1: EdgeLine, l2: EdgeLine): Point? {
         val det = l1.nx * l2.ny - l2.nx * l1.ny
         if (abs(det) < 1e-4) return null
@@ -692,6 +693,39 @@ class JokerReferenceDetector {
         val iy = (l1.nx * l2.d - l2.nx * l1.d) / det
         return Point(ix, iy)
       }
+
+      // If 1 edge (e.g. bottom edge occluded by thumb) wasn't crisp, extrapolate it from opposite + 5:7 aspect ratio
+      if (crispEdges == 3) {
+        val weakIdx = fittedLines.indexOfFirst { it == null }
+        val oppIdx = (weakIdx + 2) % 4
+        val adjA = fittedLines[(weakIdx + 1) % 4]
+        val adjB = fittedLines[(weakIdx + 3) % 4]
+        val opp = fittedLines[oppIdx]
+        if (weakIdx >= 0 && opp != null && adjA != null && adjB != null) {
+          val p1 = intersect(opp, adjA)
+          val p2 = intersect(opp, adjB)
+          if (p1 != null && p2 != null) {
+            val oppLen = hypot(p2.x - p1.x, p2.y - p1.y)
+            val targetSpan =
+              if (weakIdx == 0 || weakIdx == 2) oppLen / MagicPipelineConstants.CARD_ASPECT_RATIO.toDouble()
+              else oppLen * MagicPipelineConstants.CARD_ASPECT_RATIO.toDouble()
+            val oppMidX = (p1.x + p2.x) * 0.5
+            val oppMidY = (p1.y + p2.y) * 0.5
+            val seedMidX = (coarsePtsPx[weakIdx].x + coarsePtsPx[(weakIdx + 1) % 4].x) * 0.5
+            val seedMidY = (coarsePtsPx[weakIdx].y + coarsePtsPx[(weakIdx + 1) % 4].y) * 0.5
+            val sign = if ((seedMidX - oppMidX) * opp.nx + (seedMidY - oppMidY) * opp.ny >= 0.0) 1.0 else -1.0
+            val newD = opp.nx * (oppMidX + sign * opp.nx * targetSpan) + opp.ny * (oppMidY + sign * opp.ny * targetSpan)
+            fittedLines[weakIdx] = EdgeLine(opp.nx, opp.ny, newD)
+          }
+        }
+      }
+
+      if (crispEdges < 3 || fittedLines.any { it == null }) return Pair(null, crispEdges)
+
+      val lTop = fittedLines[0]!!
+      val lRight = fittedLines[1]!!
+      val lBot = fittedLines[2]!!
+      val lLeft = fittedLines[3]!!
 
       val tl = intersect(lTop, lLeft) ?: return Pair(null, crispEdges)
       val tr = intersect(lTop, lRight) ?: return Pair(null, crispEdges)

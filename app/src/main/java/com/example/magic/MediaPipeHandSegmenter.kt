@@ -664,7 +664,13 @@ object MediaPipeHandSegmenter {
             val sy = (y + dy).coerceIn(0, h - 1)
             acc += tmp[sy * w + x] * kernel[dy + kRad]
           }
-          out[idx] = acc.roundToInt().coerceIn(0, 255).toByte()
+          val blurred = acc.roundToInt().coerceIn(0, 255)
+          out[idx] =
+            if ((normBinary[idx].toInt() and 0xFF) >= 128) {
+              blurred.coerceIn(192, 255).toByte()
+            } else {
+              blurred.coerceIn(0, 127).toByte()
+            }
         }
       }
     }
@@ -722,10 +728,11 @@ object MediaPipeHandSegmenter {
 
       val paperChromaDist = hypot(labA - paperA, labB - paperB)
       val skinChromaMatch =
-        yVal >= 16f &&
-          r >= b + 12 &&
-          ((cb in 72f..129f && cr in 133f..185f) ||
-            (labA in 132f..182f && labB in 122f..178f && cr >= 132f))
+        yVal >= 12f &&
+          r >= b + 9 &&
+          !(yVal >= 182f && max(r, max(g, b)) - min(r, min(g, b)) <= 42) &&
+          ((cb in 71f..131f && cr in 131f..186f) ||
+            (labA in 131f..182f && labB in 122f..178f && cr >= 131f))
 
       val mpProb = segSkinMap?.get(i) ?: 0f
       val inHull = landmarkHull?.get(i) == true
@@ -764,7 +771,7 @@ object MediaPipeHandSegmenter {
     val filled = floodFillHolesPure(closed, w, h, maxHolePixels = maxNailHolePx)
 
     // Keep only connected components that touch the card quad and contain hand landmarks (when detected), drop small blobs
-    val minArea = max(16, (cardWidthPx * cardWidthPx * 0.002f).roundToInt())
+    val minArea = max(12, (cardWidthPx * cardWidthPx * 0.0008f).roundToInt())
     val filtered =
       keepQuadAndLandmarkComponentsPure(
         binaryMask = filled,
@@ -1380,17 +1387,19 @@ object MediaPipeHandSegmenter {
             hasForeground = true
           } else {
             var a = subAlpha[si].toInt() and 0xFF
-            if (a > 0) {
-              if ((subFilled[si].toInt() and 0xFF) == 0) {
-                val px = subRoiPixels[si]
-                val pr = (px ushr 16) and 0xFF
-                val pg = (px ushr 8) and 0xFF
-                val pb = px and 0xFF
-                val spread = max(pr, max(pg, pb)) - min(pr, min(pg, pb))
-                val luma = 0.299f * pr + 0.587f * pg + 0.114f * pb
-                if (luma >= 138f && spread <= 22) {
-                  a /= 4
-                }
+            if ((subFilled[si].toInt() and 0xFF) >= 128) {
+              a = a.coerceIn(192, 255)
+              hasForeground = true
+            } else if (a > 0) {
+              a = a.coerceIn(0, 127)
+              val px = subRoiPixels[si]
+              val pr = (px ushr 16) and 0xFF
+              val pg = (px ushr 8) and 0xFF
+              val pb = px and 0xFF
+              val spread = max(pr, max(pg, pb)) - min(pr, min(pg, pb))
+              val luma = 0.299f * pr + 0.587f * pg + 0.114f * pb
+              if (luma >= 138f && spread <= 22) {
+                a /= 4
               }
               if (a > 0) hasForeground = true
             }
@@ -1428,120 +1437,121 @@ object MediaPipeHandSegmenter {
     val mw = (roiW * scale).roundToInt().coerceAtLeast(48)
     val mh = (roiH * scale).roundToInt().coerceAtLeast(48)
 
-    val workBitmap = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888)
-    Canvas(workBitmap).drawBitmap(
-      photo,
-      cropRect,
-      Rect(0, 0, mw, mh),
-      Paint(Paint.FILTER_BITMAP_FLAG),
-    )
-
-    try {
-      fun toWork(p: PointF2D): PointF2D =
-        PointF2D(
-          x = ((p.x * photo.width - cropRect.left) / roiW.toFloat()) * mw,
-          y = ((p.y * photo.height - cropRect.top) / roiH.toFloat()) * mh,
-        )
-
-      val qTL = toWork(quad.topLeft)
-      val qTR = toWork(quad.topRight)
-      val qBR = toWork(quad.bottomRight)
-      val qBL = toWork(quad.bottomLeft)
-      val cardWidthWork = ((hypot(qTR.x - qTL.x, qTR.y - qTL.y) + hypot(qBR.x - qBL.x, qBR.y - qBL.y)) * 0.5f).coerceAtLeast(24f)
-
-      val insideQuad = BooleanArray(mw * mh)
-      for (y in 0 until mh) {
-        val py = y + 0.5f
-        for (x in 0 until mw) {
-          insideQuad[y * mw + x] = isPointInQuad(x + 0.5f, py, qTL, qTR, qBR, qBL)
-        }
+    val roiPixels = IntArray(roiW * roiH)
+    photo.getPixels(roiPixels, 0, roiW, cropRect.left, cropRect.top, roiW, roiH)
+    val pixels = IntArray(mw * mh)
+    for (wy in 0 until mh) {
+      val ry = ((wy + 0.5f) * roiH / mh).toInt().coerceIn(0, roiH - 1)
+      val srcRow = ry * roiW
+      val dstRow = wy * mw
+      for (wx in 0 until mw) {
+        val rx = ((wx + 0.5f) * roiW / mw).toInt().coerceIn(0, roiW - 1)
+        pixels[dstRow + wx] = roiPixels[srcRow + rx]
       }
-      val effClampRadius = min(MagicPipelineConstants.HAND_QUAD_PROXIMITY_PX, clampRadiusPx).coerceAtLeast(4f)
-      val quadProx = buildQuadProximityMask(mw, mh, qTL, qTR, qBR, qBL, max(3.0f, effClampRadius * scale))
-      val pixels = IntArray(mw * mh)
-      workBitmap.getPixels(pixels, 0, mw, 0, 0, mw, mh)
+    }
 
-      var unifiedWorkMask =
-        buildUnifiedChromaHandMaskPure(
-          argbPixels = pixels,
-          w = mw,
-          h = mh,
-          insideQuad = insideQuad,
-          quadProximityZone = quadProx,
-          segSkinMap = null,
-          landmarkHull = null,
-          landmarkProximityZone = null,
-          cardWidthPx = cardWidthWork,
-          growPx = 0,
-        ) ?: return null
+    fun toWork(p: PointF2D): PointF2D =
+      PointF2D(
+        x = ((p.x * photo.width - cropRect.left) / roiW.toFloat()) * mw,
+        y = ((p.y * photo.height - cropRect.top) / roiH.toFloat()) * mh,
+      )
 
-      if (requireExteriorConnection) {
-        unifiedWorkMask = filterComponentsCrossingExterior(unifiedWorkMask, insideQuad, mw, mh) ?: return null
+    val qTL = toWork(quad.topLeft)
+    val qTR = toWork(quad.topRight)
+    val qBR = toWork(quad.bottomRight)
+    val qBL = toWork(quad.bottomLeft)
+    val cardWidthWork = ((hypot(qTR.x - qTL.x, qTR.y - qTL.y) + hypot(qBR.x - qBL.x, qBR.y - qBL.y)) * 0.5f).coerceAtLeast(24f)
+
+    val insideQuad = BooleanArray(mw * mh)
+    for (y in 0 until mh) {
+      val py = y + 0.5f
+      for (x in 0 until mw) {
+        insideQuad[y * mw + x] = isPointInQuad(x + 0.5f, py, qTL, qTR, qBR, qBL)
       }
+    }
+    val effClampRadius = min(MagicPipelineConstants.HAND_QUAD_PROXIMITY_PX, clampRadiusPx).coerceAtLeast(4f)
+    val quadProx = buildQuadProximityMask(mw, mh, qTL, qTR, qBR, qBL, max(3.0f, effClampRadius * scale))
 
-      // Upsample binary mask directly in pure Kotlin bilinear/nearest to tight ROI bbox
-      val workClampProx =
-        if (clampRadiusPx > effClampRadius + 1f) buildQuadProximityMask(mw, mh, qTL, qTR, qBR, qBL, clampRadiusPx * scale)
-        else quadProx
+    var unifiedWorkMask =
+      buildUnifiedChromaHandMaskPure(
+        argbPixels = pixels,
+        w = mw,
+        h = mh,
+        insideQuad = insideQuad,
+        quadProximityZone = quadProx,
+        segSkinMap = null,
+        landmarkHull = null,
+        landmarkProximityZone = null,
+        cardWidthPx = cardWidthWork,
+        growPx = 0,
+      ) ?: return null
 
-      var workMinX = mw; var workMaxX = -1
-      var workMinY = mh; var workMaxY = -1
-      for (wy in 0 until mh) {
-        val wRow = wy * mw
-        for (wx in 0 until mw) {
-          val wi = wRow + wx
-          if ((unifiedWorkMask[wi].toInt() and 0xFF) >= 128) {
-            if (!insideQuad[wi] && !workClampProx[wi]) unifiedWorkMask[wi] = 0
-            else {
-              if (wx < workMinX) workMinX = wx; if (wx > workMaxX) workMaxX = wx
-              if (wy < workMinY) workMinY = wy; if (wy > workMaxY) workMaxY = wy
-            }
+    if (requireExteriorConnection) {
+      unifiedWorkMask = filterComponentsCrossingExterior(unifiedWorkMask, insideQuad, mw, mh) ?: return null
+    }
+
+    // Upsample binary mask directly in pure Kotlin nearest to tight ROI bbox
+    val workClampProx =
+      if (clampRadiusPx > effClampRadius + 1f) buildQuadProximityMask(mw, mh, qTL, qTR, qBR, qBL, clampRadiusPx * scale)
+      else quadProx
+
+    var workMinX = mw; var workMaxX = -1
+    var workMinY = mh; var workMaxY = -1
+    for (wy in 0 until mh) {
+      val wRow = wy * mw
+      for (wx in 0 until mw) {
+        val wi = wRow + wx
+        if ((unifiedWorkMask[wi].toInt() and 0xFF) >= 128) {
+          if (!insideQuad[wi] && !workClampProx[wi]) unifiedWorkMask[wi] = 0
+          else {
+            if (wx < workMinX) workMinX = wx; if (wx > workMaxX) workMaxX = wx
+            if (wy < workMinY) workMinY = wy; if (wy > workMaxY) workMaxY = wy
           }
         }
       }
-      if (workMaxX < workMinX || workMaxY < workMinY) return null
-
-      val padRoi = 12
-      val invScale = 1f / scale
-      val subX0 = ((workMinX * invScale).roundToInt() - padRoi).coerceIn(0, roiW - 1)
-      val subY0 = ((workMinY * invScale).roundToInt() - padRoi).coerceIn(0, roiH - 1)
-      val subX1 = ((workMaxX * invScale).roundToInt() + padRoi).coerceIn(subX0 + 1, roiW - 1)
-      val subY1 = ((workMaxY * invScale).roundToInt() + padRoi).coerceIn(subY0 + 1, roiH - 1)
-      val subW = subX1 - subX0 + 1
-      val subH = subY1 - subY0 + 1
-
-      val subBin = ByteArray(subW * subH)
-      for (sy in 0 until subH) {
-        val wy = (((subY0 + sy).toFloat() / roiH) * mh).roundToInt().coerceIn(0, mh - 1)
-        val wRow = wy * mw
-        val sRow = sy * subW
-        for (sx in 0 until subW) {
-          val wx = (((subX0 + sx).toFloat() / roiW) * mw).roundToInt().coerceIn(0, mw - 1)
-          if ((unifiedWorkMask[wRow + wx].toInt() and 0xFF) >= 128) subBin[sRow + sx] = 255.toByte()
-        }
-      }
-      val subRoiPixels = IntArray(subW * subH)
-      photo.getPixels(subRoiPixels, 0, subW, cropRect.left + subX0, cropRect.top + subY0, subW, subH)
-      val refinedCollar = refineMaskBoundaryCollarPure(subRoiPixels, subBin, subW, subH)
-      val subFilled = floodFillHolesPure(refinedCollar, subW, subH, maxHolePixels = (roiW * roiH * 0.06f).roundToInt().coerceAtLeast(120))
-      val subFeathered = featherOuterContourOnlyPure(subFilled, subW, subH, min(1.05f, MagicPipelineConstants.HAND_MASK_CONTOUR_FEATHER_PX))
-
-      val alphaMask = ByteArray(roiW * roiH)
-      var hasFg = false
-      for (sy in 0 until subH) {
-        val dstRow = (subY0 + sy) * roiW + subX0
-        val srcRow = sy * subW
-        for (sx in 0 until subW) {
-          val v = subFeathered[srcRow + sx]
-          if ((v.toInt() and 0xFF) > 0) hasFg = true
-          alphaMask[dstRow + sx] = v
-        }
-      }
-      if (!hasFg) return null
-      return HandMaskResult(alphaMask, roiW, roiH, cropRect)
-    } finally {
-      workBitmap.recycle()
     }
+    if (workMaxX < workMinX || workMaxY < workMinY) return null
+
+    val padRoi = 12
+    val invScale = 1f / scale
+    val subX0 = ((workMinX * invScale).roundToInt() - padRoi).coerceIn(0, roiW - 1)
+    val subY0 = ((workMinY * invScale).roundToInt() - padRoi).coerceIn(0, roiH - 1)
+    val subX1 = ((workMaxX * invScale).roundToInt() + padRoi).coerceIn(subX0 + 1, roiW - 1)
+    val subY1 = ((workMaxY * invScale).roundToInt() + padRoi).coerceIn(subY0 + 1, roiH - 1)
+    val subW = subX1 - subX0 + 1
+    val subH = subY1 - subY0 + 1
+
+    val subBin = ByteArray(subW * subH)
+    for (sy in 0 until subH) {
+      val wy = (((subY0 + sy).toFloat() / roiH) * mh).roundToInt().coerceIn(0, mh - 1)
+      val wRow = wy * mw
+      val sRow = sy * subW
+      for (sx in 0 until subW) {
+        val wx = (((subX0 + sx).toFloat() / roiW) * mw).roundToInt().coerceIn(0, mw - 1)
+        if ((unifiedWorkMask[wRow + wx].toInt() and 0xFF) >= 128) subBin[sRow + sx] = 255.toByte()
+      }
+    }
+    val subRoiPixels = IntArray(subW * subH)
+    for (sy in 0 until subH) {
+      System.arraycopy(roiPixels, (subY0 + sy) * roiW + subX0, subRoiPixels, sy * subW, subW)
+    }
+    val refinedCollar = refineMaskBoundaryCollarPure(subRoiPixels, subBin, subW, subH)
+    val subFilled = floodFillHolesPure(refinedCollar, subW, subH, maxHolePixels = (roiW * roiH * 0.06f).roundToInt().coerceAtLeast(120))
+    val subFeathered = featherOuterContourOnlyPure(subFilled, subW, subH, min(1.05f, MagicPipelineConstants.HAND_MASK_CONTOUR_FEATHER_PX))
+
+    val alphaMask = ByteArray(roiW * roiH)
+    var hasFg = false
+    for (sy in 0 until subH) {
+      val dstRow = (subY0 + sy) * roiW + subX0
+      val srcRow = sy * subW
+      for (sx in 0 until subW) {
+        val v = subFeathered[srcRow + sx]
+        if ((v.toInt() and 0xFF) > 0) hasFg = true
+        alphaMask[dstRow + sx] = v
+      }
+    }
+    if (!hasFg) return null
+    return HandMaskResult(alphaMask, roiW, roiH, cropRect)
   }
 
   private fun runMediaPipeSkinSegmenter(

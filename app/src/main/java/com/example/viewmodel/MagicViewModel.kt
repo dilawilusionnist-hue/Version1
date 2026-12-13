@@ -29,15 +29,20 @@ import com.example.magic.BlankCardProcessor
 import com.example.magic.CardAssetLoader
 import com.example.magic.CardAssetValidator
 import com.example.magic.DetectionMode
+import com.example.magic.HapticCueHelper
 import com.example.magic.JokerCardProcessor
+import com.example.magic.MagicPipelineConstants
 import com.example.magic.MediaPipeHandSegmenter
 import com.example.magic.OpenCvInitializer
 import com.example.magic.PipelineVerifier
+import com.example.magic.RealismReport
+import com.example.model.DetectedCardQuad
 import com.example.model.GalleryPhoto
 import com.example.model.PasscodeParser
 import com.example.model.PerformanceCardType
 import com.example.model.PipelineTimings
 import com.example.model.PlayingCard
+import com.example.model.PointF2D
 import com.example.model.ProcessingProgressStage
 import com.example.model.VerifiedCardTarget
 import com.example.ui.screens.CapturedCameraPayload
@@ -87,6 +92,17 @@ sealed interface PerformanceStage {
   data class DetectionFailed(
     val message: String,
     val cardType: PerformanceCardType = PerformanceCardType.WHITE_CARD,
+    val canAdjustCorners: Boolean = false,
+  ) : PerformanceStage
+
+  data class ManualCornerAdjust(
+    val captureBitmap: Bitmap,
+    val initialQuad: DetectedCardQuad,
+    val cardType: PerformanceCardType,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val decodeMs: Long,
+    val reason: String,
   ) : PerformanceStage
 
   data class Armed(
@@ -123,18 +139,24 @@ sealed interface PerformanceStage {
     val photo: GalleryPhoto?,
     val timings: PipelineTimings? = null,
     val cardType: PerformanceCardType = PerformanceCardType.WHITE_CARD,
+    val realismReport: RealismReport? = null,
+    val savedByGate: Boolean = true,
   ) : PerformanceStage
 
   data class AfterUnlockBackground(
     val photo: GalleryPhoto,
     val timings: PipelineTimings? = null,
     val cardType: PerformanceCardType = PerformanceCardType.WHITE_CARD,
+    val realismReport: RealismReport? = null,
+    val savedByGate: Boolean = true,
   ) : PerformanceStage
 
   data class Result(
     val photo: GalleryPhoto,
     val timings: PipelineTimings? = null,
     val cardType: PerformanceCardType = PerformanceCardType.WHITE_CARD,
+    val realismReport: RealismReport? = null,
+    val savedByGate: Boolean = true,
   ) : PerformanceStage
 }
 
@@ -261,6 +283,20 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
       scope = viewModelScope,
       started = SharingStarted.Eagerly,
       initialValue = DetectionMode.CLASSIC,
+    )
+
+  val realismCueEnabled: StateFlow<Boolean> =
+    repository.realismCueEnabled.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = false,
+    )
+
+  val realismMinScore: StateFlow<Int> =
+    repository.realismMinScore.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = 95,
     )
 
   val instagramSettings: StateFlow<InstagramSettings> = instagramTokenStore.settingsFlow
@@ -404,6 +440,14 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setDetectionMode(mode: DetectionMode) {
     viewModelScope.launch { repository.setDetectionMode(mode) }
+  }
+
+  fun setRealismCueEnabled(enabled: Boolean) {
+    viewModelScope.launch { repository.setRealismCueEnabled(enabled) }
+  }
+
+  fun setRealismMinScore(score: Int) {
+    viewModelScope.launch { repository.setRealismMinScore(score) }
   }
 
   fun openGuide(fromOptions: Boolean = false) {
@@ -924,10 +968,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     _destination.value = current.copy(selectedPhotoId = photoId)
   }
 
+  private var lastArmedAdjustState: PerformanceStage.ManualCornerAdjust? = null
+
   fun navigateHome() {
     _pinDigits.value = ""
     _showWrongPinText.value = false
     _statusBanner.value = null
+    lastArmedAdjustState = null
     isProcessingReveal = false
     _destination.value = AppDestination.Home
   }
@@ -953,14 +1000,40 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             }
           val verified = outcome.target
           if (verified == null) {
-            payload.workingBitmap.recycle()
-            val resId =
-              if (outcome.lowEdgeConfidence) R.string.detection_failed_low_edge_confidence
-              else R.string.detection_failed_body
-            val msg = getApplication<Application>().getString(resId)
-            _destination.value =
-              AppDestination.Performance(PerformanceStage.DetectionFailed(msg, cardType = lockedType))
+            val fallbackQuad =
+              (outcome.fallbackQuad ?: payload.previewQuad ?: payload.guideQuad)
+                .takeIf { it.isValidConvexQuad() }
+                ?: payload.guideQuad
+            val reason =
+              when {
+                outcome.lowEdgeConfidence ->
+                  getApplication<Application>().getString(R.string.detection_failed_low_edge_confidence)
+                !outcome.failureReason.isNullOrBlank() -> outcome.failureReason
+                else -> getApplication<Application>().getString(R.string.manual_corners_default_reason)
+              }
+            val adjustStage =
+              PerformanceStage.ManualCornerAdjust(
+                captureBitmap = payload.workingBitmap,
+                initialQuad = fallbackQuad,
+                cardType = lockedType,
+                originalWidth = payload.originalWidth,
+                originalHeight = payload.originalHeight,
+                decodeMs = payload.decodeMs,
+                reason = reason,
+              )
+            lastArmedAdjustState = adjustStage
+            _destination.value = AppDestination.Performance(adjustStage)
           } else {
+            lastArmedAdjustState =
+              PerformanceStage.ManualCornerAdjust(
+                captureBitmap = payload.workingBitmap,
+                initialQuad = verified.quad,
+                cardType = lockedType,
+                originalWidth = payload.originalWidth,
+                originalHeight = payload.originalHeight,
+                decodeMs = payload.decodeMs,
+                reason = getApplication<Application>().getString(R.string.manual_corners_default_reason),
+              )
             repository.savePendingCapture(payload.workingBitmap)
             _destination.value =
               AppDestination.Performance(
@@ -987,15 +1060,38 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             }
           val verified = outcome.target
           if (verified == null) {
-            payload.workingBitmap.recycle()
-            val msg =
+            val fallbackQuad =
+              (outcome.fallbackQuad ?: payload.previewQuad ?: payload.guideQuad)
+                .takeIf { it.isValidConvexQuad() }
+                ?: payload.guideQuad
+            val reason =
               listOfNotNull(outcome.failureReason, outcome.failureTip)
                 .filter { it.isNotBlank() }
-                .joinToString("\n")
-                .ifBlank { "Joker card not detected, retake" }
-            _destination.value =
-              AppDestination.Performance(PerformanceStage.DetectionFailed(msg, cardType = lockedType))
+                .joinToString(" ")
+                .ifBlank { getApplication<Application>().getString(R.string.manual_corners_default_reason) }
+            val adjustStage =
+              PerformanceStage.ManualCornerAdjust(
+                captureBitmap = payload.workingBitmap,
+                initialQuad = fallbackQuad,
+                cardType = lockedType,
+                originalWidth = payload.originalWidth,
+                originalHeight = payload.originalHeight,
+                decodeMs = payload.decodeMs,
+                reason = reason,
+              )
+            lastArmedAdjustState = adjustStage
+            _destination.value = AppDestination.Performance(adjustStage)
           } else {
+            lastArmedAdjustState =
+              PerformanceStage.ManualCornerAdjust(
+                captureBitmap = payload.workingBitmap,
+                initialQuad = verified.quad,
+                cardType = lockedType,
+                originalWidth = payload.originalWidth,
+                originalHeight = payload.originalHeight,
+                decodeMs = payload.decodeMs,
+                reason = getApplication<Application>().getString(R.string.manual_corners_default_reason),
+              )
             repository.savePendingCapture(payload.workingBitmap)
             _destination.value =
               AppDestination.Performance(
@@ -1014,12 +1110,89 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun confirmManualCorners(adjustedQuad: DetectedCardQuad) {
+    val perf = _destination.value as? AppDestination.Performance ?: return
+    val adjust = perf.stage as? PerformanceStage.ManualCornerAdjust ?: return
+    val imgW = adjust.captureBitmap.width.coerceAtLeast(1).toFloat()
+    val imgH = adjust.captureBitmap.height.coerceAtLeast(1).toFloat()
+    val orderedPx =
+      DetectedCardQuad.orderPortraitQuad(
+        listOf(
+          PointF2D(adjustedQuad.topLeft.x * imgW, adjustedQuad.topLeft.y * imgH),
+          PointF2D(adjustedQuad.topRight.x * imgW, adjustedQuad.topRight.y * imgH),
+          PointF2D(adjustedQuad.bottomRight.x * imgW, adjustedQuad.bottomRight.y * imgH),
+          PointF2D(adjustedQuad.bottomLeft.x * imgW, adjustedQuad.bottomLeft.y * imgH),
+        ),
+      )
+    val clamped =
+      DetectedCardQuad(
+        topLeft = PointF2D((orderedPx.topLeft.x / imgW).coerceIn(0.01f, 0.99f), (orderedPx.topLeft.y / imgH).coerceIn(0.01f, 0.99f)),
+        topRight = PointF2D((orderedPx.topRight.x / imgW).coerceIn(0.01f, 0.99f), (orderedPx.topRight.y / imgH).coerceIn(0.01f, 0.99f)),
+        bottomRight = PointF2D((orderedPx.bottomRight.x / imgW).coerceIn(0.01f, 0.99f), (orderedPx.bottomRight.y / imgH).coerceIn(0.01f, 0.99f)),
+        bottomLeft = PointF2D((orderedPx.bottomLeft.x / imgW).coerceIn(0.01f, 0.99f), (orderedPx.bottomLeft.y / imgH).coerceIn(0.01f, 0.99f)),
+      )
+    lastArmedAdjustState = adjust.copy(initialQuad = clamped)
+    viewModelScope.launch {
+      repository.savePendingCapture(adjust.captureBitmap)
+      val verifiedTarget: VerifiedCardTarget =
+        when (adjust.cardType) {
+          PerformanceCardType.WHITE_CARD ->
+            VerifiedCardTarget.WhiteCard(
+              BlankCardProcessor.VerifiedBlankCardTarget(
+                quad = clamped,
+                refinedFromContour = true,
+                detectMs = 1L,
+                edgeConfidence = 1.0f,
+                previewSeedQuad = clamped,
+                realRefQuad = clamped,
+                maskProvenance = "manual_4_corners",
+                reconstructedFromPartialEdges = true,
+              ),
+            )
+          PerformanceCardType.JOKER_CARD ->
+            VerifiedCardTarget.JokerCard(
+              JokerCardProcessor.VerifiedJokerTarget(
+                quad = clamped,
+                homographyRefToImg = DoubleArray(9),
+                inlierCount = MagicPipelineConstants.JOKER_MIN_INLIERS,
+                refinedEdgesCount = 4,
+                detectMs = 1L,
+                previewSeedQuad = clamped,
+                realRefQuad = clamped,
+              ),
+            )
+        }
+      _destination.value =
+        AppDestination.Performance(
+          PerformanceStage.Armed(
+            captureBitmap = adjust.captureBitmap,
+            target = verifiedTarget,
+            cardType = adjust.cardType,
+            originalWidth = adjust.originalWidth,
+            originalHeight = adjust.originalHeight,
+            decodeMs = adjust.decodeMs,
+          ),
+        )
+    }
+  }
+
+  fun openManualAdjustFromFailure() {
+    val saved = lastArmedAdjustState ?: return
+    if (saved.captureBitmap.isRecycled) return
+    _pinDigits.value = ""
+    _showWrongPinText.value = false
+    _statusBanner.value = null
+    isProcessingReveal = false
+    _destination.value = AppDestination.Performance(saved)
+  }
+
   fun retakePhoto() {
     val currentStage = (_destination.value as? AppDestination.Performance)?.stage
     val lockedType =
       when (currentStage) {
         is PerformanceStage.Camera -> currentStage.cardType
         is PerformanceStage.Detecting -> currentStage.cardType
+        is PerformanceStage.ManualCornerAdjust -> currentStage.cardType
         is PerformanceStage.DetectionFailed -> currentStage.cardType
         is PerformanceStage.Armed -> currentStage.cardType
         is PerformanceStage.Blackout -> currentStage.cardType
@@ -1032,6 +1205,7 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
         null -> activePerformanceCardType
       }
     activePerformanceCardType = lockedType
+    lastArmedAdjustState = null
     _pinDigits.value = ""
     _showWrongPinText.value = false
     _statusBanner.value = null
@@ -1130,7 +1304,14 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
                     AppDestination.Performance(PerformanceStage.ProcessingReveal(stage, lockedType))
                 }
               },
+              minimumScore = realismMinScore.value,
             )
+
+          if (realismCueEnabled.value) {
+            commitResult.realismReport?.let { rep ->
+              HapticCueHelper.playRealismCue(getApplication(), rep.verdict)
+            }
+          }
 
           val finalPhoto = commitResult.photo
           if (finalPhoto == null || !commitResult.passedReview) {
@@ -1138,36 +1319,53 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
             val failMsg =
               commitResult.failureReason?.takeIf { it.isNotBlank() }
                 ?: getApplication<Application>().getString(R.string.generation_review_failed)
+            val canAdjust = lastArmedAdjustState?.let { !it.captureBitmap.isRecycled } == true
             _destination.value =
-              AppDestination.Performance(PerformanceStage.DetectionFailed(failMsg, cardType = lockedType))
+              AppDestination.Performance(
+                PerformanceStage.DetectionFailed(
+                  message = failMsg,
+                  cardType = lockedType,
+                  canAdjustCorners = canAdjust,
+                ),
+              )
             isProcessingReveal = false
             return@launch
           }
+          lastArmedAdjustState = null
 
-          if (autoSaveToGallery.value) {
-            launchAutoSaveToGallery(finalPhoto)
-          }
-
-          if (onlineModeEnabled.value || postToFacebookPage.value) {
-            enqueueSocialPublish(
-              photo = finalPhoto,
-              publishInstagram = onlineModeEnabled.value,
-              publishFacebook = postToFacebookPage.value,
-            )
+          if (commitResult.savedToGallery) {
+            if (autoSaveToGallery.value) {
+              launchAutoSaveToGallery(finalPhoto)
+            }
+            if (onlineModeEnabled.value || postToFacebookPage.value) {
+              enqueueSocialPublish(
+                photo = finalPhoto,
+                publishInstagram = onlineModeEnabled.value,
+                publishFacebook = postToFacebookPage.value,
+              )
+            }
           }
 
           _destination.value =
             AppDestination.Performance(
-              PerformanceStage.Unlocking(finalPhoto, commitResult.timings, lockedType),
+              PerformanceStage.Unlocking(
+                photo = finalPhoto,
+                timings = commitResult.timings,
+                cardType = lockedType,
+                realismReport = commitResult.realismReport,
+                savedByGate = commitResult.savedToGallery,
+              ),
             )
           delay(270)
           _pinDigits.value = ""
           _destination.value =
             AppDestination.Performance(
               PerformanceStage.AfterUnlockBackground(
-                finalPhoto,
-                commitResult.timings,
-                lockedType,
+                photo = finalPhoto,
+                timings = commitResult.timings,
+                cardType = lockedType,
+                realismReport = commitResult.realismReport,
+                savedByGate = commitResult.savedToGallery,
               ),
             )
           isProcessingReveal = false
@@ -1181,7 +1379,13 @@ class MagicViewModel(application: Application) : AndroidViewModel(application) {
     val afterStage = perf.stage as? PerformanceStage.AfterUnlockBackground ?: return
     _destination.value =
       AppDestination.Performance(
-        PerformanceStage.Result(afterStage.photo, afterStage.timings, afterStage.cardType),
+        PerformanceStage.Result(
+          photo = afterStage.photo,
+          timings = afterStage.timings,
+          cardType = afterStage.cardType,
+          realismReport = afterStage.realismReport,
+          savedByGate = afterStage.savedByGate,
+        ),
       )
   }
 

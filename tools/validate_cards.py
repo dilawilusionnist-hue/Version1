@@ -64,6 +64,8 @@ class CardValidationRow:
   halo_free_ok: bool
   hand_zero_diff_ok: bool
   perimeter_clean_ok: bool
+  realism_score: int
+  realism_verdict: str
   render_ms: float
   failure_reason: str
 
@@ -1086,6 +1088,19 @@ def render_and_check_card(
     after_z = cv2.resize(out_roi[ty0:ty1, tx0:tx1], (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_NEAREST)
     cv2.imwrite(str(save_debug_dir / f"thumb_before_after_{card_name}"), np.hstack([before_z, after_z]))
 
+  realism_info = compute_realism_report_py(
+    orig_bgr=sample_bgr,
+    gen_bgr=out_photo,
+    quad=quad,
+    card_bgr=card_bgr,
+    mode="blank",
+    sample_ctx=ctx,
+    precomputed_ssim=render_ssim,
+    precomputed_slivers=leftover_slivers_after,
+    edge_smooth_ok=edge_smooth_ok,
+    halo_free_ok=halo_free_ok,
+  )
+
   elapsed_ms = (time.perf_counter() - t0) * 1000.0
   return {
     "rect_thumb": rect_out,
@@ -1096,8 +1111,298 @@ def render_and_check_card(
     "halo_free_ok": halo_free_ok,
     "hand_zero_diff_ok": hand_zero_diff_ok,
     "perimeter_clean_ok": perimeter_clean_ok,
+    "realism_score": realism_info["score"],
+    "realism_verdict": realism_info["verdict"],
+    "realism_checks": realism_info["checks"],
+    "out_photo": out_photo,
     "render_ms": elapsed_ms,
   }
+
+
+def compute_realism_report_py(
+  orig_bgr: np.ndarray,
+  gen_bgr: np.ndarray,
+  quad: np.ndarray,
+  card_bgr: np.ndarray,
+  mode: str = "blank",
+  real_ref_quad: Optional[np.ndarray] = None,
+  sample_ctx: Optional[dict] = None,
+  precomputed_ssim: Optional[float] = None,
+  precomputed_slivers: Optional[int] = None,
+  edge_smooth_ok: bool = True,
+  halo_free_ok: bool = True,
+) -> dict:
+  ctx = sample_ctx if sample_ctx is not None else _prepare_sample_context(orig_bgr, quad)
+  ref_quad = real_ref_quad if real_ref_quad is not None else quad
+  x0, y0, x1, y1 = ctx["x0"], ctx["y0"], ctx["x1"], ctx["y1"]
+  rw, rh = ctx["rw"], ctx["rh"]
+  orig_roi = orig_bgr[y0:y1, x0:x1]
+  gen_roi = gen_bgr[y0:y1, x0:x1]
+  hand_mask = ctx["hand_mask"]
+  hand_eroded = ctx["hand_eroded"]
+  ideal_mask = ctx["card_mask"] > 32
+
+  # Check A: Untouched outside ideal rounded quad dilated by 3px and outside hand mask (full frame)
+  full_diff = np.max(np.abs(gen_bgr.astype(np.int16) - orig_bgr.astype(np.int16)), axis=2)
+  full_hand = np.zeros(orig_bgr.shape[:2], dtype=bool)
+  full_hand[y0:y1, x0:x1] = hand_mask > 32
+  full_dilated_card = np.zeros(orig_bgr.shape[:2], dtype=bool)
+  dil3 = cv2.dilate(ideal_mask.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+  full_dilated_card[y0:y1, x0:x1] = dil3
+  outside_zone = (~full_dilated_card) & (~full_hand)
+  outside_total = max(1, int(np.count_nonzero(outside_zone)))
+  outside_changed = int(np.count_nonzero(full_diff[outside_zone] > 1))
+  outside_pct = 100.0 * outside_changed / float(outside_total)
+  pass_a = outside_pct <= 0.15
+  score_a = int(round(max(0.0, 100.0 - outside_pct * 35.0))) if pass_a else int(round(max(0.0, 62.0 - outside_pct * 18.0)))
+
+  # Check B: One edge (no 2-card area mismatch, no peeking border slivers, no pale inner rect)
+  area_q = float(cv2.contourArea(quad.astype(np.float32)))
+  area_r = max(1.0, float(cv2.contourArea(ref_quad.astype(np.float32))))
+  area_ratio = area_q / area_r
+  area_ok = 0.90 <= area_ratio <= 1.035
+
+  ew, eh = 250, 350
+  h_p_to_e = ctx["h_p_to_e"]
+  rect_orig = cv2.warpPerspective(orig_bgr, h_p_to_e, (ew, eh), flags=cv2.INTER_AREA)
+  rect_gen = cv2.warpPerspective(gen_bgr, h_p_to_e, (ew, eh), flags=cv2.INTER_AREA)
+  rect_ref = cv2.resize(card_bgr, (ew, eh), interpolation=cv2.INTER_AREA)
+  rect_hand = ctx["rect_hand"]
+
+  # Ghost band 8px outside card quad
+  cm_u8 = ideal_mask.astype(np.uint8)
+  band_8 = (cv2.dilate(cm_u8, np.ones((17, 17), np.uint8)) > 0) & (~dil3) & (~(hand_mask > 32))
+  roi_diff = np.max(np.abs(gen_roi.astype(np.int16) - orig_roi.astype(np.int16)), axis=2)
+  ghost_pct = 100.0 * float(np.count_nonzero(roi_diff[band_8] > 14)) / float(max(1, int(np.count_nonzero(band_8))))
+
+  # Margin vs interior delta
+  gen_gray_flat = cv2.cvtColor(rect_gen, cv2.COLOR_BGR2GRAY).astype(np.float32)
+  orig_gray_flat = cv2.cvtColor(rect_orig, cv2.COLOR_BGR2GRAY).astype(np.float32)
+  ref_gray_flat = cv2.cvtColor(rect_ref, cv2.COLOR_BGR2GRAY).astype(np.float32)
+  white_ref = ref_gray_flat > 218.0
+  border_zone = np.zeros((eh, ew), dtype=bool)
+  border_zone[:14, :] = True
+  border_zone[-14:, :] = True
+  border_zone[:, :14] = True
+  border_zone[:, -14:] = True
+  interior_white = (~border_zone) & white_ref & (~rect_hand)
+  margin_white = border_zone & white_ref & (~rect_hand)
+  if np.any(interior_white) and np.any(margin_white):
+    margin_delta = abs(float(np.median(gen_gray_flat[margin_white])) - float(np.median(gen_gray_flat[interior_white])))
+  else:
+    margin_delta = 0.0
+
+  slivers_n = precomputed_slivers if precomputed_slivers is not None else 0
+  pass_b = area_ok and ghost_pct <= 1.2 and margin_delta <= 14.0 and slivers_n <= 4
+  score_b = 100 if pass_b else int(round(max(0.0, 58.0 - ghost_pct * 10.0 - max(0.0, margin_delta - 10.0) * 2.0 - (35.0 if not area_ok else 0.0))))
+
+  # Check C: Outline IoU >= 0.99 & zero notches inside card border
+  pad_x, pad_y = 6, 8
+  ring_diff = np.abs(gen_roi.astype(np.int16) - ctx["roi_bgr"].astype(np.int16)).max(axis=2)
+  # Detect synthetic notches inside the card interior where output matches non-card dark background
+  inner_card = cv2.erode(cm_u8, np.ones((7, 7), np.uint8)) > 0
+  non_hand_inner = inner_card & (~(hand_mask > 24))
+  # Actual active card region where generated card looks different from bg
+  out_gray_roi = cv2.cvtColor(gen_roi, cv2.COLOR_BGR2GRAY)
+  out_bg_med = ctx["out_bg_med"]
+  # Holes inside inner_card that stay near dark background color indicate jagged notches
+  bg_notch_px = 0
+  if out_bg_med < 175.0:
+    gen_matches_orig = ring_diff <= 4
+    bg_like = out_gray_roi < min(out_bg_med + 22.0, ctx["paper_luma"] - 42.0)
+    bg_notch_px = int(np.count_nonzero(non_hand_inner & gen_matches_orig & bg_like))
+  outline_iou = max(0.0, 1.0 - float(bg_notch_px) / float(max(1, int(np.count_nonzero(non_hand_inner)))))
+  if not area_ok:
+    outline_iou = min(outline_iou, min(area_ratio, 1.0 / max(0.01, area_ratio)))
+  pass_c = outline_iou >= 0.99 and bg_notch_px <= 18
+  score_c = 100 if pass_c else int(round(max(0.0, 55.0 - max(0, bg_notch_px - 10) * 0.6)))
+
+  # Check D: Face complete (aligned inner SSIM + corner index / center pip dark ink check)
+  if precomputed_ssim is not None:
+    face_ssim = float(precomputed_ssim)
+  else:
+    pad_ix, pad_iy = 10, 14
+    out_g = gen_gray_flat[pad_iy:-pad_iy, pad_ix:-pad_ix]
+    ref_g = ref_gray_flat[pad_iy:-pad_iy, pad_ix:-pad_ix]
+    hc = rect_hand[pad_iy:-pad_iy, pad_ix:-pad_ix]
+    v = ~hc
+    if np.count_nonzero(v) > 100:
+      om = max(1.0, float(np.mean(out_g[v])))
+      rm = max(1.0, float(np.mean(ref_g[v])))
+      oa = np.clip(out_g * (rm / om), 0, 255)
+      oa[hc] = ref_g[hc]
+      face_ssim = float(ssim_metric(oa, ref_g, data_range=255))
+    else:
+      face_ssim = 0.0
+  # Check that printed ink pixels in ref also darken correspondingly in gen_gray_flat
+  ink_ref_mask = (ref_gray_flat < 140.0) & (~rect_hand)
+  paper_med_gen = float(np.median(gen_gray_flat[interior_white])) if np.any(interior_white) else 200.0
+  missing_ink_ratio = 0.0
+  if np.count_nonzero(ink_ref_mask) >= 40:
+    ink_dark_enough = gen_gray_flat[ink_ref_mask] < (paper_med_gen * 0.88)
+    missing_ink_ratio = 1.0 - float(np.count_nonzero(ink_dark_enough)) / float(np.count_nonzero(ink_ref_mask))
+  pass_d = face_ssim >= RENDER_SSIM_MIN and missing_ink_ratio <= 0.22
+  score_d = int(round(min(100.0, face_ssim * 108.0))) if pass_d else int(round(max(0.0, 48.0 - missing_ink_ratio * 80.0)))
+
+  # Check E: No residue (extra dark/colored blobs where ref card is clean white paper)
+  clean_ref_paper = (ref_gray_flat > 235.0) & (~rect_hand)
+  clean_ref_paper[:12, :] = False
+  clean_ref_paper[-12:, :] = False
+  clean_ref_paper[:, :12] = False
+  clean_ref_paper[:, -12:] = False
+  residue_px = int(np.count_nonzero(clean_ref_paper & (gen_gray_flat < (paper_med_gen - 48.0))))
+  residue_ratio = float(residue_px) / float(max(1, int(np.count_nonzero(clean_ref_paper))))
+  pass_e = residue_ratio <= 0.025
+  score_e = 100 if pass_e else int(round(max(0.0, 58.0 - residue_ratio * 600.0)))
+
+  # Check F: Color & light (Lab deltaE of white paper between gen margin and orig blank paper)
+  gen_lab_flat = cv2.cvtColor(rect_gen, cv2.COLOR_BGR2LAB).astype(np.float32)
+  orig_lab_flat = cv2.cvtColor(rect_orig, cv2.COLOR_BGR2LAB).astype(np.float32)
+  if np.any(interior_white):
+    m_gen = np.median(gen_lab_flat[interior_white], axis=0)
+    m_orig = ctx["paper_lab"] if mode == "blank" else np.median(orig_lab_flat[margin_white], axis=0) if np.any(margin_white) else ctx["paper_lab"]
+    delta_e = float(np.linalg.norm((m_gen - m_orig) * np.array([100.0 / 255.0, 1.0, 1.0])))
+  else:
+    delta_e = 0.0
+  pass_f = delta_e <= 12.0
+  score_f = int(round(max(0.0, min(100.0, 102.0 - delta_e * 0.9)))) if pass_f else int(round(max(0.0, 55.0 - delta_e * 1.4)))
+
+  # Check G: Sharpness match
+  lap_g = float(np.var(cv2.Laplacian(gen_gray_flat, cv2.CV_32F)))
+  lap_o = max(1.0, float(np.var(cv2.Laplacian(orig_gray_flat, cv2.CV_32F))))
+  sharp_ratio = min(2.0, lap_g / lap_o)
+  pass_g = 0.25 <= sharp_ratio <= 2.2
+  score_g = 98 if pass_g else 72
+
+  # Check H: Grain match
+  gen_hp = gen_gray_flat - cv2.GaussianBlur(gen_gray_flat, (5, 5), 1.0)
+  orig_hp = orig_gray_flat - cv2.GaussianBlur(orig_gray_flat, (5, 5), 1.0)
+  if np.any(interior_white):
+    std_g = float(np.std(gen_hp[interior_white]))
+    std_o = max(0.4, float(np.std(orig_hp[margin_white]))) if np.any(margin_white) else 1.2
+    grain_ratio = std_g / std_o
+  else:
+    grain_ratio = 1.0
+  pass_h = 0.25 <= grain_ratio <= 3.5
+  score_h = 98 if pass_h else 76
+
+  # Check I: Finger integrity (max abs diff == 0 inside eroded hand mask)
+  if np.any(hand_eroded):
+    hand_max_diff = int(np.max(np.abs(gen_roi[hand_eroded].astype(np.int16) - orig_roi[hand_eroded].astype(np.int16))))
+    hand_changed_px = int(np.count_nonzero(np.max(np.abs(gen_roi[hand_eroded].astype(np.int16) - orig_roi[hand_eroded].astype(np.int16)), axis=1) > 0))
+  else:
+    hand_max_diff = 0
+    hand_changed_px = 0
+  pass_i = hand_max_diff == 0
+  score_i = 100 if pass_i else int(round(max(0.0, 42.0 - hand_max_diff * 0.5 - hand_changed_px * 0.2)))
+
+  # Check J: Artifacts (halo_free + smooth edge)
+  pass_j = bool(halo_free_ok) and bool(edge_smooth_ok)
+  score_j = 100 if pass_j else 74
+
+  checks = [
+    ("A", "Untouched Outside", 22, True, pass_a, score_a, f"{outside_pct:.3f}%"),
+    ("B", "One Edge", 12, True, pass_b, score_b, f"delta={margin_delta:.1f}, ghost={ghost_pct:.2f}%"),
+    ("C", "Outline", 10, True, pass_c, score_c, f"IoU={outline_iou:.4f}, notch={bg_notch_px}"),
+    ("D", "Face Complete", 10, True, pass_d, score_d, f"SSIM={face_ssim:.4f}"),
+    ("E", "No Residue", 10, True, pass_e, score_e, f"res={residue_ratio:.4f}"),
+    ("F", "Color & Light", 10, True, pass_f, score_f, f"dE={delta_e:.1f}"),
+    ("G", "Sharpness", 6, False, pass_g, score_g, f"ratio={sharp_ratio:.2f}"),
+    ("H", "Grain", 8, False, pass_h, score_h, f"ratio={grain_ratio:.2f}"),
+    ("I", "Fingers", 8, True, pass_i, score_i, f"maxDiff={hand_max_diff}"),
+    ("J", "Artifacts", 4, False, pass_j, score_j, "clean" if pass_j else "halo/edge"),
+  ]
+  total_w = sum(c[2] for c in checks)
+  raw_score = sum(c[5] * c[2] for c in checks) / float(total_w)
+  failed_critical_scores = [c[5] for c in checks if c[3] and not c[4]]
+  failed_count = sum(1 for c in checks if not c[4])
+  final_score = int(round(raw_score))
+  if failed_critical_scores and min(failed_critical_scores) < 65:
+    final_score = min(final_score, 79)
+  elif failed_count >= 2 and final_score >= 85:
+    final_score = min(final_score, 84)
+  final_score = max(0, min(100, final_score))
+  verdict = "GREEN" if final_score >= 95 else ("ORANGE" if final_score >= 85 else "RED")
+  return {"score": final_score, "verdict": verdict, "checks": checks}
+
+
+def run_known_bad_realism_regression(
+  sample_bgr: np.ndarray,
+  quad: np.ndarray,
+  card_bgr: np.ndarray,
+  sample_ctx: dict,
+) -> List[Tuple[str, int, str, bool]]:
+  """Verifies all 5 known-bad synthetic defects ALWAYS score RED (< 85)."""
+  clean = render_and_check_card(sample_bgr, quad, card_bgr, "AS.png", sample_ctx=sample_ctx)
+  clean_photo = clean["out_photo"]
+  x0, y0, x1, y1 = sample_ctx["x0"], sample_ctx["y0"], sample_ctx["x1"], sample_ctx["y1"]
+  rw, rh = sample_ctx["rw"], sample_ctx["rh"]
+  cm = sample_ctx["card_mask"] > 128
+  hm = sample_ctx["hand_mask"] > 32
+  results: List[Tuple[str, int, str, bool]] = []
+
+  # 1. Ragged outline & background notches inside card
+  bad1 = clean_photo.copy()
+  roi1 = bad1[y0:y1, x0:x1]
+  ys, xs = np.where(cm & (~hm))
+  if len(ys) > 0:
+    cy, cx = int(np.min(ys)) + 16, int(np.min(xs)) + 20
+    roi1[cy : min(rh, cy + 36), cx : min(rw, cx + 44)] = sample_bgr[y0:y1, x0:x1][cy : min(rh, cy + 36), cx : min(rw, cx + 44)]
+    roi1[cy : min(rh, cy + 36), cx : min(rw, cx + 44)] = np.minimum(roi1[cy : min(rh, cy + 36), cx : min(rw, cx + 44)], 75)
+  rep1 = compute_realism_report_py(sample_bgr, bad1, quad, card_bgr, sample_ctx=sample_ctx)
+  results.append(("1_ragged_outline", rep1["score"], rep1["verdict"], rep1["score"] < 85))
+
+  # 2. Shifted / oversized two-cards ghost halo
+  bad2 = clean_photo.copy()
+  bad2_roi = bad2[y0:y1, x0:x1]
+  outer_ring = (cv2.dilate(cm.astype(np.uint8), np.ones((25, 25), np.uint8)) > 0) & (~cm) & (~hm)
+  bad2_roi[outer_ring] = (238, 240, 244)
+  rep2 = compute_realism_report_py(sample_bgr, bad2, quad, card_bgr, sample_ctx=sample_ctx)
+  results.append(("2_two_cards_ghost", rep2["score"], rep2["verdict"], rep2["score"] < 85))
+
+  # 3. Cut pips / missing top-left & center card face
+  bad3 = clean_photo.copy()
+  paper_bgr = np.clip(sample_ctx["paper_bgr"], 120, 255).astype(np.uint8)
+  blank_face = np.full_like(card_bgr, paper_bgr)
+  h_roi_to_card = np.linalg.inv(sample_ctx["h_w_to_roi"])
+  h_p_to_c = sample_ctx["h_p_to_e"]
+  ew, eh = 250, 350
+  rect_gen = cv2.warpPerspective(clean_photo, h_p_to_c, (ew, eh), flags=cv2.INTER_LINEAR)
+  rect_gen[14:eh - 14, 14:ew - 14] = paper_bgr
+  h_e_to_p = np.linalg.inv(h_p_to_c)
+  bad3_warp = cv2.warpPerspective(rect_gen, h_e_to_p, (sample_bgr.shape[1], sample_bgr.shape[0]), flags=cv2.INTER_LINEAR)
+  full_cm = np.zeros(sample_bgr.shape[:2], dtype=bool)
+  full_hm = np.zeros(sample_bgr.shape[:2], dtype=bool)
+  full_cm[y0:y1, x0:x1] = cm
+  full_hm[y0:y1, x0:x1] = hm
+  bad3[full_cm & (~full_hm)] = bad3_warp[full_cm & (~full_hm)]
+  rep3 = compute_realism_report_py(sample_bgr, bad3, quad, card_bgr, sample_ctx=sample_ctx)
+  results.append(("3_cut_pips_missing_face", rep3["score"], rep3["verdict"], rep3["score"] < 85))
+
+  # 4. Finger overlap pixels damaged inside eroded hand core
+  bad4 = clean_photo.copy()
+  hand_e = sample_ctx["hand_eroded"]
+  if np.any(hand_e):
+    bad4[y0:y1, x0:x1][hand_e] = (240, 240, 240)
+  else:
+    bad4[y0 : min(bad4.shape[0], y0 + 25), x0 : min(bad4.shape[1], x0 + 25)] = 255
+  rep4 = compute_realism_report_py(sample_bgr, bad4, quad, card_bgr, sample_ctx=sample_ctx)
+  results.append(("4_finger_damaged", rep4["score"], rep4["verdict"], rep4["score"] < 85))
+
+  # 5. Bluer/whiter color mismatch & outside bleed
+  bad5 = clean_photo.copy()
+  bad5_roi = bad5[y0:y1, x0:x1].astype(np.float32)
+  m_paint = cm & (~hm)
+  bad5_roi[m_paint, 0] = 252.0  # bright blue
+  bad5_roi[m_paint, 1] = 242.0
+  bad5_roi[m_paint, 2] = 228.0
+  outside_bleed = (~cm) & (~hm)
+  bad5_roi[outside_bleed] = np.clip(bad5_roi[outside_bleed] + 38.0, 0, 255)
+  bad5[y0:y1, x0:x1] = bad5_roi.astype(np.uint8)
+  rep5 = compute_realism_report_py(sample_bgr, bad5, quad, card_bgr, sample_ctx=sample_ctx)
+  results.append(("5_blue_white_mismatch", rep5["score"], rep5["verdict"], rep5["score"] < 85))
+
+  return results
 
 
 def build_contact_sheet(rows: List[CardValidationRow], thumbs: Dict[str, np.ndarray], out_path: Path) -> None:
@@ -1162,6 +1467,7 @@ def validate_single_card(
   card_bgr, a_info = check_and_optionally_fix_asset(card_path, allow_fix=allow_fix)
 
   min_ssim = 1.0
+  min_realism = 100
   all_edge = True
   all_halo = True
   all_hand = True
@@ -1184,6 +1490,7 @@ def validate_single_card(
     if s_idx == 0:
       primary_thumb = r_info["rect_thumb"]
     min_ssim = min(min_ssim, r_info["render_ssim"])
+    min_realism = min(min_realism, int(r_info["realism_score"]))
     all_edge = all_edge and r_info["edge_smooth_ok"]
     all_halo = all_halo and r_info["halo_free_ok"]
     all_hand = all_hand and r_info["hand_zero_diff_ok"]
@@ -1191,7 +1498,8 @@ def validate_single_card(
     max_ms = max(max_ms, r_info["render_ms"])
 
   is_joker = card_name == JOKER_CARD
-  render_ok = (min_ssim >= RENDER_SSIM_MIN) and all_edge and all_halo and all_hand and all_perim
+  realism_verdict = "GREEN" if min_realism >= 95 else ("ORANGE" if min_realism >= 85 else "RED")
+  render_ok = (min_ssim >= RENDER_SSIM_MIN) and all_edge and all_halo and all_hand and all_perim and (min_realism >= 95)
   reasons = []
   if not a_info["asset_ok"]:
     if a_info["width"] < MIN_WIDTH or a_info["height"] < MIN_HEIGHT:
@@ -1214,6 +1522,8 @@ def validate_single_card(
     reasons.append("hand mask diff != 0")
   if not all_perim:
     reasons.append("perimeter sliver (>6px border)")
+  if min_realism < 95:
+    reasons.append(f"realism {min_realism} ({realism_verdict}) < 95")
 
   passed = a_info["asset_ok"] and render_ok
   row = CardValidationRow(
@@ -1234,6 +1544,8 @@ def validate_single_card(
     halo_free_ok=all_halo,
     hand_zero_diff_ok=all_hand,
     perimeter_clean_ok=all_perim,
+    realism_score=min_realism,
+    realism_verdict=realism_verdict,
     render_ms=round(max_ms, 1),
     failure_reason="; ".join(reasons) if reasons else "OK",
   )
@@ -1347,12 +1659,23 @@ def main() -> int:
       log_first_sample_diag=False,
     )
 
+  as_bgr = cv2.imread(str(cards_dir / "AS.png"), cv2.IMREAD_COLOR)
+  known_bad_results = (
+    run_known_bad_realism_regression(samples[0][1], samples[0][2], as_bgr, samples[0][3])
+    if as_bgr is not None and samples
+    else []
+  )
+  known_bad_all_red = bool(known_bad_results) and all(item[3] for item in known_bad_results)
+
   passed_count = sum(1 for r in rows if r.passed)
   report_obj = {
     "total": len(rows),
     "passed": passed_count,
     "failed": len(rows) - passed_count,
     "samples": [s[0] for s in samples],
+    "known_bad_defects": [
+      {"name": n, "score": sc, "verdict": vd, "is_red": ok} for (n, sc, vd, ok) in known_bad_results
+    ],
     "joker": asdict(joker_row) if joker_row is not None else None,
     "cards": [asdict(r) for r in rows],
   }
@@ -1380,40 +1703,52 @@ def main() -> int:
         and ba_res["halo_free_ok"]
         and ba_res["hand_zero_diff_ok"]
         and ba_res["perimeter_clean_ok"]
+        and ba_res["realism_score"] >= 95
       )
       before_after_pairs.append(
         (f"{Path(s_name).stem}->{c_name.replace('.png', '')}", ba_res["roi_before"], ba_res["roi_after"], ok_ba, ba_res["render_ssim"])
       )
   build_before_after_contact_sheet(before_after_pairs, out_dir / "before_after_contact_sheet.png")
 
-  print(f"\n{'Card':<8} | {'Status':<6} | {'IdxRot':>6} | {'SSIM':>6} | {'Sym':>6} | {'Reason'}")
-  print("-" * 68)
+  print(f"\n{'Card':<8} | {'Status':<6} | {'Realism':<11} | {'IdxRot':>6} | {'SSIM':>6} | {'Sym':>6} | {'Reason'}")
+  print("-" * 82)
   md_lines = [
     f"### 52-Card Validation Report: **{passed_count}/{len(rows)} PASSED**\n",
-    "| Card | Status | IdxRot | Render SSIM | Sym | Reason |",
-    "| :--- | :---: | :---: | :---: | :---: | :--- |",
+    "| Card | Status | Realism | IdxRot | Render SSIM | Sym | Reason |",
+    "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
   ]
   for r in rows:
     st = "PASS" if r.passed else "FAIL"
-    print(f"{r.card:<8} | {st:<6} | {r.index_rot_ssim:6.4f} | {r.render_ssim:6.4f} | {r.sym_score:6.4f} | {r.failure_reason}")
+    real_lbl = f"{r.realism_score} {r.realism_verdict}"
+    print(f"{r.card:<8} | {st:<6} | {real_lbl:<11} | {r.index_rot_ssim:6.4f} | {r.render_ssim:6.4f} | {r.sym_score:6.4f} | {r.failure_reason}")
     md_lines.append(
-      f"| `{r.card}` | **{st}** | {r.index_rot_ssim:.4f} | {r.render_ssim:.4f} | {r.sym_score:.4f} | {r.failure_reason} |"
+      f"| `{r.card}` | **{st}** | {real_lbl} | {r.index_rot_ssim:.4f} | {r.render_ssim:.4f} | {r.sym_score:.4f} | {r.failure_reason} |"
     )
+
+  print("\nKnown-Bad Defect Realism Guard (must all be RED < 85):")
+  md_lines.append("\n#### Known-Bad Defect Realism Guard (all must score RED < 85)")
+  for (d_name, d_score, d_verdict, d_ok) in known_bad_results:
+    flag = "PASS (RED)" if d_ok else "FAIL (NOT RED)"
+    print(f"  - {d_name}: score={d_score} ({d_verdict}) -> {flag}")
+    md_lines.append(f"- `{d_name}`: `{d_score}` ({d_verdict}) -> **{flag}**")
 
   if joker_row is not None:
     jst = "PASS" if joker_row.passed else "FAIL"
-    print(f"\nAncillary JOKER.png (excluded from 52-card suite): {jst} (SSIM={joker_row.render_ssim:.4f}, {joker_row.failure_reason})")
+    print(
+      f"\nAncillary JOKER.png (excluded from 52-card suite): {jst} "
+      f"(Realism={joker_row.realism_score} {joker_row.realism_verdict}, SSIM={joker_row.render_ssim:.4f}, {joker_row.failure_reason})"
+    )
     md_lines.append("")
     md_lines.append(
       f"> Ancillary `JOKER.png` (validated separately outside the 52-card suite): **{jst}** — "
-      f"Render SSIM `{joker_row.render_ssim:.4f}` (`{joker_row.failure_reason}`)"
+      f"Realism `{joker_row.realism_score} {joker_row.realism_verdict}`, Render SSIM `{joker_row.render_ssim:.4f}` (`{joker_row.failure_reason}`)"
     )
 
   if args.summary_file:
     Path(args.summary_file).write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-  print(f"\nSummary: {passed_count}/{len(rows)} passed. Outputs in {out_dir}")
-  return 0 if passed_count == len(rows) else 2
+  print(f"\nSummary: {passed_count}/{len(rows)} passed; knownBadAllRed={known_bad_all_red}. Outputs in {out_dir}")
+  return 0 if (passed_count == len(rows) and known_bad_all_red) else 2
 
 
 if __name__ == "__main__":

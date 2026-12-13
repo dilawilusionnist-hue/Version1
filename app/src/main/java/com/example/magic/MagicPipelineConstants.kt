@@ -82,12 +82,12 @@ object MagicPipelineConstants {
   const val HAND_LANDMARK_RADIUS_PX = 15f
   const val HAND_QUAD_PROXIMITY_PX = 15f
   const val HAND_CLOSE_CARD_WIDTH_FRAC = 0.02f
-  const val HAND_MASK_CONTOUR_FEATHER_PX = 1.25f
+  const val HAND_MASK_CONTOUR_FEATHER_PX = 0.85f
   const val HAND_BOUNDARY_COLLAR_RADIUS_PX = 5
   const val OCCLUDER_LAB_DIST_THRESHOLD = 21.0
   const val HAND_PAPER_CHROMA_DIFF_MIN = 11.5
   const val OCCLUDER_GROW_PX = 2
-  const val HAND_MASK_FEATHER_SIGMA = 1.25
+  const val HAND_MASK_FEATHER_SIGMA = 0.85
   const val PERIMETER_LEFTOVER_RING_PX = 6
 
   // Finger shadow & card depth realism
@@ -162,7 +162,7 @@ object MagicPipelineConstants {
   const val JOKER_LEAK_DILATE_PX = 4
 
   // Shared unified pipeline speed, geometry, hand-clamp, review & debug-pack thresholds
-  const val UNIFIED_MAX_WORK_W = 600
+  const val UNIFIED_MAX_WORK_W = 760
   const val UNIFIED_QUAD_EXPAND_MAX_PX = 1.5f
   const val UNIFIED_HAND_QUAD_RADIUS_PX = 40f
   const val UNIFIED_CARD_MASK_INSET_PX = 0.0f
