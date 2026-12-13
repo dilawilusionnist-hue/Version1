@@ -96,7 +96,8 @@ internal object RealismFlatChecks {
 
   /**
    * Computes normalized inner-face SSIM on rectified 250x350 grid against the aligned card asset,
-   * plus ink completeness across unoccluded top-left index, bottom-right index, and center pips.
+   * plus rank-aware completeness: corner indices + pips for A..10, and corner indices +
+   * central court-artwork SSIM & tonal completeness for J/Q/K.
    */
   fun evaluateCheckD(
     genFlatPx: IntArray,
@@ -104,6 +105,7 @@ internal object RealismFlatChecks {
     assetFlatBgr: ByteArray?,
     assetW: Int,
     assetH: Int,
+    chosenCard: PlayingCard? = null,
   ): Pair<RealismCheckItem, Double> {
     if (assetFlatBgr == null || assetW <= 0 || assetH <= 0) {
       return RealismCheckItem(
@@ -118,6 +120,8 @@ internal object RealismFlatChecks {
     val genGray = DoubleArray(FLAT_W * FLAT_H)
     val refGray = DoubleArray(FLAT_W * FLAT_H)
     val refRed = BooleanArray(FLAT_W * FLAT_H)
+    val refSpread = IntArray(FLAT_W * FLAT_H)
+    val genSpread = IntArray(FLAT_W * FLAT_H)
     var genSum = 0.0; var refSum = 0.0; var validN = 0
 
     val x0 = 10; val x1 = FLAT_W - 10
@@ -137,11 +141,13 @@ internal object RealismFlatChecks {
         val rL = 0.299 * ar + 0.587 * ag + 0.114 * ab
         refGray[idx] = rL
         refRed[idx] = (ar - ag) >= 40
+        refSpread[idx] = max(ar, max(ag, ab)) - min(ar, min(ag, ab))
 
         val c = genFlatPx[idx]
         val gr = (c ushr 16) and 0xFF; val gg = (c ushr 8) and 0xFF; val gb = c and 0xFF
         val gL = 0.299 * gr + 0.587 * gg + 0.114 * gb
         genGray[idx] = gL
+        genSpread[idx] = max(gr, max(gg, gb)) - min(gr, min(gg, gb))
         if (x in x0 until x1 && y in y0 until y1 && !handFlat[idx]) {
           genSum += gL; refSum += rL; validN++
         }
@@ -165,13 +171,26 @@ internal object RealismFlatChecks {
     }
     val genPaperMed = if (paperVals.size >= 24) paperVals.sorted()[paperVals.size / 2] else 200.0
 
-    // Measure unoccluded ink recall in top-left index, bottom-right index, center pips
+    val rank = chosenCard?.rank
+    val isCourt = rank == com.example.model.Rank.JACK ||
+      rank == com.example.model.Rank.QUEEN ||
+      rank == com.example.model.Rank.KING
+
+    // Measure unoccluded ink recall in TL/BR corner indices (and center pips only for A..10)
     data class ZoneRec(val label: String, val rx0: Int, val ry0: Int, val rx1: Int, val ry1: Int)
-    val zones = listOf(
-      ZoneRec("TL index", 8, 10, 56, 94),
-      ZoneRec("BR index", FLAT_W - 56, FLAT_H - 94, FLAT_W - 8, FLAT_H - 10),
-      ZoneRec("pips/face", 52, 72, FLAT_W - 52, FLAT_H - 72),
-    )
+    val zones =
+      if (isCourt) {
+        listOf(
+          ZoneRec("TL index", 8, 10, 56, 94),
+          ZoneRec("BR index", FLAT_W - 56, FLAT_H - 94, FLAT_W - 8, FLAT_H - 10),
+        )
+      } else {
+        listOf(
+          ZoneRec("TL index", 8, 10, 56, 94),
+          ZoneRec("BR index", FLAT_W - 56, FLAT_H - 94, FLAT_W - 8, FLAT_H - 10),
+          ZoneRec("pips/face", 52, 72, FLAT_W - 52, FLAT_H - 72),
+        )
+      }
 
     var minZoneRecall = 1.0
     var worstZoneName = ""
@@ -213,10 +232,54 @@ internal object RealismFlatChecks {
       }
     }
 
-    val overallRecall = if (totalExpectedInk >= 30) totalFoundInk.toDouble() / totalExpectedInk else 1.0
-    val passed = ssim >= 0.76 && minZoneRecall >= 0.58 && overallRecall >= 0.65
+    var centralSsim = 1.0
+    var centralArtRecall = 1.0
+    if (isCourt) {
+      val cx0 = 38; val cy0 = 48; val cx1 = FLAT_W - 38; val cy1 = FLAT_H - 48
+      centralSsim = computeWindowSsim(normGen, refGray, FLAT_W, FLAT_H, cx0, cy0, cx1, cy1)
+      var artExp = 0
+      var artFound = 0
+      for (y in cy0 until cy1) {
+        val row = y * FLAT_W
+        for (x in cx0 until cx1) {
+          val idx = row + x
+          if (handFlat[idx]) continue
+          if (refGray[idx] < 185.0 || refSpread[idx] >= 45) {
+            artExp++
+            if (genGray[idx] < genPaperMed * 0.90 || genSpread[idx] >= 20) artFound++
+          }
+        }
+      }
+      if (artExp >= 60) {
+        centralArtRecall = artFound.toDouble() / artExp.toDouble()
+      }
+    }
 
-    val ssimScore = ((ssim - 0.50) / 0.42 * 100.0).coerceIn(0.0, 100.0)
+    val minFaceSsim =
+      when (rank) {
+        com.example.model.Rank.QUEEN -> 0.73
+        com.example.model.Rank.JACK, com.example.model.Rank.KING -> 0.72
+        else -> 0.76
+      }
+    val minCentralSsim =
+      when (rank) {
+        com.example.model.Rank.QUEEN -> 0.67
+        com.example.model.Rank.JACK, com.example.model.Rank.KING -> 0.66
+        else -> 0.0
+      }
+
+    val overallRecall =
+      if (isCourt) centralArtRecall
+      else if (totalExpectedInk >= 30) totalFoundInk.toDouble() / totalExpectedInk
+      else 1.0
+
+    val passed =
+      ssim >= minFaceSsim &&
+        (!isCourt || centralSsim >= minCentralSsim) &&
+        minZoneRecall >= 0.58 &&
+        overallRecall >= 0.65
+
+    val ssimScore = ((ssim - 0.48) / 0.42 * 100.0).coerceIn(0.0, 100.0)
     val recallScore = (min(minZoneRecall, overallRecall) / 0.85 * 100.0).coerceIn(0.0, 100.0)
     val score =
       if (passed) max(90, (0.55 * ssimScore + 0.45 * recallScore).roundToInt().coerceIn(88, 100))
@@ -225,8 +288,12 @@ internal object RealismFlatChecks {
     val reason =
       when {
         minZoneRecall < 0.58 -> "Cut or missing $worstZoneName (${(minZoneRecall * 100).roundToInt()}%)"
-        ssim < 0.76 -> "Face SSIM too low (${"%.2f".format(ssim)})"
-        overallRecall < 0.65 -> "Missing printed pips/artwork (${(overallRecall * 100).roundToInt()}%)"
+        isCourt && centralSsim < minCentralSsim -> "Court artwork SSIM too low (${"%.2f".format(centralSsim)})"
+        ssim < minFaceSsim -> "Face SSIM too low (${"%.2f".format(ssim)})"
+        overallRecall < 0.65 ->
+          if (isCourt) "Missing court artwork details (${(overallRecall * 100).roundToInt()}%)"
+          else "Missing printed pips/artwork (${(overallRecall * 100).roundToInt()}%)"
+        isCourt -> "SSIM ${"%.2f".format(ssim)} · court ${"%.2f".format(centralSsim)}, indices complete"
         else -> "SSIM ${"%.2f".format(ssim)}, indices & pips complete"
       }
 
@@ -234,7 +301,9 @@ internal object RealismFlatChecks {
       id = RealismCheckId.FACE_COMPLETE,
       passed = passed,
       score = score,
-      metricText = "SSIM ${"%.2f".format(ssim)} · ink ${(minZoneRecall * 100).roundToInt()}%",
+      metricText =
+        if (isCourt) "SSIM ${"%.2f".format(ssim)} · art ${"%.2f".format(centralSsim)}"
+        else "SSIM ${"%.2f".format(ssim)} · ink ${(minZoneRecall * 100).roundToInt()}%",
       reason = reason,
     ) to ssim
   }

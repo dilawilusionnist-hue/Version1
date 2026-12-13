@@ -450,6 +450,126 @@ class RealismCheckCalibrationTest {
   }
 
   @Test
+  fun `rank-aware court card completeness and finger boundary-only defects behave strictly`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val (origBmp, quad) = createSyntheticHandCardPhoto()
+    val roi = BlankCardProcessor.computeRoiBounds(origBmp.width, origBmp.height, quad)
+
+    try {
+      val queen = PlayingCard(Suit.SPADES, Rank.QUEEN)
+      val cleanOut =
+        UnifiedCardPipeline.render(
+          context = context,
+          source = origBmp,
+          quad = quad,
+          realRefQuad = quad,
+          chosenCard = queen,
+          mode = CardRenderMode.BLANK,
+          recordDebugPack = false,
+        )
+      val cleanGen = cleanOut.resultBitmap ?: cleanOut.candidateBitmapForDebug
+      assertNotNull("Expected clean Queen render", cleanGen)
+      val cleanRep = cleanOut.realismReport!!
+      assertTrue("Queen baseline must pass GREEN >= 95 (was ${cleanRep.score}: ${cleanRep.failureSummary})", cleanRep.score >= 95)
+      assertTrue("Queen Check D must pass", cleanRep.checks.first { it.id == RealismCheckId.FACE_COMPLETE }.passed)
+
+      val w = origBmp.width
+      val h = origBmp.height
+      val cardL = (quad.topLeft.x * w).roundToInt()
+      val cardT = (quad.topLeft.y * h).roundToInt()
+      val cardR = (quad.bottomRight.x * w).roundToInt()
+      val cardB = (quad.bottomRight.y * h).roundToInt()
+
+      val handMaskRoi = ByteArray(roi.width() * roi.height())
+      val thumbCx = w * 0.52f
+      val thumbCy = cardB + 8f
+      val thumbRx = w * 0.085f
+      val thumbRy = h * 0.145f
+      for (ry in 0 until roi.height()) {
+        val y = roi.top + ry
+        for (rx in 0 until roi.width()) {
+          val x = roi.left + rx
+          val dx = (x - thumbCx) / thumbRx
+          val dy = (y - thumbCy) / thumbRy
+          if (dx * dx + dy * dy <= 1.0f && y >= cardB - (h * 0.09f)) {
+            handMaskRoi[ry * roi.width() + rx] = 255.toByte()
+          }
+        }
+      }
+
+      // Erase ONLY central court portrait frame while keeping top-left & bottom-right corner indices intact
+      val badCourt = cleanGen!!.copy(Bitmap.Config.ARGB_8888, true)
+      val cw = cardR - cardL
+      val ch = cardB - cardT
+      for (y in (cardT + (ch * 0.16f).roundToInt()) until (cardB - (ch * 0.16f).roundToInt())) {
+        for (x in (cardL + (cw * 0.17f).roundToInt()) until (cardR - (cw * 0.17f).roundToInt())) {
+          val rx = x - roi.left
+          val ry = y - roi.top
+          val inHand = rx in 0 until roi.width() && ry in 0 until roi.height() && (handMaskRoi[ry * roi.width() + rx].toInt() and 0xFF) > 0
+          if (!inHand) {
+            badCourt.setPixel(x, y, Color.rgb(228, 224, 218))
+          }
+        }
+      }
+      val repCourt =
+        RealismEvaluator.evaluateFullRes(
+          context = context,
+          original = origBmp,
+          generated = badCourt,
+          quad = quad,
+          chosenCard = queen,
+          mode = CardRenderMode.BLANK,
+          roiRect = roi,
+          handMaskRoi = handMaskRoi,
+        )
+      assertFalse("Court card with missing central artwork must fail Check D", repCourt.checks.first { it.id == RealismCheckId.FACE_COMPLETE }.passed)
+      assertTrue("Court card with missing central artwork must score RED < 85 (was ${repCourt.score})", repCourt.score < 85 && repCourt.verdict == RealismVerdict.RED)
+      badCourt.recycle()
+
+      // Boundary-only finger halo defect: eroded finger core has 0 diff, while 2px outer collar has bright halo
+      val badHalo = cleanGen.copy(Bitmap.Config.ARGB_8888, true)
+      for (ry in 2 until roi.height() - 2) {
+        val y = roi.top + ry
+        if (y >= cardB - 2) continue
+        for (rx in 2 until roi.width() - 2) {
+          val x = roi.left + rx
+          if ((handMaskRoi[ry * roi.width() + rx].toInt() and 0xFF) == 0) {
+            var distSq = 99
+            for (dy in -2..2) for (dx in -2..2) {
+              if ((handMaskRoi[(ry + dy) * roi.width() + (rx + dx)].toInt() and 0xFF) >= 200) {
+                val d = dx * dx + dy * dy
+                if (d < distSq) distSq = d
+              }
+            }
+            if (distSq in 1..4) {
+              badHalo.setPixel(x, y, Color.rgb(255, 255, 255))
+            }
+          }
+        }
+      }
+      val repHalo =
+        RealismEvaluator.evaluateFullRes(
+          context = context,
+          original = origBmp,
+          generated = badHalo,
+          quad = quad,
+          chosenCard = queen,
+          mode = CardRenderMode.BLANK,
+          roiRect = roi,
+          handMaskRoi = handMaskRoi,
+        )
+      val checkIHalo = repHalo.checks.first { it.id == RealismCheckId.FINGERS }
+      assertFalse("Bright finger boundary halo must fail Check I (reason=${checkIHalo.reason})", checkIHalo.passed)
+      assertTrue("Bright finger boundary halo must score RED < 85 (was ${repHalo.score})", repHalo.score < 85 && repHalo.verdict == RealismVerdict.RED)
+      badHalo.recycle()
+
+      if (!cleanGen.isRecycled) cleanGen.recycle()
+    } finally {
+      origBmp.recycle()
+    }
+  }
+
+  @Test
   fun `default settings, minimum score gate, and RED block behave strictly as specified`(): Unit =
     runBlocking {
       val context = ApplicationProvider.getApplicationContext<Context>()

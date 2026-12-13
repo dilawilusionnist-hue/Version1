@@ -104,7 +104,7 @@ object RealismEvaluator {
       val (assetBgr, aW, aH) = resolvedAsset
       val (artMask, mW, mH) = resolvedJokerArt
 
-      val (checkD, faceSsim) = RealismFlatChecks.evaluateCheckD(genFlat, handFlat, assetBgr, aW, aH)
+      val (checkD, faceSsim) = RealismFlatChecks.evaluateCheckD(genFlat, handFlat, assetBgr, aW, aH, chosenCard)
       val (checkE, residueRatio) = RealismFlatChecks.evaluateCheckE(mode, origFlat, genFlat, handFlat, artMask, mW, mH, assetBgr, aW, aH)
       val colorOut = RealismFlatChecks.evaluateCheckFAndMarginDelta(mode, origFlat, genFlat, handFlat, artMask, mW, mH, assetBgr, aW, aH)
       val (checkH, checkJ, grainRatio) = RealismFlatChecks.evaluateCheckHAndJ(mode, origFlat, genFlat, handFlat, artMask, mW, mH, assetBgr, aW, aH, colorOut.genPaperLuma)
@@ -318,6 +318,7 @@ object RealismEvaluator {
     val sharpnessRatio: Double,
     val handCoreMaxDiff: Int,
     val changedHandCorePx: Int,
+    val handEatenBoundaryPx: Int,
     val handBoundarySpikesPx: Int,
     val handShadowDropLuma: Double,
     val hasFingerOverlap: Boolean,
@@ -375,12 +376,14 @@ object RealismEvaluator {
     genPaperLuma: Double,
   ): RealismCheckItem {
     val coreIntact = spatial.handCoreMaxDiff == 0 && spatial.changedHandCorePx == 0
+    val eatenOk = spatial.handEatenBoundaryPx <= 16
     val seamOk = spatial.handBoundarySpikesPx <= 16
     val shadowOk = !spatial.hasFingerOverlap || spatial.handShadowDropLuma >= 0.3 || genPaperLuma < 85.0
-    val passed = coreIntact && seamOk && shadowOk
+    val passed = coreIntact && eatenOk && seamOk && shadowOk
     val score =
       when {
         !coreIntact -> (40 - min(40, spatial.handCoreMaxDiff / 2 + spatial.changedHandCorePx / 8)).coerceIn(0, 42)
+        !eatenOk -> (56 - min(35, spatial.handEatenBoundaryPx / 2)).coerceIn(18, 56)
         !seamOk -> (62 - min(35, spatial.handBoundarySpikesPx / 4)).coerceIn(20, 58)
         !shadowOk -> 78
         else -> 100
@@ -388,6 +391,7 @@ object RealismEvaluator {
     val reason =
       when {
         !coreIntact -> "Finger pixels modified (maxDiff=${spatial.handCoreMaxDiff}, px=${spatial.changedHandCorePx})"
+        !eatenOk -> "Finger boundary cut/eaten (${spatial.handEatenBoundaryPx} px)"
         !seamOk -> "Visible halo seam along finger edge (${spatial.handBoundarySpikesPx} px)"
         !shadowOk -> "Missing subtle contact shadow beside finger"
         spatial.hasFingerOverlap -> "Finger pixel-identical (0 diff) with natural contact shadow"
@@ -397,7 +401,7 @@ object RealismEvaluator {
       id = RealismCheckId.FINGERS,
       passed = passed,
       score = score,
-      metricText = "diff ${spatial.handCoreMaxDiff} · seam ${spatial.handBoundarySpikesPx}px",
+      metricText = "diff ${spatial.handCoreMaxDiff} · cut ${spatial.handEatenBoundaryPx} · seam ${spatial.handBoundarySpikesPx}px",
       reason = reason,
     )
   }
@@ -564,6 +568,7 @@ object RealismEvaluator {
 
     var handCoreMaxDiff = 0
     var changedHandCorePx = 0
+    var handEatenBoundaryPx = 0
     var handOverlapPx = 0
     var handBoundarySpikesPx = 0
     var shadowLumaSum = 0.0; var shadowCnt = 0
@@ -612,7 +617,7 @@ object RealismEvaluator {
         val gc = genPx[idx]
         val mDiff = if (oc == gc) 0 else maxRgbDiff(oc, gc)
 
-        // Finger core preservation & boundary check (strictly solid hand interior >= 250; 128..249 is feather AA collar)
+        // Finger core preservation & boundary check (strictly solid hand interior >= 250; 170..249 is outer rim)
         if (handA >= 250 && isHandCoreNeighbor(handMaskFull, idx, w, h, x, y, minAlpha = 248)) {
           if (sdPx <= 4.0f) handOverlapPx++
           if (mDiff > 0) {
@@ -622,6 +627,11 @@ object RealismEvaluator {
               val hx = ((x * hmW) / w).coerceIn(0, hmW - 1)
               hmPx[hy * hmW + hx] = Color.argb(240, 239, 68, 68)
             }
+          }
+        } else if (handA >= 180) {
+          val allowedDiff = max(26, ((255 - handA) / 255.0 * 195.0 + 14.0).roundToInt())
+          if (mDiff > allowedDiff && sdPx <= 2.0f) {
+            handEatenBoundaryPx++
           }
         } else if (handA < 32) {
           // Check A inside ROI outside (quad + 3 px)
@@ -817,6 +827,7 @@ object RealismEvaluator {
       sharpnessRatio = sharpnessRatio,
       handCoreMaxDiff = handCoreMaxDiff,
       changedHandCorePx = changedHandCorePx,
+      handEatenBoundaryPx = handEatenBoundaryPx,
       handBoundarySpikesPx = handBoundarySpikesPx,
       handShadowDropLuma = shadowDrop,
       hasFingerOverlap = handOverlapPx >= 24,
